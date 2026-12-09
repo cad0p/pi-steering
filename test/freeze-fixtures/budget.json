@@ -1,0 +1,61 @@
+{
+  "freeze": {
+    "scenarios": [
+      "fresh",
+      "resume",
+      "turn",
+      "reload"
+    ],
+    "defaults": {
+      "syncSpawn": 0,
+      "qualifiedBlocks": 0
+    },
+    "expect": {
+      "@cad0p/pi-steering": {
+        "fresh": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        },
+        "resume": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        },
+        "turn": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        },
+        "reload": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        }
+      },
+      "freeze-fixtures": {
+        "fresh": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        },
+        "resume": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        },
+        "turn": {
+          "asyncSpawn": 1,
+          "bigSyncFs": 0
+        },
+        "reload": {
+          "asyncSpawn": 0,
+          "bigSyncFs": 0
+        }
+      }
+    },
+    "waivers": {
+      "@cad0p/pi-steering.reload.moduleReEvals": "pi's ctx.reload() re-evaluates the extension set by design: every module of the graph is a fresh evaluation of an already-evaluated file. Gating this class would fail on every reload, and a declared maximum would fail whenever a source file is added. The reload phase still gates spawns, large sync fs and blocks.",
+      "freeze-fixtures.reload.moduleReEvals": "Same design point as @cad0p/pi-steering.reload.moduleReEvals: ctx.reload() re-evaluates the fixture extension too."
+    },
+    "thresholds": {
+      "blockMs": 75,
+      "bigSyncFsKb": 256
+    },
+    "repeat": 2
+  }
+}

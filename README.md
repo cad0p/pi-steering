@@ -1058,6 +1058,22 @@ Beyond the tag shape, the contents are plugin-authored. A plugin shipping a rule
 
 ## Performance notes
 
+### Main-thread freeze gate and memory budget
+
+CI runs two cost gates on every pull request, both Linux-only and both in their own job so a failure is attributable: `pi-memory-budget freeze` counts what the extension makes pi do on the main thread (sync spawns, large sync fs calls, long-lived timers, module re-evaluations, and event-loop blocks at or over 75 ms) for the `fresh`, `resume`, `turn` and `reload` scenarios, and `pi-memory-budget run --cases fresh` checks steady RSS against a vanilla pi.
+
+The counts are maxima in `test/freeze-fixtures/budget.json`, measured against a frozen fixture project (`test/freeze-fixtures/`): declaring a count is what makes a regression a red build, so a change that adds a module re-evaluation, a subprocess, a large sync read or a block fails until the number is re-recorded deliberately. The `turn` scenario answers a scripted provider's bash tool call that the fixture config blocks, so rule evaluation runs under the probe; `.github/scripts/freeze-turn-check.mjs` fails the job if that call never reached `tool_call` (a budget is an upper bound, so an under-count alone would only print a ratchet note).
+
+Local reproduction (the checker and the pi it measures are installed ephemerally in CI, never committed):
+
+```bash
+pnpm add -D @cad0p/pi-memory-budget@next @earendil-works/pi-coding-agent@1.8.0
+pnpm exec pi-memory-budget freeze --config test/freeze-fixtures/budget.json \
+  --scenarios fresh,resume,turn,reload --cwd test/freeze-fixtures/project --runs 2
+```
+
+See [`test/freeze-fixtures/README.md`](./test/freeze-fixtures/README.md) for the `--env` seams the CI invocation sets, what is waived (and why), and how to re-record.
+
 ### `when.missing` scaling
 
 The built-in `when.missing` predicate filters session entries by `customType` via `ctx.findEntries`. Cost is **O(N_session_entries) per unique `customType` per tool_call** — entries are scanned on first read per customType and cached for the rest of the phase (the shared session-entry cache invalidates on writes, see the ADR).

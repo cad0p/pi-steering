@@ -9,12 +9,17 @@ and never a developer's global steering config.
   table, a bash rule that blocks `git push --force`, a write rule for `.env` —
   so `fresh`/`resume` pay a real config load (jiti) and a real plugin merge,
   and the `turn` phase's scripted bash call is really evaluated (and blocked).
-  It **imports nothing, not even `import type`**: the freeze loader resolves it
-  through a fresh jiti instance, and a type-only import is enough to make that
-  load the target at runtime — measured, annotating this config with
-  `satisfies SteeringConfig` (one `import type` of `src/schema.ts`) made the
-  probe count one `moduleReEvals` of `@cad0p/unbash-walker/dist/index.js`,
-  charged to the extension. Without imports it counts none.
+  It **imports nothing**: what the phase measures is this config's own load and
+  the plugin merge, and a value import would add one `moduleEvals` per module it
+  pulls in, charged to the extension — not a gated class, but a count nobody is
+  judging. A type-only import costs nothing measurable: annotating this config
+  with `satisfies SteeringConfig` (one `import type` of `src/schema.ts`) left
+  every count identical (measured with pi-memory-budget 0.1.0-20261209.3: 32
+  `moduleEvals` for pi-steering and 1 for the fixture, with and without it).
+  That was not true of the older checker, which counted import *requests* and
+  surfaced the annotation as one `moduleReEvals` of
+  `@cad0p/unbash-walker/dist/index.js`; the no-imports rule stays as hygiene,
+  pinned by `src/freeze-fixtures.test.ts`.
 - `fx-tool-probe/` is a fixture extension with **its own `package.json`**, so
   the probe charges its counts to the `freeze-fixtures` owner instead of
   inflating pi-steering's rows. It starts one async child per bash
@@ -37,7 +42,7 @@ npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
 pnpm exec pi-memory-budget freeze \
   --cwd "$PWD/test/freeze-fixtures/project" \
   --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
-  --scenarios fresh,resume,turn,reload --runs 2 --session-mb 2 \
+  --scenarios fresh,resume,turn,reload --runs 2 --warmup 1 --session-mb 2 \
   --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
   --pi-arg=--approve \
   --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
@@ -49,7 +54,7 @@ pnpm exec pi-memory-budget freeze \
 ```
 
 Add `--record` to rewrite the measured maxima, then restore by hand what
-`--record` cannot express: move the two `reload.moduleReEvals` entries back into
+`--record` cannot express: move the `reload.moduleReEvals` entry back into
 `waivers`, and put back the four `any.<scenario>.qualifiedBlocks = 1` rows it
 only writes for the scenario that happened to measure one (see below). Every choice in
 that command line is a measurement decision:
@@ -74,20 +79,29 @@ that command line is a measurement decision:
   value used is the JSON array
   `[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]`;
   the second entry answers the model request that follows the block.
-- `JITI_FS_CACHE=1` — `freeze` sets `JITI_FS_CACHE=false` so transpile
-  *timings* are uniform, but the cache state also moves module *counts*: with it
-  off, jiti re-transpiles a `.js` dependency once per internal route, which
-  this extension's graph surfaces as `moduleReEvals: 3` on
-  `@cad0p/unbash-walker/dist/index.js` (measured: 3 with the cache off, 0 with
-  it on). A real pi run has the cache on. Reported upstream in pi-memory-budget.
-- **one discarded run first** (`--scenarios fresh --runs 1`) — jiti's fs
-  cache lives per checkout, and the first load of the graph transpiles it:
-  measured on a cold runner, `fresh` counted one 1491 KiB sync write of
-  jiti's own cache and `moduleReEvals: 3` on
-  `@cad0p/unbash-walker/dist/index.js` (4 evaluations of a file a warm run
-  evaluates once). That is a one-off per machine, not a cost a session
-  repeats, and it lands on whichever scenario runs first — so CI warms the
-  cache once and gates the steady state.
+- `JITI_FS_CACHE=1` — the freeze runner defaults the cache to `false` so
+  transpile *timings* are uniform, and that is exactly what makes `--warmup`
+  warm something: with the cache off every run transpiles, so a discarded run
+  leaves no transpiled artifact behind (the report's warm-up line says so).
+  With the cache on, the warm-up pays jiti's transpile once and the measured
+  runs read it, and a real pi run has the cache on. The old reason for this
+  flag — that the cache state moved module *counts*, jiti re-transpiling a
+  `.js` dependency once per internal route — is obsolete: the checker counts
+  module *evaluations*, not import requests, so the cache state no longer moves
+  a count (pi-memory-budget#38).
+- `--warmup 1` — one discarded candidate run **per scenario** before the
+  measured ones, never counted and never gated. jiti's fs cache lives per
+  checkout, and the first-ever load of the graph transpiles it: measured on a
+  cold runner, `fresh` counted one 1491 KiB sync write of jiti's own cache and
+  `moduleReEvals: 3` on `@cad0p/unbash-walker/dist/index.js` (4 evaluations
+  of a file a warm run evaluates once). That is a one-off per machine, not a
+  cost a session repeats, and it lands on whichever scenario runs first. The
+  checker's own default is already 1 (measured locally: four discarded runs,
+  11.1 s total); passed explicitly so the decision survives a default change.
+  It replaces the hand-written `fresh`-only warm-up pre-run this repo carried
+  until pi-memory-budget 0.1.0-20261209.3: same decision, per scenario, inside
+  the run that is judged, and written to `meta.warmup` instead of a second
+  report nobody reads.
 - `--session-mb 2` keeps the resumed-session fixture small on purpose:
   pi-steering does not read session history, so `resume` proves startup on a
   resumed session has the same shape as `fresh`, not how memory scales with a
@@ -119,12 +133,21 @@ retries once on exit 3 — never on exit 1, which is a real verdict.
 
 ## What is waived, and why
 
-`reload`'s `moduleReEvals` is waived with a reason in `budget.json`:
-`ctx.reload()` re-evaluates the whole extension set *by design*, so every
-module is a fresh evaluation of an already-evaluated file. Gating that class
-would fail on every reload, and declaring a maximum would fail the first time a
-source file is added. The reload phase still gates `syncSpawn`, `asyncSpawn`,
-`bigSyncFs` and `qualifiedBlocks` — the classes a reload must not cost.
+`@cad0p/pi-steering.reload.moduleReEvals` is waived with a reason in
+`budget.json`: `ctx.reload()` re-evaluates the whole extension set *by
+design*, so every module is a fresh evaluation of an already-evaluated file.
+Gating that class would fail on every reload, and declaring a maximum would
+fail the first time a source file is added. The reload phase still gates
+`syncSpawn`, `asyncSpawn`, `bigSyncFs` and `qualifiedBlocks` — the classes a
+reload must not cost.
+
+The fixture's own `reload.moduleReEvals` waiver is gone: it was reported
+**unused**, because the checker now counts module *evaluations*
+(pi-memory-budget#38) and a `require` is one only when the file is not already
+in `require.cache`. The fixture extension is a `.js` file pi loads through
+`require`, so a reload's require is a cache hit and nothing is re-evaluated
+(measured 0, while the extension's own reload counts 29). A waiver that no
+longer fires is reported, never kept silently.
 
 `--record` refuses to write `syncSpawn` and a block count the extension's own
 sync call spans; neither is waived here (both measured 0 in every scenario).

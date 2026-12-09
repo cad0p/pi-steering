@@ -64,8 +64,7 @@
     },
     "repeat": 2,
     "waivers": {
-      "@cad0p/pi-steering.reload.moduleReEvals": "pi's ctx.reload() re-evaluates the extension set by design: every module of the graph is a fresh evaluation of an already-evaluated file. Gating this class would fail on every reload, and a declared maximum would fail whenever a source file is added. The reload phase still gates spawns, large sync fs and blocks.",
-      "freeze-fixtures.reload.moduleReEvals": "Same design point as @cad0p/pi-steering.reload.moduleReEvals: ctx.reload() re-evaluates the fixture extension too."
+      "@cad0p/pi-steering.reload.moduleReEvals": "pi's ctx.reload() re-evaluates the extension set by design: every module of the graph is a fresh evaluation of an already-evaluated file. Gating this class would fail on every reload, and a declared maximum would fail whenever a source file is added. The reload phase still gates spawns, large sync fs and blocks."
     },
     "validity": {
       "vanillaQualifiedBlocks": 1

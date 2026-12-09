@@ -56,13 +56,12 @@ describe("freeze fixtures: the scripted turn's config", () => {
   });
 
   it("has no imports at all", () => {
-    // The freeze loader resolves this file through a fresh jiti instance, and
-    // even a type-only import is enough to make that load the target at
-    // runtime: measured, an `import type` of src/schema.ts for a `satisfies`
-    // annotation made the probe count one moduleReEvals of
-    // @cad0p/unbash-walker/dist/index.js, charged to the extension. A value
-    // import does the same, one per transitive module. The fixture must keep
-    // counting none.
+    // The fixture measures the config load and the plugin merge, so a value
+    // import would add one moduleEvals per module it pulls in, charged to the
+    // extension. A type-only import costs nothing measurable (measured with
+    // pi-memory-budget 0.1.0-20261209.3: identical counts with and without the
+    // `satisfies SteeringConfig` annotation); the no-imports rule is hygiene,
+    // and it keeps the fixture's counts independent of pi-steering's graph.
     const source = readFileSync(
       join(FIXTURE_PROJECT, ".pi", "steering", "index.ts"),
       "utf8",

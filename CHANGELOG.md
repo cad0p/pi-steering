@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Per-binary flag table ({aliases, takesValue}) (closes #110)
 - *(core)* Derive bundle matching from the flag table, remove `bundleAware` (closes #115)
 - *(core)* Command-first bash filter (closes #117) (closes #75) (closes #123)
+- *(core)* ReadFile capability + non-blocking readRegularFile helper (closes #133) ([#134](https://github.com/cad0p/pi-steering/pull/134))
 
 ### 🐛 Bug Fixes
 

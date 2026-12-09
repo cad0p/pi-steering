@@ -62,6 +62,7 @@ describe("definePredicate", () => {
       command: commandFromInput({ tool: "bash", command: "" }),
       agentLoopIndex: 0,
       exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      readFile: async () => null,
       appendEntry: () => {},
       findEntries: () => [],
     };

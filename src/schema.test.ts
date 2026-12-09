@@ -297,6 +297,7 @@ describe("schema: shape smoke tests", () => {
       command: commandFromInput({ tool: "bash", command: "echo" }),
       agentLoopIndex: 0,
       exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      readFile: async () => null,
       appendEntry: () => {},
       findEntries: () => [],
     };

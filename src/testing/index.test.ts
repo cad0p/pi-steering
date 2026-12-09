@@ -1299,6 +1299,7 @@ describe("getAppendedEntries", () => {
       command: commandFromInput({ tool: "bash", command: "" }),
       agentLoopIndex: 0,
       exec: () => Promise.resolve({ stdout: "", stderr: "", exitCode: 0 }),
+      readFile: async () => null,
       appendEntry: () => {},
       findEntries: () => [],
     };

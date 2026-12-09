@@ -398,6 +398,7 @@ interface PredicateContext {
   input: PredicateToolInput;                    // tool-shaped input
   agentLoopIndex: number;                       // current agent loop counter
   exec: (cmd, args, opts?) => Promise<ExecResult>;  // memoized per (cmd, args, cwd)
+  readFile: (path, opts?) => Promise<string | null>;  // S4: never blocks pi; null when not a regular file
   appendEntry<T>(type: string, data?: T): void;
   findEntries<T>(type: string): Array<{ data: T; timestamp: number }>;
   walkerState?: Readonly<WhenWalkerState>;      // tracker snapshot (bash only)
@@ -411,6 +412,8 @@ interface WhenWalkerState {
 ```
 
 `exec` is memoized per `(cmd, args, cwd)` within a single tool_call — two rules reading the same git state don't re-fork git. No cross-call cache.
+
+`readFile(path, opts?)` is the ONLY sanctioned way for a rule or predicate to read a path a tool call NAMES (`--body-file`, `-F body=@`, `--input`, a brief's path, an edited file). It resolves to `null` instead of throwing — for a missing path, a directory, a FIFO, a socket, a device (`/dev/stdin` inside pi is pi's own raw-mode terminal, where a read-to-EOF never returns), an unreadable path, or a file larger than `opts.maxBytes` (default 1 MiB). It never blocks pi: the open is `O_NONBLOCK`, an `fstat` on the OPENED handle decides, and the bytes are read off the main thread. Never `readFileSync` a command-named path inside a rule — on 2026-12-08/09 exactly that froze a session twice (`src/INVARIANTS.md`, S4). Sync call sites outside a predicate use the exported `readRegularFile` (throws) / `readRegularFileOrNull` (returns `null`), same guarantees.
 
 `PredicateToolInput.args` on bash gives you the `Word[]` suffix — quote-aware; `.text` / `.value` carry the ENV-RESOLVED runtime forms (`text` quote-preserving, `value` unquoted) and `rawText` exposes the original source token. Use this when a predicate needs to read `-m "feat: x"` without losing the quoted content.
 
@@ -633,6 +636,17 @@ interface Plugin {
   trackerExtensions?: Record<string, Record<string, Modifier<unknown> | readonly Modifier<unknown>[]>>;
 }
 ```
+
+### Reading a file a tool call names
+
+A rule or predicate that needs the CONTENT of a path taken from a command (`--body-file`, `-F body=@`, `--input`, a brief) must read it through `ctx.readFile`, never `readFileSync` / `readFile`:
+
+```ts
+const body = await ctx.readFile(bodyPath); // string | null
+if (body === null) return false;           // absent or unsafe to read
+```
+
+Rules run on pi's MAIN thread, inside the pi process, so a plain `readFileSync` on `/dev/stdin` (pi's own raw-mode terminal) or on a FIFO with no writer freezes the whole session — TUI and every in-process subagent included, with no timeout and no interrupt. `ctx.readFile` opens non-blocking, `fstat`s the opened handle and reads only a regular file, off the main thread; anything else resolves to `null`, which the rule's `onUnknown` policy projects (fail-closed by default). Tiny wrapper needed? `ctx.readFile` is available on every `PredicateContext` — including `loadHarness` and `mockContext` in `@cad0p/pi-steering/testing` — so plugin tests exercise the same path production does. For sync call sites, import `readRegularFile` / `readRegularFileOrNull` from the package root (`{ maxBytes }`, default 1 MiB).
 
 ### Canonical file layout (ADR §13)
 

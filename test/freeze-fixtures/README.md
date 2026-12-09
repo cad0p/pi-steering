@@ -78,6 +78,14 @@ that command line is a measurement decision:
   this extension's graph surfaces as `moduleReEvals: 3` on
   `@cad0p/unbash-walker/dist/index.js` (measured: 3 with the cache off, 0 with
   it on). A real pi run has the cache on. Reported upstream in pi-memory-budget.
+- **one discarded run first** (`--scenarios fresh --runs 1`) — jiti's fs
+  cache lives per checkout, and the first load of the graph transpiles it:
+  measured on a cold runner, `fresh` counted one 1491 KiB sync write of
+  jiti's own cache and `moduleReEvals: 3` on
+  `@cad0p/unbash-walker/dist/index.js` (4 evaluations of a file a warm run
+  evaluates once). That is a one-off per machine, not a cost a session
+  repeats, and it lands on whichever scenario runs first — so CI warms the
+  cache once and gates the steady state.
 - `--session-mb 2` keeps the resumed-session fixture small on purpose:
   pi-steering does not read session history, so `resume` proves startup on a
   resumed session has the same shape as `fresh`, not how memory scales with a

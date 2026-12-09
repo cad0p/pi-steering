@@ -96,6 +96,31 @@ jobs:
           pnpm add -D "@cad0p/pi-memory-budget@$version"
           npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
           "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
+      - name: Warm the transpile cache (one discarded run)
+        # jiti's file cache lives per checkout, and the first load of the
+        # graph transpiles it: measured on a cold runner, fresh counted one
+        # 1491 KiB sync write of jiti's own cache and 3 moduleReEvals of
+        # @cad0p/unbash-walker/dist/index.js (4 evaluations of a file that a
+        # warm run evaluates once), i.e. a one-off per machine, not a cost any
+        # session repeats. Warmed here, the gated counts are the steady state
+        # (and the same numbers a developer records locally), instead of the
+        # first-run artifact of whichever scenario happens to run first.
+        run: |
+          pnpm exec pi-memory-budget freeze \
+            --cwd "$PWD/test/freeze-fixtures/project" \
+            --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
+            --scenarios fresh \
+            --runs 1 \
+            --session-mb 2 \
+            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+            --pi-arg=--approve \
+            --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
+            --extension "$PWD/src/index.ts" \
+            --env JITI_FS_CACHE=1 \
+            --config "$PWD/test/freeze-fixtures/budget.json" \
+            --report "$RUNNER_TEMP/warmup-report.md" \
+            --json "$RUNNER_TEMP/warmup-report.json" \
+            --quiet || true
       - name: 'Freeze gate: fresh, resume, turn, reload'
         # Three decisions, all documented in test/freeze-fixtures/README.md:
         #   - --pi-arg=--approve: a fresh runner has no project-trust store, so

@@ -96,33 +96,8 @@ jobs:
           pnpm add -D "@cad0p/pi-memory-budget@$version"
           npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
           "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
-      - name: Warm the transpile cache (one discarded run)
-        # jiti's file cache lives per checkout, and the first load of the
-        # graph transpiles it: measured on a cold runner, fresh counted one
-        # 1491 KiB sync write of jiti's own cache and 3 moduleReEvals of
-        # @cad0p/unbash-walker/dist/index.js (4 evaluations of a file that a
-        # warm run evaluates once), i.e. a one-off per machine, not a cost any
-        # session repeats. Warmed here, the gated counts are the steady state
-        # (and the same numbers a developer records locally), instead of the
-        # first-run artifact of whichever scenario happens to run first.
-        run: |
-          pnpm exec pi-memory-budget freeze \
-            --cwd "$PWD/test/freeze-fixtures/project" \
-            --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
-            --scenarios fresh \
-            --runs 1 \
-            --session-mb 2 \
-            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
-            --pi-arg=--approve \
-            --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
-            --extension "$PWD/src/index.ts" \
-            --env JITI_FS_CACHE=1 \
-            --config "$PWD/test/freeze-fixtures/budget.json" \
-            --report "$RUNNER_TEMP/warmup-report.md" \
-            --json "$RUNNER_TEMP/warmup-report.json" \
-            --quiet || true
       - name: 'Freeze gate: fresh, resume, turn, reload'
-        # Three decisions, all documented in test/freeze-fixtures/README.md:
+        # Four decisions, all documented in test/freeze-fixtures/README.md:
         #   - --pi-arg=--approve: a fresh runner has no project-trust store, so
         #     pi resolves the fixture project as untrusted and the project
         #     layer (the config whose rules the turn scenario evaluates) is
@@ -131,9 +106,16 @@ jobs:
         #     for this run".
         #   - PMB_HARNESS_SCRIPT turns the scripted turn into a bash tool call
         #     that the fixture rule blocks.
-        #   - JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run (freeze
-        #     forces it off, which manufactures module re-evaluations of .js
-        #     dependencies).
+        #   - --warmup 1 discards one candidate run per scenario before the
+        #     measured ones: the first-ever load of a graph pays jiti's cold
+        #     transpile once per cache dir, which moves the wall-time-derived
+        #     signals (qualified blocks, calibration) on a fresh runner and not
+        #     what a session repeats. The checker's own default is already 1;
+        #     passed explicitly so the decision survives a default change.
+        #   - JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run, and it
+        #     is what makes the warm-up warm something: the freeze runner
+        #     defaults the cache to "false", and with it off every run
+        #     transpiles, so the discarded run would warm only the page cache.
         # Exit 1 (a count exceeded its maximum) fails the job immediately.
         # Exit 3 (INCONCLUSIVE) means the HOST could not measure — a vanilla
         # block count that moved between runs on a shared runner — so it is
@@ -147,6 +129,7 @@ jobs:
               --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
               --scenarios fresh,resume,turn,reload \
               --runs 2 \
+              --warmup 1 \
               --session-mb 2 \
               --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
               --pi-arg=--approve \
@@ -219,6 +202,12 @@ jobs:
         # Deliberately no --approve here: this budget is the extension's cost,
         # not the fixture config's, so the fixture project stays untrusted and
         # its steering layer never loads.
+        # No --warmup either: steady is read after a forced-GC settle, so a
+        # cold run's transpile is collected before the measurement, and the
+        # 3-run median already discards one outlier — measured, the candidate's
+        # first (cold) run is not the highest (steady 121.4 vs 121.8/122.8 MB,
+        # spike 148.4 vs 149.2/149.9 MB). A discarded run would add a whole
+        # window to measure nothing the median does not already reject.
         run: |
           pnpm exec pi-memory-budget run \
             --extension "$PWD/src/index.ts" \

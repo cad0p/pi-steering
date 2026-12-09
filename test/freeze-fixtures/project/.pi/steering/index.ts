@@ -7,13 +7,16 @@
 // resolves to THIS file: one real config load through jiti, one plugin
 // merge, and two rules that evaluate on every tool call.
 //
-// Deliberately imports NOTHING — not even `import type`. The freeze loader
-// resolves this file through a fresh jiti instance, and a type-only import
-// is enough to make it load the target at runtime: measured, importing
-// `../../../../../src/schema.ts` for the `satisfies` annotation re-evaluated
-// `@cad0p/unbash-walker/dist/index.js` once (1 moduleReEvals charged to the
-// extension), while the same config with no import counts none. The
-// annotation is not worth a fixture artifact in a never-acceptable class.
+// Deliberately imports NOTHING: what this fixture measures is the config load
+// and the plugin merge, and a value import would add one moduleEvals per
+// module it pulls in, charged to the extension. A type-only import is erased
+// by jiti's transpile and costs nothing measurable — measured with
+// pi-memory-budget 0.1.0-20261209.3, the `satisfies SteeringConfig` annotation
+// over an `import type` of `../../../../../src/schema.ts` left every count
+// identical (32 moduleEvals for pi-steering, 1 for the fixture). The older
+// checker counted import *requests*, which is where the one moduleReEvals this
+// comment used to warn about came from; keeping the fixture import-free is
+// hygiene now, and src/freeze-fixtures.test.ts pins it.
 
 // One declaration, two consumers: the descriptor table below and the rule's
 // leaf reference. Hand-building the literal twice is what the repo's

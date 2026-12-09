@@ -65,6 +65,7 @@ All notable changes to this project will be documented in this file.
 
 - Modern-API budget harvest — @types/node ^22 + ES2024 lib, import.meta.main, fs.globSync, strip-types cleanup ([#32](https://github.com/cad0p/pi-steering/pull/32)) ([#33](https://github.com/cad0p/pi-steering/pull/33))
 - Freeze gate + fresh memory budget (closes #135) ([#136](https://github.com/cad0p/pi-steering/pull/136))
+- Adopt pi-memory-budget --warmup (closes #137) ([#138](https://github.com/cad0p/pi-steering/pull/138))
 
 
 ## [0.2.0] - 2026-08-11

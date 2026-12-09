@@ -2,17 +2,18 @@
 // Part of pi-steering.
 //
 // Frozen fixture project for `pi-memory-budget freeze` — see
-// test/freeze-fixtures/README.md. The freeze run launches pi here, so the
-// project layer resolves to THIS file: one real config load (jiti), one
-// plugin merge, and two rules that evaluate on every tool call.
+// test/freeze-fixtures/README.md. The freeze run launches pi here (with
+// --approve, so pi's project-trust decision is yes), so the project layer
+// resolves to THIS file: one real config load through jiti, one plugin
+// merge, and two rules that evaluate on every tool call.
 //
-// Deliberately a type-only import: the transpiler erases `import type`, so
-// this file evaluates nothing inside pi-steering's root. A value import
-// (even of one helper) would re-evaluate files the `-e src/index.ts`
-// entry already evaluated, and the probe counts those as
-// `moduleReEvals` — a fixture artifact, not a cost of the extension.
-
-import type { SteeringConfig } from "../../../../../src/schema.ts";
+// Deliberately imports NOTHING — not even `import type`. The freeze loader
+// resolves this file through a fresh jiti instance, and a type-only import
+// is enough to make it load the target at runtime: measured, importing
+// `../../../../../src/schema.ts` for the `satisfies` annotation re-evaluated
+// `@cad0p/unbash-walker/dist/index.js` once (1 moduleReEvals charged to the
+// extension), while the same config with no import counts none. The
+// annotation is not worth a fixture artifact in a never-acceptable class.
 
 // One declaration, two consumers: the descriptor table below and the rule's
 // leaf reference. Hand-building the literal twice is what the repo's
@@ -49,4 +50,4 @@ export default {
       reason: "Fixture: writing a .env file is blocked in the freeze project.",
     },
   ],
-} satisfies SteeringConfig;
+};

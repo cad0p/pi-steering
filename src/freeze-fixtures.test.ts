@@ -55,18 +55,24 @@ describe("freeze fixtures: the scripted turn's config", () => {
     }
   });
 
-  it("imports nothing at runtime", () => {
-    // A value import of pi-steering's own sources would re-evaluate files the
-    // `-e src/index.ts` entry already evaluated, and the probe counts that as
-    // moduleReEvals — a fixture artifact charged to the extension, not a cost
-    // of it. Only `import type` is allowed here.
+  it("has no imports at all", () => {
+    // The freeze loader resolves this file through a fresh jiti instance, and
+    // even a type-only import is enough to make that load the target at
+    // runtime: measured, an `import type` of src/schema.ts for a `satisfies`
+    // annotation made the probe count one moduleReEvals of
+    // @cad0p/unbash-walker/dist/index.js, charged to the extension. A value
+    // import does the same, one per transitive module. The fixture must keep
+    // counting none.
     const source = readFileSync(
       join(FIXTURE_PROJECT, ".pi", "steering", "index.ts"),
       "utf8",
     );
-    const valueImports = source
+    const imports = source
       .split("\n")
-      .filter((line) => /^\s*import\s+(?!type\b)/.test(line));
-    assert.deepEqual(valueImports, []);
+      .filter(
+        (line) =>
+          /^\s*(import|export)\s+[^(\s]/.test(line) && /from\s+["']/.test(line),
+      );
+    assert.deepEqual(imports, []);
   });
 });

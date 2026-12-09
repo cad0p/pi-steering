@@ -1064,12 +1064,15 @@ CI runs two cost gates on every pull request, both Linux-only and both in their 
 
 The counts are maxima in `test/freeze-fixtures/budget.json`, measured against a frozen fixture project (`test/freeze-fixtures/`): declaring a count is what makes a regression a red build, so a change that adds a module re-evaluation, a subprocess, a large sync read or a block fails until the number is re-recorded deliberately. The `turn` scenario answers a scripted provider's bash tool call that the fixture config blocks, so rule evaluation runs under the probe; `.github/scripts/freeze-turn-check.mjs` fails the job if that call never reached `tool_call` (a budget is an upper bound, so an under-count alone would only print a ratchet note).
 
-Local reproduction (the checker and the pi it measures are installed ephemerally in CI, never committed):
+Local reproduction (the checker and the pi it measures are installed ephemerally in CI, never committed; pi is installed `--prefix "$RUNNER_TEMP/pi"` so the probe does not charge pi's own frames to this package, and `--pi-arg=--approve` is what makes the fixture project's config load at all):
 
 ```bash
-pnpm add -D @cad0p/pi-memory-budget@next @earendil-works/pi-coding-agent@1.8.0
+pnpm add -D @cad0p/pi-memory-budget@next
+npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
 pnpm exec pi-memory-budget freeze --config test/freeze-fixtures/budget.json \
-  --scenarios fresh,resume,turn,reload --cwd test/freeze-fixtures/project --runs 2
+  --scenarios fresh,resume,turn,reload --cwd test/freeze-fixtures/project --runs 2 \
+  --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" --pi-arg=--approve \
+  --extension test/freeze-fixtures/fx-tool-probe/index.js --extension src/index.ts
 ```
 
 See [`test/freeze-fixtures/README.md`](./test/freeze-fixtures/README.md) for the `--env` seams the CI invocation sets, what is waived (and why), and how to re-record.

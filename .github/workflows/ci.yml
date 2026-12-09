@@ -74,25 +74,41 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install the gate and the pi it measures
-        # Ephemeral job: these two additions are never committed.
+        # Ephemeral job: neither addition is ever committed.
         #   - The checker's dist-tag is resolved with npm first: pnpm's
         #     cached packument has handed a two-week-old "next" to another
         #     consumer (a CLI with no freeze command at all).
-        #   - pi is pinned here, not taken from the lockfile: the probe's
-        #     isolation flags include "--no-mcp", which pi 0.84.1 (this
-        #     repo's lockfile peer) rejects outright, and a gate should
-        #     measure one deliberate version, not a floating one. Bump this
-        #     pin together with the repo's pi (weekly drift check).
+        #   - pi is pinned and installed OUTSIDE the repo, on purpose:
+        #     (a) the probe's isolation flags include "--no-mcp", which pi
+        #         0.84.1 (this repo's lockfile peer) rejects outright, so the
+        #         lockfile pi cannot run the gate at all, and a gate should
+        #         measure one deliberate version rather than a floating one;
+        #         bump this pin together with the repo's pi (drift check);
+        #     (b) the probe charges a stack frame to the nearest extension
+        #         root, and a pi copy inside the repo is inside pi-steering's
+        #         root: pi's own sync reads and its bash spawn would land on
+        #         pi-steering's rows (measured: +1 bigSyncFs in fresh, -1
+        #         asyncSpawn in turn). Out of tree they attribute to pi-core
+        #         and cancel between candidate and vanilla.
         run: |
           version="$(npm view @cad0p/pi-memory-budget@next version)"
           echo "freeze checker $version"
-          pnpm add -D "@cad0p/pi-memory-budget@$version" "@earendil-works/pi-coding-agent@1.8.0"
+          pnpm add -D "@cad0p/pi-memory-budget@$version"
+          npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
+          "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
       - name: 'Freeze gate: fresh, resume, turn, reload'
-        # The two --env values are measurement decisions, documented in
-        # test/freeze-fixtures/README.md: PMB_HARNESS_SCRIPT turns the
-        # scripted turn into a bash tool call the fixture rule blocks, and
-        # JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run (freeze
-        # forces it off, which manufactures module re-evaluations).
+        # Three decisions, all documented in test/freeze-fixtures/README.md:
+        #   - --pi-arg=--approve: a fresh runner has no project-trust store, so
+        #     pi resolves the fixture project as untrusted and the project
+        #     layer (the config whose rules the turn scenario evaluates) is
+        #     skipped; the gate would then measure an extension with zero
+        #     rules. --approve is pi's documented "trust project-local files
+        #     for this run".
+        #   - PMB_HARNESS_SCRIPT turns the scripted turn into a bash tool call
+        #     that the fixture rule blocks.
+        #   - JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run (freeze
+        #     forces it off, which manufactures module re-evaluations of .js
+        #     dependencies).
         run: |
           pnpm exec pi-memory-budget freeze \
             --cwd "$PWD/test/freeze-fixtures/project" \
@@ -100,7 +116,8 @@ jobs:
             --scenarios fresh,resume,turn,reload \
             --runs 2 \
             --session-mb 2 \
-            --pi "$PWD/node_modules/.bin/pi" \
+            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+            --pi-arg=--approve \
             --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
             --extension "$PWD/src/index.ts" \
             --env 'PMB_HARNESS_SCRIPT=[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]' \
@@ -146,17 +163,24 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install the checker and the pi it measures
-        # Same pin as the freeze job, for the same reasons.
+        # Same transient install and out-of-tree pi as the freeze job, for the
+        # same reasons (readable pi attribution; the lockfile pi cannot be
+        # used while the checker's flag set is ahead of it).
         run: |
           version="$(npm view @cad0p/pi-memory-budget@next version)"
           echo "memory checker $version"
-          pnpm add -D "@cad0p/pi-memory-budget@$version" "@earendil-works/pi-coding-agent@1.8.0"
+          pnpm add -D "@cad0p/pi-memory-budget@$version"
+          npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
+          "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
       - name: 'Memory budget: fresh'
+        # Deliberately no --approve here: this budget is the extension's cost,
+        # not the fixture config's, so the fixture project stays untrusted and
+        # its steering layer never loads.
         run: |
           pnpm exec pi-memory-budget run \
             --extension "$PWD/src/index.ts" \
             --cwd "$PWD/test/freeze-fixtures/project" \
-            --pi "$PWD/node_modules/.bin/pi" \
+            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
             --cases fresh \
             --runs 3 \
             --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \

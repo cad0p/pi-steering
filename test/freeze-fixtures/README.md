@@ -1,19 +1,20 @@
 # Freeze fixtures for the main-thread cost gate
 
-Pinned, hermetic fixtures for `pi-memory-budget freeze` (and the `fresh` case
-of `pi-memory-budget run`): whoever runs the gate in CI uses these, never the
-live extension set, and never a developer's global steering config.
+Pinned, hermetic fixtures for `pi-memory-budget freeze` (and the `fresh` case of
+`pi-memory-budget run`): the CI gate uses these, never the live extension set,
+and never a developer's global steering config.
 
 - `project/` is the working directory pi is launched in. Its
   `.pi/steering/index.ts` is a small user config — one inline CLI descriptor
-  table, a bash rule that blocks `git push --force`, a write rule for
-  `.env` — so the `fresh`/`resume` startup phases pay a real config load
-  (jiti), a real plugin merge, and a real rule set, and the `turn` phase's
-  scripted bash call is really evaluated (and blocked).
-  The config imports `type` only, on purpose: a value import of pi-steering's
-  own sources would re-evaluate files the `-e src/index.ts` entry already
-  evaluated, and the probe counts that as `moduleReEvals` — a fixture
-  artifact, not a cost of the extension.
+  table, a bash rule that blocks `git push --force`, a write rule for `.env` —
+  so `fresh`/`resume` pay a real config load (jiti) and a real plugin merge,
+  and the `turn` phase's scripted bash call is really evaluated (and blocked).
+  It **imports nothing, not even `import type`**: the freeze loader resolves it
+  through a fresh jiti instance, and a type-only import is enough to make that
+  load the target at runtime — measured, annotating this config with
+  `satisfies SteeringConfig` (one `import type` of `src/schema.ts`) made the
+  probe count one `moduleReEvals` of `@cad0p/unbash-walker/dist/index.js`,
+  charged to the extension. Without imports it counts none.
 - `fx-tool-probe/` is a fixture extension with **its own `package.json`**, so
   the probe charges its counts to the `freeze-fixtures` owner instead of
   inflating pi-steering's rows. It starts one async child per bash
@@ -24,47 +25,64 @@ live extension set, and never a developer's global steering config.
   ratchet note. It must be listed **before** `src/index.ts`: pi stops at the
   first `tool_call` handler that blocks, so a probe declared after the
   steering entry would never see a call steering blocks.
-- `budget.json` carries both the `freeze` section (the gate) and nothing else:
-  the memory run's budgets are the tool's approved defaults (see the parent
-  README's "Performance notes").
+- `budget.json` is the gate: the `freeze` section only. The memory run's
+  budgets are the checker's approved defaults.
 
-## Recording the expected counts
+## Running and recording
 
 ```bash
+pnpm add -D @cad0p/pi-memory-budget@next
+npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
+
 pnpm exec pi-memory-budget freeze \
   --cwd "$PWD/test/freeze-fixtures/project" \
   --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
   --scenarios fresh,resume,turn,reload --runs 2 --session-mb 2 \
-  --pi "$PWD/node_modules/.bin/pi" \
+  --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+  --pi-arg=--approve \
   --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
   --extension "$PWD/src/index.ts" \
   --env "PMB_HARNESS_SCRIPT=$TURN_SCRIPT" \
   --env JITI_FS_CACHE=1 \
   --config "$PWD/test/freeze-fixtures/budget.json" \
-  --report freeze-report.md --json freeze-report.json --record
+  --report freeze-report.md --json freeze-report.json
 ```
 
-Two environment seams are not optional, and each one is a measurement decision:
+Add `--record` to rewrite the measured maxima (then move the two
+`reload.moduleReEvals` entries back into `waivers` — see below). Every choice in
+that command line is a measurement decision:
 
-- `PMB_HARNESS_SCRIPT` replaces the scripted provider's turn for the `turn`
-  scenario, whose built-in script is a text answer (`[{"text":"pmb-ok",
-  "sync":true}]`) and would never enter `tool_call`. The value is the JSON
-  array `[{"tool":"bash","args":{"command":"git push --force origin main",
-  "description":"freeze turn fixture"}},{"text":"fixture-done"}]`; the second
-  entry answers the model request that follows the block.
-- `JITI_FS_CACHE=1` keeps jiti's file cache on, as it is in a real pi run.
-  `freeze` sets `JITI_FS_CACHE=false` so transpile *timings* are uniform
-  across runs; with the cache off, jiti also re-transpiles a `.js` dependency
-  once per internal route, which this extension's graph surfaces as
-  `moduleReEvals: 3` on `@cad0p/unbash-walker/dist/index.js` — a counting
-  artifact of the seam, not a module the extension loads twice (measured: 3
-  with the cache off, 0 with it on). Reported upstream in pi-memory-budget.
-
-`--session-mb 2` keeps the resumed-session fixture small on purpose:
-pi-steering does not read session history, so the `resume` scenario is there to
-prove startup on a resumed session is the same shape as `fresh`, not to
-measure session scaling (that is the memory run's `long` case, which pi-steering
-does not gate — its cost is per process, not per session).
+- `--pi` **out of tree** — the probe charges a stack frame to the nearest
+  extension root, and the extension root here is the repo. A pi installed by
+  `pnpm` lives inside it, so pi's own frames (a sync read of its bundle, the
+  bash tool's spawn) land on pi-steering's rows: measured in-tree, `fresh`
+  showed `bigSyncFs +1` and `turn` showed `asyncSpawn -1` against vanilla.
+  Out of tree they attribute to `pi-core` and cancel.
+- pi is **pinned to 1.8.0** for two reasons: `freeze` hardcodes `--no-mcp` in
+  its isolation flags and pi 0.84.1 — this repo's lockfile pi — rejects it, and
+  a gate should measure one deliberate version rather than a floating one.
+  Bump the pin together with the repo's pi (weekly drift check).
+- `--pi-arg=--approve` — a fresh machine has no project-trust store, so pi
+  resolves the fixture project as untrusted, and pi-steering's project layer
+  (the very config the turn scenario evaluates) is skipped. `--approve` is
+  pi's documented "trust project-local files for this run"; without it the gate
+  measures an extension with zero rules.
+- `PMB_HARNESS_SCRIPT` — the scripted provider's built-in turn is a text
+  answer (`[{"text":"pmb-ok","sync":true}]`) and never enters `tool_call`. The
+  value used is the JSON array
+  `[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]`;
+  the second entry answers the model request that follows the block.
+- `JITI_FS_CACHE=1` — `freeze` sets `JITI_FS_CACHE=false` so transpile
+  *timings* are uniform, but the cache state also moves module *counts*: with it
+  off, jiti re-transpiles a `.js` dependency once per internal route, which
+  this extension's graph surfaces as `moduleReEvals: 3` on
+  `@cad0p/unbash-walker/dist/index.js` (measured: 3 with the cache off, 0 with
+  it on). A real pi run has the cache on. Reported upstream in pi-memory-budget.
+- `--session-mb 2` keeps the resumed-session fixture small on purpose:
+  pi-steering does not read session history, so `resume` proves startup on a
+  resumed session has the same shape as `fresh`, not how memory scales with a
+  session (that is the memory run's `long` case, which pi-steering does not
+  gate — its cost is per process, not per session).
 
 ## What is waived, and why
 

@@ -108,6 +108,15 @@ fails, while one pi-core startup block shifting across the run does not red the
 build. A block an extension's own sync call spans is never recorded and fails on
 any host regardless of this number.
 
+`freeze.validity.vanillaQualifiedBlocks = 1` is the companion host seam: the
+checker otherwise requires vanilla pi to count the *same* number of qualified
+blocks in every run of the job, and a shared `ubuntu-latest` runner moves that
+count by one between runs (measured: vanilla 1,1,1,1 then 1,0 in the next job),
+which makes the block row INCONCLUSIVE (exit 3) without anyone's code having
+changed. One is the tolerance for a runner, not for the extension: a block the
+extension adds still lands on top of the declared 1 and fails, and the job
+retries once on exit 3 — never on exit 1, which is a real verdict.
+
 ## What is waived, and why
 
 `reload`'s `moduleReEvals` is waived with a reason in `budget.json`:

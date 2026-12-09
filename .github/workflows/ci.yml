@@ -134,22 +134,40 @@ jobs:
         #   - JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run (freeze
         #     forces it off, which manufactures module re-evaluations of .js
         #     dependencies).
+        # Exit 1 (a count exceeded its maximum) fails the job immediately.
+        # Exit 3 (INCONCLUSIVE) means the HOST could not measure — a vanilla
+        # block count that moved between runs on a shared runner — so it is
+        # retried once, on the same machine, and only then reported: the
+        # checker's own semantics say no verdict was invented, and one flaky
+        # host is not evidence about this code.
         run: |
-          pnpm exec pi-memory-budget freeze \
-            --cwd "$PWD/test/freeze-fixtures/project" \
-            --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
-            --scenarios fresh,resume,turn,reload \
-            --runs 2 \
-            --session-mb 2 \
-            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
-            --pi-arg=--approve \
-            --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
-            --extension "$PWD/src/index.ts" \
-            --env 'PMB_HARNESS_SCRIPT=[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]' \
-            --env JITI_FS_CACHE=1 \
-            --config "$PWD/test/freeze-fixtures/budget.json" \
-            --report freeze-report.md \
-            --json freeze-report.json
+          gate() {
+            pnpm exec pi-memory-budget freeze \
+              --cwd "$PWD/test/freeze-fixtures/project" \
+              --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
+              --scenarios fresh,resume,turn,reload \
+              --runs 2 \
+              --session-mb 2 \
+              --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+              --pi-arg=--approve \
+              --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
+              --extension "$PWD/src/index.ts" \
+              --env 'PMB_HARNESS_SCRIPT=[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]' \
+              --env JITI_FS_CACHE=1 \
+              --config "$PWD/test/freeze-fixtures/budget.json" \
+              --report freeze-report.md \
+              --json freeze-report.json
+          }
+          set +e
+          gate
+          status=$?
+          set -e
+          if [ "$status" -eq 3 ]; then
+            echo "::warning::freeze answered INCONCLUSIVE (the host could not measure); retrying once on the same runner"
+            gate
+            exit $?
+          fi
+          exit "$status"
       - name: Turn scenario really drove a tool call
         # A budget is a maximum, so an under-count only prints a ratchet
         # note: this asserts the one number that proves the turn gate is not

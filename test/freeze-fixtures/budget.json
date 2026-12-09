@@ -42,6 +42,20 @@
           "asyncSpawn": 0,
           "bigSyncFs": 0
         }
+      },
+      "any": {
+        "fresh": {
+          "qualifiedBlocks": 1
+        },
+        "resume": {
+          "qualifiedBlocks": 1
+        },
+        "turn": {
+          "qualifiedBlocks": 1
+        },
+        "reload": {
+          "qualifiedBlocks": 1
+        }
       }
     },
     "thresholds": {

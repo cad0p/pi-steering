@@ -48,8 +48,10 @@ pnpm exec pi-memory-budget freeze \
   --report freeze-report.md --json freeze-report.json
 ```
 
-Add `--record` to rewrite the measured maxima (then move the two
-`reload.moduleReEvals` entries back into `waivers` — see below). Every choice in
+Add `--record` to rewrite the measured maxima, then restore by hand what
+`--record` cannot express: move the two `reload.moduleReEvals` entries back into
+`waivers`, and put back the four `any.<scenario>.qualifiedBlocks = 1` rows it
+only writes for the scenario that happened to measure one (see below). Every choice in
 that command line is a measurement decision:
 
 - `--pi` **out of tree** — the probe charges a stack frame to the nearest
@@ -91,6 +93,20 @@ that command line is a measurement decision:
   resumed session has the same shape as `fresh`, not how memory scales with a
   session (that is the memory run's `long` case, which pi-steering does not
   gate — its cost is per process, not per session).
+
+## What is declared above zero, and why
+
+The scenario-level block row (`any.<scenario>.qualifiedBlocks = 1`) is declared,
+not waived. On a quiet `ubuntu-latest` runner vanilla pi blocks its own main
+thread past the 75 ms gate in every run (the checker's README measured
+158-175 ms, unattributed, no sync call behind it), so loading an extension that
+does real startup work shifts the candidate-minus-vanilla count by one — and
+which scenario absorbs that shift moves between runs (measured: 0 in `fresh`
+and `resume` on one run, 1 in `resume` on the next). Declaring 1 turns the row
+into a ratchet: a block the extension itself causes adds a whole one on top and
+fails, while one pi-core startup block shifting across the run does not red the
+build. A block an extension's own sync call spans is never recorded and fails on
+any host regardless of this number.
 
 ## What is waived, and why
 

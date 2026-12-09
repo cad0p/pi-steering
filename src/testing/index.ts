@@ -59,6 +59,7 @@ import {
 import {
   AGENT_LOOP_INDEX_KEY,
   createAppendEntry,
+  createReadFile,
   isPlainObject,
 } from "../evaluator-internals/context.ts";
 import type { SyntheticEntry } from "../evaluator-internals/speculative-synthesis.ts";
@@ -67,6 +68,7 @@ import {
   ENGINE_ERROR_PREAMBLE,
 } from "../helpers/block-reason-preamble.ts";
 import { commandFromInput } from "../helpers/command.ts";
+import type { ReadRegularFileOptions } from "../helpers/read-regular-file.ts";
 import { finalizePluginState } from "../internal/finalize-plugin-state.ts";
 import { runMergerPipeline } from "../internal/session-runtime.ts";
 import { WATCH_DEFAULT_WALK } from "../internal/walk-registry.ts";
@@ -530,6 +532,19 @@ export interface MockContextOptions {
   ) => ExecResult | Promise<ExecResult>;
 
   /**
+   * Stub for `ctx.readFile`. Defaults to the PRODUCTION implementation
+   * (`createReadFile`), so a plugin test that points the predicate at a
+   * real file exercises the same `O_NONBLOCK` + `fstat` path the engine
+   * uses — a writer-less FIFO resolves to `null` here exactly as it
+   * would inside pi. Pass a stub only when the predicate must see
+   * specific content the filesystem can't provide.
+   */
+  readonly readFile?: (
+    path: string,
+    opts?: ReadRegularFileOptions,
+  ) => Promise<string | null>;
+
+  /**
    * Prior session entries `findEntries` reads from. Filtered by
    * customType; timestamps parsed from the ISO string to epoch-ms,
    * matching the production shape.
@@ -642,6 +657,7 @@ export function mockContext(
     command: commandFromInput(input, mockArity),
     agentLoopIndex,
     exec: buildExec(options.exec, "mockContext"),
+    readFile: options.readFile ?? createReadFile(),
     appendEntry: createAppendEntry(bufferingHost, agentLoopIndex),
     findEntries: buildFindEntries(options.entries ?? []),
     // Cast: mockContext's walkerState may be a user-supplied `Partial<

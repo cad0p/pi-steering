@@ -10,5 +10,7 @@
     "sourceMap": true
   },
   "include": ["src/**/*"],
-  "exclude": ["**/*.test.ts"]
+  // `*-probe.ts` files are child-process fixtures spawned by tests
+  // (e.g. `src/readfile-freeze-probe.ts`); they are not package surface.
+  "exclude": ["**/*.test.ts", "src/**/*-probe.ts"]
 }

@@ -69,6 +69,7 @@ function makeCtx(
       }
       throw new Error(`unexpected exec call: ${cmd} ${args.join(" ")}`);
     },
+    readFile: async () => null,
     appendEntry: () => {},
     findEntries: () => [],
     ...(opts?.walkerState !== undefined

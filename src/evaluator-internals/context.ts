@@ -4,14 +4,18 @@
 /**
  * Predicate context construction for the v2 evaluator.
  *
- * Two concerns live here because they collaborate tightly:
+ * Three concerns live here because they collaborate tightly:
  *
  *   1. `createExecCache` — memoizes `exec(cmd, args, opts)` by
  *      `(cmd, args, cwd)` so every rule evaluated for ONE tool_call
  *      sees the same result for the same query, without re-running the
  *      underlying child process. A fresh cache is created per
  *      tool_call; cross-call results are never shared.
- *   2. `createFindEntries` — wraps pi's `sessionManager.getEntries()`
+ *   2. `createReadFile` — `readFile(path, opts?)`, the ONLY sanctioned
+ *      way for a predicate to read a path a tool call names. Off the
+ *      main thread, `O_NONBLOCK` + `fstat`-on-the-handle, `null` for
+ *      anything that is not a readable regular file (S4).
+ *   3. `createFindEntries` — wraps pi's `sessionManager.getEntries()`
  *      into the {@link PredicateContext.findEntries} shape, filtering
  *      to `type: "custom"` entries by `customType` and flattening to
  *      `{ data, timestamp }` (timestamps normalized from ISO strings to
@@ -33,6 +37,7 @@ import type {
   ExecOptions as PiExecOptions,
   ExecResult as PiExecResult,
 } from "@earendil-works/pi-coding-agent";
+import { readRegularFileAsync } from "../helpers/read-regular-file.ts";
 import type { ExecOpts, ExecResult, PredicateContext } from "../schema.ts";
 
 /**
@@ -96,6 +101,40 @@ export function createExecCache(
     const p = host.exec(cmd, args, piOpts).then(toSchemaExecResult);
     cache.set(key, p);
     return p;
+  };
+}
+
+/**
+ * Build the tool_call-scoped {@link PredicateContext.readFile} closure:
+ * the async, non-blocking read a predicate uses for a path a tool call
+ * names.
+ *
+ * Every failure mode collapses to `null` — missing path, directory,
+ * FIFO, socket, device (`/dev/stdin` is pi's own raw-mode terminal
+ * inside pi), unreadable, or over `opts.maxBytes`. A predicate never
+ * has to distinguish "absent" from "unsafe to read"; both mean "I have
+ * no content to judge" and the rule's `onUnknown` policy decides.
+ *
+ * Non-blocking twice over (S4, ../INVARIANTS.md): the open is
+ * `O_RDONLY|O_NONBLOCK|O_NOCTTY` (a writer-less FIFO returns at once
+ * instead of parking in `open`), the `fstat` runs on the OPENED handle
+ * (no stat/open race) and only a regular file is read — on the libuv
+ * threadpool, so a slow disk never holds pi's main thread. The thread
+ * itself can therefore never be parked forever on a path the agent
+ * chose: a FIFO is rejected before the read, not waited on.
+ *
+ * Created once per tool_call (like the exec cache) but NOT memoized:
+ * reads are cheap, already off the main thread, and a later rule in
+ * the same tool_call may legitimately re-read a file an earlier rule's
+ * `onFire` just rewrote.
+ */
+export function createReadFile(): PredicateContext["readFile"] {
+  return async (path, opts) => {
+    try {
+      return await readRegularFileAsync(path, opts);
+    } catch {
+      return null;
+    }
   };
 }
 

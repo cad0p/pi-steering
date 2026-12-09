@@ -127,6 +127,57 @@ Validated at production call sites (`validateUserConfigNames`,
 `resolvePlugins`) and as defense-in-depth at `buildEvaluator` /
 `buildObserverDispatcher` — see per-site JSDocs.
 
+### `S4` — a rule never blocks pi's main thread
+
+**Where:** `helpers/read-regular-file.ts` (`readRegularFile` /
+`readRegularFileOrNull` / `readRegularFileAsync`);
+`evaluator-internals/context.ts` (`createReadFile`, i.e. every
+`PredicateContext.readFile`); `schema.ts` (`readFile` on the context,
+next to `exec`); `evaluator.ts` + `testing/index.ts` (both context
+builders, so `loadHarness` / `mockContext` behave like production).
+
+Rules and plugin predicates run on pi's MAIN thread, inside the pi
+process — the same thread as the TUI and every in-process subagent.
+Anything that can wait there indefinitely stops all of pi: no timeout,
+no interrupt, no recovery short of killing the process. Two shapes bit
+us on 2026-12-08/09, when `gh pr create … --body-file /dev/stdin
+<<EOF` froze a pi session twice: `readFileSync` on `/dev/stdin`,
+which inside pi is pi's own raw-mode terminal (read-to-EOF never
+returns), and a FIFO with no writer, which blocks inside `open`
+itself. A rule reads paths the AGENT chose (`--body-file`, `-F
+body=@`, `--input`, a brief's path, an edited file), so one tool call
+is enough to expose either shape.
+
+The invariant:
+
+- **No sync spawn.** `ctx.exec` is the only sanctioned child process
+  (async, memoized, timeout-capable). `spawnSync` / `execSync` /
+  `execFileSync` inside a predicate, `condition:` or observer is a
+  bug.
+- **No read of a command-named path except through `ctx.readFile` /
+  `readRegularFile`.** Both open with `O_RDONLY|O_NONBLOCK|O_NOCTTY`,
+  `fstat` the OPENED descriptor (no stat/open race, symlinks already
+  followed) and read only a regular file — `ctx.readFile` on the
+  libuv threadpool, `readRegularFile` synchronously for sync
+  predicates. A device, FIFO, socket, directory, unreadable path or
+  oversized file therefore fails fast instead of waiting.
+- **Bounded reads.** `maxBytes` (default 1 MiB) is checked against
+  the size at open time, BEFORE the read: a big sync read is itself a
+  main-thread block, and pi-memory-budget flags sync fs at 256 KiB.
+
+`ctx.readFile` resolves to `null` instead of throwing, so a predicate
+only has to distinguish "content" from "no content"; the rule's
+`onUnknown` policy then picks the direction (fail-closed by default).
+
+**Pinned by:** `helpers/read-regular-file.test.ts` (regular file,
+writer-less FIFO, `/dev/null` character device, directory, missing
+path, `maxBytes`); `readfile-freeze.test.ts`, which evaluates a rule
+whose predicate calls `ctx.readFile` on a writer-less FIFO in a CHILD
+process under a `spawnSync` timeout — a blocked main thread also
+blocks `node:test`'s own timeout, so a hang IS the failure. Verified
+against the naive implementation: the same probe using `readFileSync`
+hangs and is killed by SIGTERM.
+
 ## Evaluation invariants (`E`)
 
 ### `E1` — cross-rule write visibility within a phase

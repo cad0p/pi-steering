@@ -63,6 +63,7 @@ function makeCtx(
       }
       throw new Error(`unexpected exec call: ${cmd} ${args.join(" ")}`);
     },
+    readFile: async () => null,
     appendEntry: () => {},
     findEntries: () => [],
     walkerState: { cwd: opts?.cwd ?? "/repo", env: new Map() },

@@ -68,6 +68,7 @@ import {
   createAppendEntry,
   createExecCache,
   createFindEntries,
+  createReadFile,
   createSessionEntryCache,
   type EvaluatorHost,
 } from "./evaluator-internals/context.ts";
@@ -711,8 +712,9 @@ async function resolveReasonBody(
  * struct in place of the 6-argument bundle the prior shape threaded
  * through both bash and write/edit call-sites.
  *
- * `exec` / `appendEntry` / `findEntries` are the closures the evaluator
- * builds once per tool_call (see `./evaluator-internals/context.ts`).
+ * `exec` / `readFile` / `appendEntry` / `findEntries` are the closures
+ * the evaluator builds once per tool_call (see
+ * `./evaluator-internals/context.ts`).
  * `appendEntry` auto-tags every write with the current
  * `_agentLoopIndex`, including the `steering-override` audit entries
  * written from the override-accepted path — so rules using
@@ -727,6 +729,7 @@ interface SharedEvalContext {
   readonly agentLoopIndex: number;
   readonly predicates: ResolvedPluginState["predicates"];
   readonly exec: PredicateContext["exec"];
+  readonly readFile: PredicateContext["readFile"];
   readonly appendEntry: PredicateContext["appendEntry"];
   readonly findEntries: PredicateContext["findEntries"];
   readonly host: EvaluatorHost;
@@ -914,6 +917,7 @@ async function runPredicateChain(
       command: commandFromInput(cand.input, arity),
       agentLoopIndex: shared.agentLoopIndex,
       exec: shared.exec,
+      readFile: shared.readFile,
       appendEntry: shared.appendEntry,
       findEntries: shared.findEntries,
       ...(cand.walkerState !== undefined
@@ -1239,6 +1243,7 @@ async function evaluateEventInner(
   // (S2/E1). The evaluator itself doesn't interleave writes with reads,
   // but onFire + override-audit do.
   const exec = createExecCache(host, ctx.cwd);
+  const readFile = createReadFile();
   const entryCache = createSessionEntryCache();
   const findEntries = createFindEntries(ctx, entryCache);
   const appendEntry = createAppendEntry(host, agentLoopIndex, entryCache);
@@ -1247,6 +1252,7 @@ async function evaluateEventInner(
     agentLoopIndex,
     predicates,
     exec,
+    readFile,
     appendEntry,
     findEntries,
     host,

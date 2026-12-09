@@ -211,6 +211,11 @@ export { commandFromInput } from "./helpers/command.ts";
 // factory. `INFO_FLAGS` (data constant) stays; `FlagLookupOptions` is
 // deleted (entry-only queries — a flag worth gating is worth a table row).
 export { INFO_FLAGS } from "./helpers/flags.ts";
+export type { ReadRegularFileOptions } from "./helpers/read-regular-file.ts";
+export {
+  readRegularFile,
+  readRegularFileOrNull,
+} from "./helpers/read-regular-file.ts";
 // Reason-text helper for custom predicates that read runtime
 // `ctx.cwd` (shell-exec or filesystem queries) rather than
 // walker-tracked state.

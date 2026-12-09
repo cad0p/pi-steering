@@ -32,6 +32,7 @@ import type {
   Word,
 } from "@cad0p/unbash-walker";
 import type { SteeringCommand } from "./helpers/command.ts";
+import type { ReadRegularFileOptions } from "./helpers/read-regular-file.ts";
 
 // ---------------------------------------------------------------------------
 // Primitive predicate types
@@ -2013,6 +2014,34 @@ export interface PredicateContext {
    * the world can change between turns.
    */
   exec: (cmd: string, args: string[], opts?: ExecOpts) => Promise<ExecResult>;
+
+  /**
+   * Read a path a tool call NAMES (`--body-file`, `-F body=@`,
+   * `--input`, an edited file, a brief path) — the safe way, and the
+   * only one a rule is allowed to use (S4 in INVARIANTS.md).
+   *
+   * Resolves to `null` for anything that is not a readable regular
+   * file of acceptable size: missing, a directory, a FIFO or socket,
+   * a character/block device, unreadable, or bigger than
+   * `opts.maxBytes` (default 1 MiB). Never rejects, never throws.
+   *
+   * Why it matters: rules run on pi's MAIN thread, inside the pi
+   * process. A plain `readFileSync` here froze whole sessions twice on
+   * 2026-12-08/09 — `gh pr create … --body-file /dev/stdin <<EOF`
+   * points `/dev/stdin` at pi's own raw-mode terminal inside pi, and
+   * read-to-EOF never returns; a FIFO with no writer blocks in `open`.
+   * This opens with `O_RDONLY|O_NONBLOCK|O_NOCTTY`, fstats the OPENED
+   * handle and reads only a regular file, on the libuv threadpool — so
+   * neither a rule nor a plugin can freeze pi.
+   *
+   * Not memoized (unlike {@link PredicateContext.exec}): the read is
+   * cheap, already off the main thread, and a later rule in the same
+   * tool_call may legitimately see a freshly-written file.
+   */
+  readFile: (
+    path: string,
+    opts?: ReadRegularFileOptions,
+  ) => Promise<string | null>;
 
   /**
    * Append a typed entry into pi's session JSONL. Parallels

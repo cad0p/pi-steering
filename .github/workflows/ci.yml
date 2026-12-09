@@ -49,3 +49,191 @@ jobs:
         # type-honest: node --test passes type-broken fixtures, tsc
         # does not.
         run: pnpm build && pnpm typecheck:examples && node scripts/smoke.mjs
+
+  # What pi-steering costs pi's main thread, counted rather than timed: sync
+  # spawns, large sync fs calls, long-lived timers, module evaluations, and
+  # event-loop blocks at or over 75 ms, per scenario (fresh / resume / turn /
+  # reload). Counts do not move with machine load, so they gate; the block
+  # counter gates only on runs whose own validity signals say the host was
+  # quiet (the probe checks calibration, vanilla pi's own block count, cpu
+  # pressure, load and steal). Fixtures: test/freeze-fixtures/.
+  #
+  # Linux only, and its own job: the budget is judged against a host whose
+  # quietness it measures (Linux /proc signals) and a failure here must be
+  # attributable to the gate, not to the test matrix.
+  freeze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install the gate and the pi it measures
+        # Ephemeral job: neither addition is ever committed.
+        #   - The checker's dist-tag is resolved with npm first: pnpm's
+        #     cached packument has handed a two-week-old "next" to another
+        #     consumer (a CLI with no freeze command at all).
+        #   - pi is pinned and installed OUTSIDE the repo, on purpose:
+        #     (a) the probe's isolation flags include "--no-mcp", which pi
+        #         0.84.1 (this repo's lockfile peer) rejects outright, so the
+        #         lockfile pi cannot run the gate at all, and a gate should
+        #         measure one deliberate version rather than a floating one;
+        #         bump this pin together with the repo's pi (drift check);
+        #     (b) the probe charges a stack frame to the nearest extension
+        #         root, and a pi copy inside the repo is inside pi-steering's
+        #         root: pi's own sync reads and its bash spawn would land on
+        #         pi-steering's rows (measured: +1 bigSyncFs in fresh, -1
+        #         asyncSpawn in turn). Out of tree they attribute to pi-core
+        #         and cancel between candidate and vanilla.
+        run: |
+          version="$(npm view @cad0p/pi-memory-budget@next version)"
+          echo "freeze checker $version"
+          pnpm add -D "@cad0p/pi-memory-budget@$version"
+          npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
+          "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
+      - name: Warm the transpile cache (one discarded run)
+        # jiti's file cache lives per checkout, and the first load of the
+        # graph transpiles it: measured on a cold runner, fresh counted one
+        # 1491 KiB sync write of jiti's own cache and 3 moduleReEvals of
+        # @cad0p/unbash-walker/dist/index.js (4 evaluations of a file that a
+        # warm run evaluates once), i.e. a one-off per machine, not a cost any
+        # session repeats. Warmed here, the gated counts are the steady state
+        # (and the same numbers a developer records locally), instead of the
+        # first-run artifact of whichever scenario happens to run first.
+        run: |
+          pnpm exec pi-memory-budget freeze \
+            --cwd "$PWD/test/freeze-fixtures/project" \
+            --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
+            --scenarios fresh \
+            --runs 1 \
+            --session-mb 2 \
+            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+            --pi-arg=--approve \
+            --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
+            --extension "$PWD/src/index.ts" \
+            --env JITI_FS_CACHE=1 \
+            --config "$PWD/test/freeze-fixtures/budget.json" \
+            --report "$RUNNER_TEMP/warmup-report.md" \
+            --json "$RUNNER_TEMP/warmup-report.json" \
+            --quiet || true
+      - name: 'Freeze gate: fresh, resume, turn, reload'
+        # Three decisions, all documented in test/freeze-fixtures/README.md:
+        #   - --pi-arg=--approve: a fresh runner has no project-trust store, so
+        #     pi resolves the fixture project as untrusted and the project
+        #     layer (the config whose rules the turn scenario evaluates) is
+        #     skipped; the gate would then measure an extension with zero
+        #     rules. --approve is pi's documented "trust project-local files
+        #     for this run".
+        #   - PMB_HARNESS_SCRIPT turns the scripted turn into a bash tool call
+        #     that the fixture rule blocks.
+        #   - JITI_FS_CACHE=1 keeps jiti's cache on as in a real pi run (freeze
+        #     forces it off, which manufactures module re-evaluations of .js
+        #     dependencies).
+        # Exit 1 (a count exceeded its maximum) fails the job immediately.
+        # Exit 3 (INCONCLUSIVE) means the HOST could not measure — a vanilla
+        # block count that moved between runs on a shared runner — so it is
+        # retried once, on the same machine, and only then reported: the
+        # checker's own semantics say no verdict was invented, and one flaky
+        # host is not evidence about this code.
+        run: |
+          gate() {
+            pnpm exec pi-memory-budget freeze \
+              --cwd "$PWD/test/freeze-fixtures/project" \
+              --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
+              --scenarios fresh,resume,turn,reload \
+              --runs 2 \
+              --session-mb 2 \
+              --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+              --pi-arg=--approve \
+              --extension "$PWD/test/freeze-fixtures/fx-tool-probe/index.js" \
+              --extension "$PWD/src/index.ts" \
+              --env 'PMB_HARNESS_SCRIPT=[{"tool":"bash","args":{"command":"git push --force origin main","description":"freeze turn fixture"}},{"text":"fixture-done"}]' \
+              --env JITI_FS_CACHE=1 \
+              --config "$PWD/test/freeze-fixtures/budget.json" \
+              --report freeze-report.md \
+              --json freeze-report.json
+          }
+          set +e
+          gate
+          status=$?
+          set -e
+          if [ "$status" -eq 3 ]; then
+            echo "::warning::freeze answered INCONCLUSIVE (the host could not measure); retrying once on the same runner"
+            gate
+            exit $?
+          fi
+          exit "$status"
+      - name: Turn scenario really drove a tool call
+        # A budget is a maximum, so an under-count only prints a ratchet
+        # note: this asserts the one number that proves the turn gate is not
+        # vacuous (the fixture's probe spawns exactly once per bash tool_call).
+        run: node .github/scripts/freeze-turn-check.mjs freeze-report.json
+      - name: Report
+        if: always()
+        run: cat freeze-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: freeze-report
+          path: freeze-report.*
+
+  # What the extension costs in resident memory, on the one case that can
+  # regress for it: a per-process module graph. pi-steering keeps no state
+  # proportional to the session (issue #130 was +90 MB and +0.6 s *per
+  # process* from a second copy of pi), so the fresh case is the guard; the
+  # long / long2x cases would add ~6 minutes to measure a dimension the
+  # extension does not have. 3 runs: the median needs it, and the budgets are
+  # the checker's approved defaults (steady <= +20 MB, spike <= +100 MB,
+  # released <= 30 s).
+  #
+  # Linux only: the deduplicated metric the budgets are written in needs
+  # /proc/<pid>/smaps; on macOS the same run is report-only.
+  memory-budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install the checker and the pi it measures
+        # Same transient install and out-of-tree pi as the freeze job, for the
+        # same reasons (readable pi attribution; the lockfile pi cannot be
+        # used while the checker's flag set is ahead of it).
+        run: |
+          version="$(npm view @cad0p/pi-memory-budget@next version)"
+          echo "memory checker $version"
+          pnpm add -D "@cad0p/pi-memory-budget@$version"
+          npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@1.8.0
+          "$RUNNER_TEMP/pi/node_modules/.bin/pi" --version
+      - name: 'Memory budget: fresh'
+        # Deliberately no --approve here: this budget is the extension's cost,
+        # not the fixture config's, so the fixture project stays untrusted and
+        # its steering layer never loads.
+        run: |
+          pnpm exec pi-memory-budget run \
+            --extension "$PWD/src/index.ts" \
+            --cwd "$PWD/test/freeze-fixtures/project" \
+            --pi "$RUNNER_TEMP/pi/node_modules/.bin/pi" \
+            --cases fresh \
+            --runs 3 \
+            --fixtures-dir "$RUNNER_TEMP/pmb-fixtures" \
+            --report memory-report.md \
+            --json memory-report.json
+      - name: Report
+        if: always()
+        run: cat memory-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memory-report
+          path: memory-report.*

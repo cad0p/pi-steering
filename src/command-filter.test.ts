@@ -688,6 +688,13 @@ describe("zero-literal pins (issue #123)", () => {
     const PATH_ALLOW: readonly (string | RegExp)[] = [
       /\.test\.[mc]?[tj]s$/,
       /(^|\/)descriptors\.ts$/,
+      // The freeze fixture project (test/freeze-fixtures/) is a test
+      // mechanic like `*.test.*`: a frozen, unpublished pi-steering
+      // config the memory-budget freeze run loads, so its fact table
+      // has to be declared where the config reads it. Nothing under
+      // test/ ships in the tarball (`files`), and no example or rule
+      // source is reachable from here.
+      /^test\/freeze-fixtures\//,
       "src/helpers/flags.ts",
       "src/helpers/command.ts",
       "src/schema.ts",

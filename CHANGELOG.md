@@ -43,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - Work-item-format fixture rawText shape + CI examples typecheck (closes #60)
 - *(core)* Fail-closed projection for throwing requires:/unless: fns (closes #118) ([#119](https://github.com/cad0p/pi-steering/pull/119))
 - *(core)* Drop the runtime import of pi from evaluator.ts (closes #130) ([#131](https://github.com/cad0p/pi-steering/pull/131))
+- *(core)* Project defineConfig's name unions in constant instantiation depth (closes #139)
 
 ### 🚜 Refactor
 

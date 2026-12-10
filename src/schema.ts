@@ -1443,14 +1443,18 @@ type PluginBasenames<PL> = PL extends Plugin
     : never
   : never;
 
-type BasenameWalk<P extends readonly Plugin[]> = P extends readonly [
-  infer First,
-  ...infer Rest,
-]
-  ?
-      | PluginBasenames<First>
-      | (Rest extends readonly Plugin[] ? BasenameWalk<Rest> : never)
-  : never;
+/**
+ * Mapped-type projection for the same reason as `FromPluginField` in
+ * `define-config.ts`: a `[infer First, ...infer Rest]` recursion spends
+ * one instantiation nesting level per plugin, and {@link Basename} is
+ * resolved inside `defineConfig`'s rule constraint (tens of levels
+ * deep already) — a global-scale config hit TypeScript's 100-level
+ * ceiling with room for exactly zero more plugins. Constant depth
+ * instead; `src/type-budget.test.ts` pins the behavior.
+ */
+type BasenameWalk<P extends readonly Plugin[]> = {
+  [I in keyof P]: PluginBasenames<P[I]>;
+}[number];
 
 export type Basename<P extends readonly Plugin[] = never> = [P] extends [never]
   ? string

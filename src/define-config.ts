@@ -86,24 +86,42 @@ type ProjectField<
  *
  * Replaces four near-identical recursive walkers that differed only in
  * `(Source, K)` pair — see git blame for the pre-R2 shape.
+ *
+ * ## Why a mapped type and not `[infer First, ...infer Rest]`
+ *
+ * The projection is a homomorphic mapped type plus a `[number]` index on
+ * purpose: it is the whole type budget. `defineConfig` resolves these
+ * unions INSIDE the constraint of its `R` type parameter (every rule is
+ * checked against `Rule<AllObserverNames, AllWrites, AllBasenames>`), so
+ * each walk starts tens of instantiation levels deep. A tuple recursion
+ * spends ONE MORE nesting level per plugin on top of that, and
+ * TypeScript's ceiling is 100 levels: measured 2026-12-10 on the
+ * pi-config global steering config (~50 plugins, ~120 inline rules), the
+ * config sat exactly at the limit, so ONE extra `{ name: "scratch" }`
+ * plugin — or ONE extra `PiSteeringPredicates` key — failed the whole
+ * `defineConfig(` call with TS2589 "Type instantiation is excessively
+ * deep and possibly infinite". A config could no longer grow at all.
+ *
+ * A mapped type projects every element in constant depth and yields the
+ * same union: the same config then took 150 extra plugins and 60 extra
+ * predicate keys with `tsc --noEmit` clean. Do not "simplify" this back
+ * into a recursive walker, and do not be tempted by `P[number]` (it
+ * loses the `First extends Plugin` narrowing on non-tuple inputs); the
+ * `src/type-budget.test.ts` fixture pins the depth.
  */
 type FromPluginField<
   P extends readonly Plugin[],
   Source extends "rules" | "observers",
   K extends "name" | "writes",
-> = P extends readonly [infer First, ...infer Rest]
-  ?
-      | (First extends Plugin
-          ? First[Source] extends infer X
-            ? X extends readonly (Rule | Observer)[]
-              ? ProjectField<X, K>
-              : never
-            : never
-          : never)
-      | (Rest extends readonly Plugin[]
-          ? FromPluginField<Rest, Source, K>
-          : never)
-  : never;
+> = {
+  [I in keyof P]: P[I] extends Plugin
+    ? P[I][Source] extends infer X
+      ? X extends readonly (Rule | Observer)[]
+        ? ProjectField<X, K>
+        : never
+      : never
+    : never;
+}[number];
 
 /**
  * Extract the union of observer names registered across:
@@ -215,15 +233,17 @@ type PluginExemptionTargetsOf<PL> = PL extends Plugin
  * Union every plugin's exemption-target literals across the `plugins`
  * tuple — the plugin-shipped counterpart of the rule-name union
  * user-written `exemptions[].rule` is typo-checked against.
+ *
+ * Mapped-type projection for the same reason as {@link FromPluginField}:
+ * a `[infer First, ...infer Rest]` recursion spends one instantiation
+ * nesting level per plugin, and this union is resolved inside
+ * `PluginExemptionsCheck`, i.e. already deep. Constant depth keeps a
+ * global-scale config inside TypeScript's 100-level ceiling
+ * (`src/type-budget.test.ts` pins it).
  */
-type PluginExemptionTargets<P extends readonly Plugin[]> = P extends readonly [
-  infer First,
-  ...infer Rest,
-]
-  ?
-      | PluginExemptionTargetsOf<First>
-      | (Rest extends readonly Plugin[] ? PluginExemptionTargets<Rest> : never)
-  : never;
+type PluginExemptionTargets<P extends readonly Plugin[]> = {
+  [I in keyof P]: PluginExemptionTargetsOf<P[I]>;
+}[number];
 
 /**
  * Compile-time check that every plugin-shipped exemption target exists

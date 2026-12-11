@@ -284,6 +284,26 @@ describe("buildEvaluator: bash basics", () => {
     assert.ok(res && res.block === true);
   });
 
+  for (const cmd of [
+    "run0 git push --force",
+    "run0 -u root --setenv A=b git push --force",
+    "run0 sh -c 'git push --force'",
+    "sudo sh -c 'git push --force'",
+  ]) {
+    it(`catches wrappers (${cmd})`, async () => {
+      // run0 is unwrapped like sudo, and a quoted sh -c script under a
+      // passthrough wrapper reaches the rule whole (unbash-walker #26).
+      // The run0 cases fail on unbash-walker 0.1.0-20260904.0.
+      const evaluator = buildEvaluator(
+        { rules: [NO_FORCE_PUSH] },
+        resolve(),
+        makeHost(),
+      );
+      const res = await evaluator.evaluate(bashEvent(cmd), makeCtx("/repo"), 0);
+      assert.ok(res && res.block === true, `not blocked: ${cmd}`);
+    });
+  }
+
   it("write rules accept RegExp pattern (not just string)", async () => {
     // Bash routing is exact-equality (no regex); RegExp patterns live
     // on write/edit rules (their mechanism is untouched).

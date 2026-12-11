@@ -11,7 +11,6 @@
     "@cad0p/pi-steering": "workspace:*"
   },
   "scripts": {
-    "pretest": "pnpm --filter @cad0p/pi-steering run clean && pnpm --filter @cad0p/pi-steering run build",
     "test": "node --test 'steering.test.ts'",
     "typecheck": "tsc --noEmit"
   }

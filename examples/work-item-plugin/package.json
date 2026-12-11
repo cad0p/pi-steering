@@ -12,7 +12,6 @@
     "@cad0p/unbash-walker": "^0.1.0"
   },
   "scripts": {
-    "pretest": "pnpm --filter @cad0p/pi-steering run clean && pnpm --filter @cad0p/pi-steering run build",
     "test": "node --test 'src/**/*.test.ts'",
     "typecheck": "tsc --noEmit"
   }

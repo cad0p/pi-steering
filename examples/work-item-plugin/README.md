@@ -59,15 +59,16 @@ The canonical references for every pattern this plugin demonstrates live in the 
 ```sh
 # From the repo root:
 pnpm install
+pnpm build
 pnpm --filter @examples/work-item-plugin test
 ```
 
-The `pretest` script builds `@cad0p/pi-steering` first, so the example resolves
-the package through its emitted `dist/` exports. On a fresh clone this
-adds a few seconds on the first run; subsequent runs skip the rebuild if
-nothing changed.
+The example resolves `@cad0p/pi-steering` through its emitted `dist/`
+exports, so build the root package first (`pnpm install` also builds it,
+through `prepare`). Rebuild after changing `src/`.
 
-Or `pnpm -r test` runs all packages' suites including this one.
+Or `pnpm test:examples` cleans and builds the root package once, then runs
+every example's suite, including this one.
 
 ## Consuming this plugin from your own config
 

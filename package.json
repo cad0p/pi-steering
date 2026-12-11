@@ -67,7 +67,7 @@
 		"build": "tsc -p tsconfig.build.json",
 		"prepare": "pnpm build",
 		"test": "node --test 'src/**/*.test.ts'",
-		"test:examples": "pnpm -r test",
+		"test:examples": "pnpm run clean && pnpm run build && pnpm -r --filter './examples/*' test",
 		"typecheck": "tsc --noEmit",
 		"typecheck:examples": "pnpm -r typecheck",
 		"lint": "biome check src/ examples/ skills/ scripts/",

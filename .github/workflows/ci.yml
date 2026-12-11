@@ -37,13 +37,15 @@ jobs:
       - name: Run tests
         run: node --test 'src/**/*.test.ts'
       - name: Build + run example smoke tests
-        # Examples are workspace members depending on the root package;
-        # their pretest builds it, then runs the rule-pack smoke tests
-        # (locks README code blocks against drift).
-        run: pnpm -r test
+        # Examples are workspace members depending on the root package's
+        # dist/. test:examples cleans and builds it once, then runs the
+        # rule-pack smoke tests (locks README code blocks against drift).
+        # The examples must not rebuild dist/ themselves: they run in
+        # parallel, and one would delete it while another loads it (#132).
+        run: pnpm test:examples
       - name: Run steering smoke harness + typecheck examples
-        # dist/ is built by the examples' pretest above; the explicit
-        # build guards against pretest ordering changes. The examples
+        # dist/ is built by test:examples above; the explicit build
+        # guards against that step changing. The examples
         # typecheck (issue #60) needs the same dist/ and runs on the
         # same matrix — canonical example packages must stay
         # type-honest: node --test passes type-broken fixtures, tsc

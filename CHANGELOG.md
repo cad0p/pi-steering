@@ -44,6 +44,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Fail-closed projection for throwing requires:/unless: fns (closes #118) ([#119](https://github.com/cad0p/pi-steering/pull/119))
 - *(core)* Drop the runtime import of pi from evaluator.ts (closes #130) ([#131](https://github.com/cad0p/pi-steering/pull/131))
 - *(core)* Project defineConfig's name unions in constant instantiation depth (closes #139)
+- *(core)* Cross-layer shadowing is non-escalating, and one config file loads once (closes #145)
 
 ### 🚜 Refactor
 

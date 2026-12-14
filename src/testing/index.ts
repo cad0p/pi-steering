@@ -214,13 +214,15 @@ export interface Harness {
    * Production-strictness divergence: `loadHarness` does NOT honor
    * the merged config's `failOnWarnings` flag. Production's
    * `buildSessionRuntime` throws when `failOnWarnings !== false`
-   * (default `true`) AND any warning-class diagnostic is present;
+   * (default `true`) AND any ESCALATING warning-class diagnostic is
+   * present (a warning with `escalates: false` — cross-layer
+   * shadowing — is printed and never thrown);
    * the harness ignores `failOnWarnings` and returns a real
    * evaluator/dispatcher running on the post-collision merged
    * state. Tests intending to use the harness as a "production
    * prediction" should check this array against the strict-mode
    * rule themselves, e.g.
-   * `harness.diagnostics.some(d => d.type === "error" || (config.failOnWarnings !== false && d.type === "warning"))`
+   * `harness.diagnostics.some(d => d.type === "error" || (config.failOnWarnings !== false && d.type === "warning" && d.escalates !== false))`
    * before treating the harness's verdict as production-faithful.
    */
   readonly diagnostics: readonly SteeringDiagnostic[];

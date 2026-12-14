@@ -19,6 +19,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -916,7 +917,7 @@ describe("loader: buildConfig", () => {
     assert.deepEqual(diagnostics, []);
   });
 
-  it("inner rule by same name overrides outer (and stays silent)", () => {
+  it("inner rule by same name overrides outer (non-escalating rule-shadowed)", () => {
     const inner: SteeringConfig = {
       rules: [
         {
@@ -940,8 +941,18 @@ describe("loader: buildConfig", () => {
     const { config: merged, diagnostics } = buildConfig([inner, outer]);
     assert.equal(merged.rules?.length, 1);
     assert.equal(merged.rules?.[0]?.reason, "inner reason");
-    // Cross-layer rule overrides are intentional — no diagnostic.
-    assert.deepEqual(diagnostics, []);
+    // Cross-layer rule overrides are intentional, so the diagnostic is
+    // reported but never escalates: strict mode must keep the engine
+    // armed.
+    const hit = diagnostics.find((d) => d.kind === "rule-shadowed");
+    assert.ok(
+      hit,
+      `expected a rule-shadowed diagnostic; got: ${JSON.stringify(diagnostics)}`,
+    );
+    assert.equal(hit.type, "warning");
+    assert.equal(hit.escalates, false);
+    assert.match(hit.message, /rule "dup"/);
+    assert.match(hit.message, /inner/);
   });
 
   it("records a rule-name-collision diagnostic for within-layer duplicate rules (keeps first)", () => {
@@ -1035,12 +1046,34 @@ describe("loader: buildConfig", () => {
     );
   });
 
-  it("records a plugin-name-collision diagnostic for cross-layer duplicate plugin names; first-wins", () => {
+  it("records a non-escalating plugin-name-collision for cross-layer duplicate plugin names; first-wins", () => {
     const pInner: Plugin = { name: "p", rules: [] };
     const pOuter: Plugin = { name: "p", rules: [] };
     const { config: merged, diagnostics } = buildConfig([
       { plugins: [pInner] },
       { plugins: [pOuter] },
+    ]);
+    assert.equal(merged.plugins?.length, 1);
+    assert.strictEqual(
+      merged.plugins?.[0],
+      pInner,
+      "the inner (project) plugin object must be the one that survives",
+    );
+    const hit = diagnostics.find((d) => d.kind === "plugin-name-collision");
+    assert.ok(
+      hit,
+      `expected a plugin-name-collision diagnostic; got: ${JSON.stringify(diagnostics)}`,
+    );
+    assert.equal(hit.type, "warning");
+    // The whole point of the fix: a name both layers register is
+    // resolved by the merge, so strict mode must not throw on it.
+    assert.equal(hit.escalates, false);
+    assert.match(hit.message, /duplicate plugin "p"/);
+  });
+
+  it("keeps a WITHIN-layer duplicate plugin escalating (authoring mistake)", () => {
+    const { config: merged, diagnostics } = buildConfig([
+      { plugins: [{ name: "p" }, { name: "p" }] },
     ]);
     assert.equal(merged.plugins?.length, 1);
     const hit = diagnostics.find((d) => d.kind === "plugin-name-collision");
@@ -1049,7 +1082,12 @@ describe("loader: buildConfig", () => {
       `expected a plugin-name-collision diagnostic; got: ${JSON.stringify(diagnostics)}`,
     );
     assert.equal(hit.type, "warning");
-    assert.match(hit.message, /duplicate plugin "p"/);
+    assert.notEqual(
+      hit.escalates,
+      false,
+      "one config listing a plugin twice is a mistake strict mode must still surface",
+    );
+    assert.match(hit.message, /within a single config layer/);
   });
 
   it("records an observer-name-collision diagnostic for within-layer duplicates", () => {
@@ -1071,7 +1109,7 @@ describe("loader: buildConfig", () => {
     assert.match(hit.message, /duplicate observer "o"/);
   });
 
-  it("inner observer by same name overrides outer (and stays silent)", () => {
+  it("inner observer by same name overrides outer (non-escalating observer-shadowed)", () => {
     const innerFn = () => {};
     const outerFn = () => {};
     const { config: merged, diagnostics } = buildConfig([
@@ -1085,9 +1123,16 @@ describe("loader: buildConfig", () => {
       "inner-layer observer should win on cross-layer name collision",
     );
     // Cross-layer observer overrides are the intended customization
-    // path — mirror the cross-layer rule-override test and assert no
-    // diagnostic fires. Only within-layer duplicates record one.
-    assert.deepEqual(diagnostics, []);
+    // path — mirror the cross-layer rule-override test: one
+    // non-escalating diagnostic, never a throw.
+    const hit = diagnostics.find((d) => d.kind === "observer-shadowed");
+    assert.ok(
+      hit,
+      `expected an observer-shadowed diagnostic; got: ${JSON.stringify(diagnostics)}`,
+    );
+    assert.equal(hit.type, "warning");
+    assert.equal(hit.escalates, false);
+    assert.match(hit.message, /observer "shared"/);
   });
 
   it("records an error-class tracker-name-collision diagnostic when two plugins claim the same tracker", () => {
@@ -1212,11 +1257,12 @@ describe("loader: buildConfig", () => {
     );
   });
 
-  it("cross-layer same-name rules override silently (inner wins)", () => {
+  it("cross-layer same-name rules override inner-wins with one non-escalating diagnostic", () => {
     // Post-cut (#72) there is no engine defaults layer; the documented
     // customization path (declare a same-named rule in an inner layer)
-    // keeps its silent inner-wins merge.
-    const { config: merged } = buildConfig([
+    // keeps its inner-wins merge. Since the loader stopped staying
+    // silent about shadowing, it says so once — without escalating.
+    const { config: merged, diagnostics } = buildConfig([
       {
         rules: [
           {
@@ -1245,6 +1291,9 @@ describe("loader: buildConfig", () => {
     );
     assert.equal(merged.rules?.[0]?.reason, "u");
     assert.equal(merged.defaultNoOverride, true);
+    const shadowed = diagnostics.filter((d) => d.kind === "rule-shadowed");
+    assert.equal(shadowed.length, 1);
+    assert.equal(shadowed[0]?.escalates, false);
   });
 
   it("unions exemptions across layers — ACCUMULATION, no inner-wins", () => {
@@ -1310,9 +1359,8 @@ describe("loader: loadSteeringConfig", () => {
 
   it("project rule overrides global rule by name", async () => {
     // End-to-end: the project layer's rule shadows the global layer's
-    // same-named rule (project wins on name-keyed merge), with no
-    // collision diagnostic — cross-layer override is the documented
-    // customization path.
+    // same-named rule (project wins on name-keyed merge) and the
+    // shadowing is reported once, non-escalating.
     const cwd = join(tmp, "proj");
     mkdirSync(cwd, { recursive: true });
     writeConfig(
@@ -1330,7 +1378,40 @@ describe("loader: loadSteeringConfig", () => {
     const { config: merged, diagnostics } = await loadSteeringConfig(cwd);
     assert.equal(merged.rules?.length, 1);
     assert.equal(merged.rules?.[0]?.reason, "project");
+    assert.deepEqual(
+      diagnostics.map((d) => `${d.type}:${d.kind}:${d.escalates}`),
+      ["warning:rule-shadowed:false"],
+    );
+  });
+
+  it("loads ONE layer when the global config file is a symlink to the project file", async () => {
+    // Same file, two layer names: realpath dedupe must import it once
+    // and stay silent (no shadowing to report, no double registration).
+    const cwd = join(tmp, "linked");
+    mkdirSync(cwd, { recursive: true });
+    const project = join(cwd, ".pi", "steering", "index.ts");
+    writeConfig(
+      project,
+      configModule(
+        `{ plugins: [{ name: "shared", rules: [{ name: "r", tool: "bash", command: "never", reason: "r" }] }] }`,
+      ),
+    );
+    const globalDir = join(tmp, ".pi", "agent", "steering");
+    mkdirSync(globalDir, { recursive: true });
+    symlinkSync(project, join(globalDir, "index.ts"));
+
+    const { layers, diagnostics } = await loadConfigs(cwd);
+    assert.equal(layers.length, 1, "the file must be imported once");
+    assert.equal(layers[0]?.plugins?.[0]?.name, "shared");
     assert.deepEqual(diagnostics, []);
+
+    const e2e = await loadSteeringConfig(cwd);
+    assert.equal(e2e.config.plugins?.length, 1);
+    assert.deepEqual(
+      e2e.diagnostics,
+      [],
+      "one file reached through two layers must not read as a collision",
+    );
   });
 
   it("surfaces both loader-side and merge-side diagnostics in a single array", async () => {

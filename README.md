@@ -76,6 +76,10 @@ pi-steering resolves exactly two layers, mirroring pi's own settings model:
 
 The project layer is merged INNERMOST: on rule/plugin/observer-name collision the project entry wins, so a project can override or soften a global rule by declaring the same name. There is no walk-up discovery — intermediate directories contribute nothing, and nothing below `~/.pi/agent/` is special-cased.
 
+**Shadowing is reported, never fatal.** A name declared by both layers produces one non-escalating diagnostic (`plugin-name-collision`, `rule-shadowed`, `observer-shadowed`): the project copy runs, the global copy is ignored, and the engine keeps loading — even with `failOnWarnings: true`. Sharing one plugin file between a repo's project layer and your global layer is a supported arrangement, not a config error.
+
+**One file, two layers, one load.** Each layer's config file is keyed by its resolved realpath, so a file reached twice (a global `steering/` symlinked into the project's `.pi/steering/`, a `PI_CODING_AGENT_DIR` inside the checkout) is imported once and produces no diagnostic — the same way pi's own resource loader skips a resource it has already loaded.
+
 **Breaking change (v0.2.0): the old global location `~/.pi/steering/` is no longer loaded** — no alias, no deprecation diagnostic. The only situation where it still works is launching pi from `$HOME` itself, where `<cwd>/.pi/steering/` happens to be `~/.pi/steering/`. Migrate with:
 
 ```bash
@@ -270,7 +274,7 @@ The important bits worth stressing:
 - **One parse, many rules.** The AST walk happens once per tool call; every rule sees the same extracted refs and walker state. Adding rules is cheap.
 - **Per-ref evaluation.** `cd /tmp && git log` evaluates the `git log` rule AT cwd `/tmp`, not at `/original`. Walker trackers (cwd by default; branch via the git plugin) update state as refs flow through the command chain.
 - **Source-tagged reasons.** Block reasons carry `[steering:<rule>@<source>]` where source is `user` or the shipping plugin name. The agent can see both what fired and where to look it up. Every block reason is prefixed with a fixed preamble — `This tool call was not executed; blocked by a steering rule:` — so the message always states the tool call never executed (issue #85).
-- **First match wins.** Rule order matters within a layer, and the project layer beats the global layer on rule-name collision.
+- **First match wins.** Rule order matters within a layer, and the project layer beats the global layer on rule-name collision (reported as a non-escalating `rule-shadowed`).
 
 ## Authoring rules
 
@@ -1042,7 +1046,7 @@ Strict mode = `failOnWarnings: true`, the default. Opt out per-config-layer with
 
 If your steering config fails to load (a plugin throws during import, a syntax error in `index.ts`, `pnpm` fails to resolve a dependency), the failure surfaces at the **first `session_start`** of each session: the bridge catches strict-mode aggregate diagnostics and writes the **full aggregated body** to `console.error` **and** shows it as an in-chat error notification (toast). The session runs **unsteered** (fail-closed — the same as an extension that failed to load). A broken config is **no longer fatal at boot**: pi opens normally, the toast tells you exactly what's wrong, and you can fix it.
 
-Default behavior: any warning-class loader/merger diagnostic (cross-layer plugin name collision, within-layer rule/observer collision, predicate-key collision, etc.) escalates to the same aggregate throw at session start. Error-class diagnostics (tracker-name collision, reserved-name violations) ALWAYS throw. The aggregated message lists every diagnostic with errors first, one bullet per issue. Non-diagnostic engine errors are rethrown and render as a regular `Extension "..." error:` line — they are never mislabeled as config issues.
+Default behavior: any warning-class loader/merger diagnostic (within-layer rule/observer collision, predicate-key collision, a failing import, a stray file, etc.) escalates to the same aggregate throw at session start. Error-class diagnostics (tracker-name collision, reserved-name violations) ALWAYS throw. **The exception is cross-layer shadowing** — `plugin-name-collision`, `rule-shadowed`, `observer-shadowed` — which is warning-class with `escalates: false`: it prints on stderr, but never throws, because the merger has already resolved it (the project copy is the one that runs). The aggregated message lists every diagnostic with errors first, one bullet per issue. Non-diagnostic engine errors are rethrown and render as a regular `Extension "..." error:` line — they are never mislabeled as config issues.
 
 Opt out of warning-class escalation by setting `failOnWarnings: false` on any layer of your config:
 

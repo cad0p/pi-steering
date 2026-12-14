@@ -21,6 +21,7 @@ import {
   globSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -325,6 +326,18 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
  * returned object. The loader does not log to `console.warn` directly
  * — the bridge runtime owns the policy decision (throw vs. log) once
  * it has collected diagnostics from every source.
+ *
+ * File identity: each layer's discovered config file is keyed by its
+ * realpath, and a file already imported in this call is skipped
+ * silently (no diagnostic, no second import). Both layers discover
+ * independently, so one file can be reached twice — a global layer
+ * symlinked to the project layer's directory, a
+ * `PI_CODING_AGENT_DIR` pointing inside the checkout, a shared
+ * `steering/` directory. Importing it twice would register its
+ * plugins and rules twice under the same names, which is exactly the
+ * shadowing the merge then has to resolve. pi's own resource loader
+ * keys resources by resolved path and drops the duplicate without a
+ * word, and so does this one.
  */
 export async function loadConfigs(
   cwd: string,
@@ -335,6 +348,9 @@ export async function loadConfigs(
 }> {
   const layers: SteeringConfig[] = [];
   const diagnostics: SteeringDiagnostic[] = [];
+  // Realpaths of the config files already imported in this call —
+  // shared by both layers so the second one cannot double-load a file.
+  const loadedConfigFiles = new Set<string>();
   if (opts?.projectLayerTrusted === false) {
     // Gate: nothing of the project layer is inspected beyond the
     // candidate probe — no stray scan, no coexistence diagnostic,
@@ -350,9 +366,21 @@ export async function loadConfigs(
       });
     }
   } else {
-    await loadLayer(cwd, ".pi/steering", layers, diagnostics);
+    await loadLayer(
+      cwd,
+      ".pi/steering",
+      layers,
+      diagnostics,
+      loadedConfigFiles,
+    );
   }
-  await loadLayer(resolveAgentDir(), "steering", layers, diagnostics);
+  await loadLayer(
+    resolveAgentDir(),
+    "steering",
+    layers,
+    diagnostics,
+    loadedConfigFiles,
+  );
   return { layers, diagnostics };
 }
 
@@ -361,16 +389,22 @@ export async function loadConfigs(
  * coexistence diagnostic, stray-file scan, dynamic import). Shared by
  * the project layer (`cwd` + `.pi/steering`) and the global layer
  * (`agentDir` + `steering`).
+ *
+ * `loadedRealPaths` carries the realpaths already imported this call
+ * (see {@link loadConfigs}). A hit returns before the coexistence
+ * diagnostic and before the import: one file reached through two
+ * layers loads once and says nothing.
  */
 async function loadLayer(
   dir: string,
   slot: string,
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
+  loadedRealPaths: Set<string>,
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
-  if (diagnostic !== null) diagnostics.push(diagnostic);
   if (file === null) {
+    if (diagnostic !== null) diagnostics.push(diagnostic);
     // Surface stray files under `<slot>/` that the loader won't pick
     // up. Only check when the directory exists but has no `index.ts`
     // — otherwise a project without any steering directory would
@@ -388,6 +422,19 @@ async function loadLayer(
     }
     return;
   }
+  // Realpath (not the candidate path): a symlinked layer file has two
+  // names and one identity. `realpathSync` can only fail on a race
+  // with an unlink; falling back to the candidate path keeps the
+  // pre-dedupe behavior for that one load instead of skipping it.
+  let realPath: string;
+  try {
+    realPath = realpathSync(file);
+  } catch {
+    realPath = file;
+  }
+  if (loadedRealPaths.has(realPath)) return;
+  loadedRealPaths.add(realPath);
+  if (diagnostic !== null) diagnostics.push(diagnostic);
   try {
     layers.push(await importConfigFile(file));
   } catch (err) {
@@ -410,8 +457,20 @@ async function loadLayer(
 
 /**
  * Collect plugins across layers, recording a diagnostic for each
- * cross-layer duplicate plugin name. First-registered wins (inner
- * layer is first — matches pi's project-local → global convention).
+ * duplicate plugin name. First-registered wins (inner layer is first —
+ * matches pi's project-local → global convention).
+ *
+ * Two shapes, deliberately different severities:
+ *   - CROSS-LAYER duplicate (the project layer and the global layer
+ *     both register `name`): a warning with `escalates: false`. The
+ *     inner copy runs, the outer is dropped, and the engine keeps
+ *     going — strict mode must never turn "the same plugin is declared
+ *     twice" into a session with no steering at all. This is the
+ *     documented shadowing path, and the shape a shared plugin file
+ *     imported by both layers produces.
+ *   - WITHIN-LAYER duplicate (one config lists `name` twice): an
+ *     authoring mistake, so the warning keeps its escalating
+ *     severity.
  *
  * The caller is responsible for unioning `config.disabledPlugins`
  * across layers and passing the result as `disabledPlugins` (see
@@ -433,14 +492,32 @@ function mergePlugins(
   const out: Plugin[] = [];
   for (const layer of layers) {
     if (!layer.plugins) continue;
+    const seenInLayer = new Set<string>();
     for (const plugin of layer.plugins) {
+      const duplicateInLayer = seenInLayer.has(plugin.name);
+      seenInLayer.add(plugin.name);
       if (seen.has(plugin.name)) {
         if (!disabledPlugins.has(plugin.name)) {
-          diagnostics.push({
-            type: "warning",
-            kind: "plugin-name-collision",
-            message: `duplicate plugin "${plugin.name}"; keeping first-registered entry.`,
-          });
+          diagnostics.push(
+            duplicateInLayer
+              ? {
+                  type: "warning",
+                  kind: "plugin-name-collision",
+                  message:
+                    `duplicate plugin "${plugin.name}" within a single ` +
+                    "config layer; keeping the first-registered entry.",
+                }
+              : {
+                  type: "warning",
+                  kind: "plugin-name-collision",
+                  // Documented shadowing, not an authoring mistake: the
+                  // inner copy runs, the engine keeps running.
+                  escalates: false,
+                  message:
+                    `duplicate plugin "${plugin.name}"; the inner (project) ` +
+                    "copy is used and the outer one is ignored.",
+                },
+          );
         }
         continue;
       }
@@ -457,9 +534,11 @@ function mergePlugins(
  * "first layer that mentions a given rule name wins for its slot".
  *
  * Records a diagnostic on duplicate names WITHIN a single layer
- * (authoring mistake) — mirrors {@link mergeObservers}. Cross-layer
- * collisions stay silent: overriding a rule by name is the documented
- * customization path.
+ * (authoring mistake, escalating) — mirrors {@link mergeObservers}.
+ * Cross-layer shadowing records `rule-shadowed` with
+ * `escalates: false`: the inner declaration is the one that runs,
+ * which is the documented customization path, so it is reported
+ * without ever being fatal.
  *
  * Disabled rules are merged but exempt from collision detection (see
  * {@link mergePlugins} for rationale).
@@ -487,9 +566,23 @@ function mergeRules(
         continue;
       }
       seenInLayer.add(rule.name);
-      if (!byName.has(rule.name)) {
-        byName.set(rule.name, rule);
+      if (byName.has(rule.name)) {
+        // Cross-layer: the inner declaration already claimed the slot
+        // and is the one that runs. Reported, never escalated.
+        if (!disabledRules.has(rule.name)) {
+          diagnostics.push({
+            type: "warning",
+            kind: "rule-shadowed",
+            escalates: false,
+            message:
+              `rule "${rule.name}" is declared by both layers; the inner ` +
+              "(project) declaration is the one that runs, the outer one " +
+              "is ignored.",
+          });
+        }
+        continue;
       }
+      byName.set(rule.name, rule);
     }
   }
   return [...byName.values()];
@@ -498,8 +591,9 @@ function mergeRules(
 /**
  * Merge observers across layers — inner layer's observer name
  * overrides outer. Records a diagnostic on duplicate names WITHIN a
- * single layer (authoring mistake); cross-layer overrides are silent
- * (intentional customization).
+ * single layer (authoring mistake, escalating); cross-layer shadowing
+ * records `observer-shadowed` with `escalates: false` — the inner
+ * observer is the one that runs, reported without being fatal.
  */
 function mergeObservers(
   layers: readonly SteeringConfig[],
@@ -519,9 +613,19 @@ function mergeObservers(
         continue;
       }
       seenInLayer.add(obs.name);
-      if (!byName.has(obs.name)) {
-        byName.set(obs.name, obs);
+      if (byName.has(obs.name)) {
+        diagnostics.push({
+          type: "warning",
+          kind: "observer-shadowed",
+          escalates: false,
+          message:
+            `observer "${obs.name}" is declared by both layers; the inner ` +
+            "(project) declaration is the one that runs, the outer one " +
+            "is ignored.",
+        });
+        continue;
       }
+      byName.set(obs.name, obs);
     }
   }
   return [...byName.values()];
@@ -631,10 +735,11 @@ function detectTrackerNameCollisions(
  * (issue #72): the merged config contains exactly what the layers
  * declare.
  *
- * Cross-layer plugin name collisions, within-layer rule + observer
- * name collisions, and cross-layer tracker name collisions surface
- * as structured {@link SteeringDiagnostic} entries on the returned
- * object. Predicate-key + tracker-extension collisions are detected
+ * Duplicate plugin names (cross-layer, and within one layer),
+ * cross-layer rule + observer shadowing, within-layer rule + observer
+ * name collisions, and cross-layer tracker name collisions surface as
+ * structured {@link SteeringDiagnostic} entries on the returned
+ * object. The cross-layer kinds carry `escalates: false`. Predicate-key + tracker-extension collisions are detected
  * in `resolvePlugins`, not here — buildConfig handles cross-layer and
  * within-layer name-collision shapes only.
  */

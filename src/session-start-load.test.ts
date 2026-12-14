@@ -315,16 +315,24 @@ describe("session_start: throws on diagnostics", () => {
     ]);
   });
 
-  it("throws on plugin-name-collision (warning-class, failOnWarnings default)", async () => {
-    // Project and global layers ship the same plugin name. The
-    // collision is warning-class but escalates under the default
-    // `failOnWarnings: true`.
+  it("WARNS but never throws on a cross-layer plugin-name collision (failOnWarnings default)", async () => {
+    // Project and global layers ship the same plugin name. Before the
+    // fix this threw the aggregate away and left the session with no
+    // rails at all; now it is one non-escalating warning and the
+    // engine stays armed.
     const inner = join(tmpHome, "inner");
     mkdirSync(inner, { recursive: true });
     writeSteeringSingleFileConfig(
       inner,
       `export default {
-				plugins: [{ name: "shared" }],
+				plugins: [
+					{
+						name: "shared",
+						rules: [
+							{ name: "no-mkfs", tool: "bash", command: "mkfs", reason: "day mode" },
+						],
+					},
+				],
 			};`,
     );
     mkdirSync(join(tmpHome, ".pi", "agent"), { recursive: true });
@@ -337,11 +345,70 @@ describe("session_start: throws on diagnostics", () => {
     );
     const mock = makeMockPi();
     await register(mock.api as ExtensionAPI);
+    const notifications = makeNotifyRecorder();
     // cwd flows via the fired ctx — the project layer is `inner`.
-    await expectSessionStartThrow(mock, inner, [
-      /\[warning\]/,
-      /plugin "shared"/,
-    ]);
+    await fireSessionStart(mock, inner, "startup", notifications);
+
+    assert.deepEqual(
+      notifications.messages,
+      [],
+      `a shadowed plugin name must not surface as an error toast; got: ${JSON.stringify(notifications.messages)}`,
+    );
+    assert.deepEqual(capturedErrors, []);
+    const warn = capturedWarns.find((m) => /plugin "shared"/.test(m));
+    assert.ok(
+      warn !== undefined,
+      `expected the shadowing warn on console.warn; got: ${JSON.stringify(capturedWarns)}`,
+    );
+    assert.match(warn, /\[warning\]/);
+
+    // The engine is armed: the inner copy's rule still refuses.
+    const blocked = await fireBashToolCall(
+      mock,
+      "mkfs -t ext4 /dev/sdz",
+      inner,
+    );
+    assert.equal(
+      (blocked as { block?: boolean } | undefined)?.block,
+      true,
+      "the duplicated plugin's rule must still refuse the tool call",
+    );
+  });
+
+  it("keeps every rail armed when one plugin is registered by both layers", async () => {
+    // Regression for the disarm: a plugin registered in BOTH layers
+    // used to throw the whole runtime away, so an unrelated plugin's
+    // rail (the shipped rm plugin, declared only in the global layer)
+    // stopped refusing too. `rm -rf /` must stay refused.
+    const inner = join(tmpHome, "inner");
+    mkdirSync(inner, { recursive: true });
+    writeSteeringSingleFileConfig(
+      inner,
+      `export default {
+				plugins: [{ name: "piercloud-day", rules: [] }],
+			};`,
+    );
+    mkdirSync(join(tmpHome, ".pi", "agent"), { recursive: true });
+    writeFileSync(
+      join(tmpHome, ".pi", "agent", "steering.ts"),
+      `import rmPlugin from ${JSON.stringify(new URL("./plugins/rm/index.ts", import.meta.url).href)};
+			export default {
+				plugins: [rmPlugin, { name: "piercloud-day", rules: [] }],
+			};`,
+      "utf8",
+    );
+    const mock = makeMockPi();
+    await register(mock.api as ExtensionAPI);
+    const notifications = makeNotifyRecorder();
+    await fireSessionStart(mock, inner, "startup", notifications);
+    assert.deepEqual(notifications.messages, []);
+
+    const blocked = await fireBashToolCall(mock, "rm -rf /", inner);
+    assert.equal(
+      (blocked as { block?: boolean } | undefined)?.block,
+      true,
+      "the shipped rm rail must survive a cross-layer duplicate plugin",
+    );
   });
 
   it("throws on per-layer import failure", async () => {

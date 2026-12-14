@@ -20,7 +20,11 @@
  * reserved-name / invalid-name diagnostics) are aggregated here.
  * Any error-class diagnostic always escalates to a thrown error;
  * warning-class diagnostics escalate when `failOnWarnings !== false`
- * on the merged config (default: true). Otherwise warnings are
+ * on the merged config (default: true) — UNLESS they carry
+ * `escalates: false`, which the loader sets on the cross-layer
+ * shadowing kinds (`plugin-name-collision`, `rule-shadowed`,
+ * `observer-shadowed`): those describe a name the inner layer already
+ * won, so they are printed and never thrown. Otherwise warnings are
  * emitted to `console.warn` for legacy fail-soft semantics.
  *
  * The bridge defers the build to the first `session_start` on each
@@ -267,7 +271,16 @@ export async function buildSessionRuntime(
 
   const hasError = aggregated.some((d) => d.type === "error");
   const hasWarning = aggregated.some((d) => d.type === "warning");
-  if (hasError || (treatWarningsAsErrors && hasWarning)) {
+  // `escalates: false` = the merger already resolved this one (the
+  // inner layer's copy is the one that runs). Strict mode leaves it out
+  // of the throw decision but still prints it in the warning loop
+  // below, so a name declared by both layers costs a line of output,
+  // never the session's rails. Error-class diagnostics ignore the flag
+  // by contract: the engine cannot operate safely with one present.
+  const hasEscalatingWarning = aggregated.some(
+    (d) => d.type === "warning" && d.escalates !== false,
+  );
+  if (hasError || (treatWarningsAsErrors && hasEscalatingWarning)) {
     throw new Error(formatAggregatedDiagnostics(aggregated));
   }
   if (hasWarning) {

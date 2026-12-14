@@ -2464,15 +2464,19 @@ export interface SteeringConfig {
  *   - LOADER (`layer-project-untrusted`, `layer-form-coexistence`,
  *     `layer-import-failed`, `layer-stray-file`,
  *     `plugin-name-collision`, `rule-name-collision`,
- *     `observer-name-collision`, `tracker-name-collision`) — produced
+ *     `observer-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`, `tracker-name-collision`) — produced
  *     while walking up the
  *     filesystem, importing per-layer config files, and merging
  *     layers into a single effective config. The collision kinds in
  *     this group flag duplicates surfaced during layer merge — most
  *     are user-authored (`plugin-name-collision`, `rule-name-collision`,
- *     `observer-name-collision`), but `tracker-name-collision` flags
+ *     `observer-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`), but `tracker-name-collision` flags
  *     duplicate plugin-shipped trackers when those plugins surface
- *     together via the merge.
+ *     together via the merge. The cross-layer kinds
+ *     (`plugin-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`) never escalate.
  *   - PLUGIN-MERGER (`predicate-collision`, `observer-collision`,
  *     `rule-collision`, `descriptor-collision`, `invalid-descriptor`,
  *     `extension-orphan`, `reserved-tracker-name`,
@@ -2532,21 +2536,43 @@ export type SteeringDiagnosticKind =
   /**
    * Two layers register a plugin with the same `name`. The inner
    * (closer to cwd) layer wins; the outer layer's plugin is dropped.
+   * Cross-layer only — a duplicate inside ONE layer is an authoring
+   * mistake and uses the same kind with an escalating severity; see
+   * {@link SteeringDiagnostic.escalates}. Never fatal: shadowing a
+   * plugin by name is the documented customization path, so the
+   * engine keeps running.
    */
   | "plugin-name-collision"
   /**
    * A single layer declares two rules under the same `name`. The
    * first-declared rule survives; subsequent duplicates are dropped.
-   * Cross-layer rule shadowing is intentional and not flagged.
+   * Cross-layer rule shadowing uses {@link
+   * SteeringDiagnosticKind | rule-shadowed} instead.
    */
   | "rule-name-collision"
   /**
    * A single layer declares two observers under the same `name`.
    * The first-declared observer survives; subsequent duplicates are
-   * dropped. Cross-layer observer shadowing is intentional and not
-   * flagged.
+   * dropped. Cross-layer observer shadowing uses {@link
+   * SteeringDiagnosticKind | observer-shadowed} instead.
    */
   | "observer-name-collision"
+  /**
+   * Both layers declare a user-config rule under the same `name`.
+   * The inner (project) declaration is the one that runs; the outer
+   * one is shadowed. Non-escalating by construction (see {@link
+   * SteeringDiagnostic.escalates}): overriding a global rule from a
+   * project layer is the documented customization path, so this is
+   * reported, never fatal.
+   */
+  | "rule-shadowed"
+  /**
+   * Both layers declare a user-config observer under the same
+   * `name`. Same contract as {@link
+   * SteeringDiagnosticKind | rule-shadowed}: the project copy runs,
+   * the diagnostic never escalates.
+   */
+  | "observer-shadowed"
   /**
    * Two plugins both register a tracker under the same name. Always
    * an error — two plugins claiming the same state dimension is a
@@ -2705,7 +2731,10 @@ export interface SteeringDiagnostic {
    *     body by construction (the aggregator filters error/warning
    *     only). Surfaces via `console.info` (runtime) or stderr (CLI).
    *   - `"warning"` — informational; safe to ignore in legacy
-   *     fail-soft mode.
+   *     fail-soft mode. Escalates to a thrown error under strict
+   *     mode (`failOnWarnings !== false`, the default) UNLESS the
+   *     diagnostic sets {@link SteeringDiagnostic.escalates} to
+   *     `false`.
    *   - `"error"` — pi-steering cannot operate safely with this
    *     issue present (e.g. tracker name collision); always escalates
    *     to a thrown error regardless of the user's strict-mode
@@ -2718,6 +2747,32 @@ export interface SteeringDiagnostic {
 
   /** Agent-facing message; includes context like layer path or names. */
   message: string;
+
+  /**
+   * `false` = render this warning, but never promote it to the
+   * strict-mode throw. Default `true` (absent) keeps the historical
+   * "any warning kills the runtime" contract.
+   *
+   * Only warning-class diagnostics honour it — an error-class
+   * diagnostic always escalates, because the engine cannot operate
+   * safely with one present.
+   *
+   * Who sets it: the loader's cross-layer shadowing kinds
+   * (`plugin-name-collision`, `rule-shadowed`,
+   * `observer-shadowed`). A name declared by BOTH the project layer
+   * and the global layer is the documented customization path — the
+   * inner copy wins and the outer one is dropped — so it must cost
+   * a line of output at most, never the whole engine. Before this
+   * field existed, one duplicated plugin name (the project layer and
+   * the user's global layer importing the same plugin file, say)
+   * threw the aggregate, left the bridge with no runtime, and every
+   * tool call in the session ran unguarded.
+   *
+   * Consumers: `buildSessionRuntime` (the throw/warn policy), and
+   * embedders that mirror it — `loadHarness` documents the same
+   * predicate for tests predicting production.
+   */
+  escalates?: boolean;
 
   /**
    * Source path, when applicable. Per kind:

@@ -13,7 +13,31 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { EvaluatorHost } from "./evaluator.ts";
+import { ENGINE_ERROR_PREAMBLE } from "./helpers/block-reason-preamble.ts";
 import { buildSessionRuntime } from "./internal/session-runtime.ts";
+
+/**
+ * The tools that CHANGE something. While the config has not loaded, these are
+ * refused (see {@link disabledReason}) and nothing else is: `read`, `grep` and
+ * the rest stay usable, so an agent can diagnose and fix the config instead of
+ * being locked out of its own session.
+ */
+const MUTATING_TOOLS: ReadonlySet<string> = new Set(["bash", "write", "edit"]);
+
+/**
+ * The refusal an agent reads while the config will not load: the tool call did
+ * not run, WHY (the diagnostics), and what unblocks it.
+ */
+function disabledReason(diagnostics: string): string {
+  return (
+    `${ENGINE_ERROR_PREAMBLE}\n\n` +
+    "pi-steering could not load this session's configuration, so every mutating " +
+    "tool call is REFUSED rather than run unguarded — the rails are missing, not " +
+    "satisfied. Fix the config (or the checkout it composes from), restart pi, " +
+    "and they come back.\n\n" +
+    diagnostics
+  );
+}
 
 /**
  * Pi extension factory. Wires the steering engine onto pi's
@@ -39,19 +63,27 @@ import { buildSessionRuntime } from "./internal/session-runtime.ts";
  *                         gated on pi's RESOLVED project-trust decision
  *                         (`ctx.isProjectTrusted()`, captured before the
  *                         await; absent → gate inert); the global layer
- *                         always loads. Build failures surface
- *                         per the strict-mode contract: an aggregate
- *                         diagnostic throw renders the full body via
- *                         `console.error` + an in-chat `ui.notify`
- *                         ("error") and leaves the session unsteered
- *                         (fail-closed); any other error is rethrown
- *                         and stays loud. Later `session_start`s on
+ *                         always loads. A build failure — an invalid
+ *                         config OR any thrown error — is LOUD and
+ *                         FAIL-CLOSED (2026-12-15): the full body goes
+ *                         to `console.error` and an in-chat
+ *                         `ui.notify` ("error"), and from then on every
+ *                         MUTATING tool call (bash / write / edit) is
+ *                         REFUSED with that body as the reason until the
+ *                         config loads. The session is never silently
+ *                         unsteered — which used to be exactly what a
+ *                         rejected config looked like: every command
+ *                         unguarded, and a test reading "allowed".
+ *                         Read-only tools keep working, so an agent can
+ *                         still diagnose and fix the config. Later
+ *                         `session_start`s on
  *                         the same instance are no-ops (safety net;
  *                         fresh instance per session — `/reload`,
  *                         `/new`, `/resume`, `/fork` re-validate).
  *   - `tool_call` / `tool_result` — route through the evaluator and
- *     dispatcher when the runtime is built; return `undefined`
- *     (unsteered) while unbuilt. See {@link buildSessionRuntime}.
+ *     dispatcher when the runtime is built; while unbuilt, the
+ *     failed-load guard above refuses the mutating tools and every
+ *     other call passes. See {@link buildSessionRuntime}.
  *
  * Exported as the default export per pi's extension convention.
  *
@@ -64,6 +96,13 @@ export default function register(
 ): void {
   let agentLoopIndex = 0;
   let runtime: Awaited<ReturnType<typeof buildSessionRuntime>> | null = null;
+  /**
+   * Why the runtime is not there, when the build failed. Null means
+   * "not built YET". While set, {@link MUTATING_TOOLS} are refused with
+   * this text: an unloadable config must not become a session with no
+   * steering (see the `session_start` note above).
+   */
+  let disabled: string | null = null;
 
   const build = deps.buildSessionRuntime ?? buildSessionRuntime;
   const host: EvaluatorHost = { exec: pi.exec, appendEntry: pi.appendEntry };
@@ -93,23 +132,31 @@ export default function register(
       const projectLayerTrusted = ctx.isProjectTrusted?.() ?? true;
       runtime = await build(ctx.cwd, host, { projectLayerTrusted });
     } catch (err) {
-      if (
-        !(err instanceof Error) ||
-        !/^\d+ config issues?:/.test(err.message)
-      ) {
-        throw err;
-      }
-      const body = err.message;
+      // EVERY build failure, not only the aggregate diagnostics throw: a
+      // failing import, a throwing plugin, a bad layer — all of them left
+      // the session UNSTEERED and silent before this. `throw err` was the
+      // worst shape of the three: pi caught it outside this file and the
+      // rails simply were not there.
+      const body = err instanceof Error ? err.message : String(err);
+      disabled = body;
       console.error(`[pi-steering] ${body}`);
-      ui.notify(`pi-steering disabled (strict mode): ${body}`, "error");
+      ui.notify(
+        "pi-steering FAILED TO LOAD — bash, write and edit are REFUSED, not " +
+          `run unguarded, until the config loads again: ${body}`,
+        "error",
+      );
     }
   });
 
-  pi.on("tool_call", (event, ctx) =>
-    runtime
-      ? runtime.evaluator.evaluate(event, ctx, agentLoopIndex)
-      : undefined,
-  );
+  pi.on("tool_call", (event, ctx) => {
+    if (runtime !== null) {
+      return runtime.evaluator.evaluate(event, ctx, agentLoopIndex);
+    }
+    if (disabled !== null && MUTATING_TOOLS.has(event.toolName)) {
+      return { block: true, reason: disabledReason(disabled) };
+    }
+    return undefined;
+  });
 
   pi.on("tool_result", (event, ctx) =>
     runtime

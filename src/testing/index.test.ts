@@ -109,7 +109,7 @@ const TEST_STRICT_FACTS = {
 
 describe("loadHarness", () => {
   it("builds evaluator + dispatcher from a minimal (empty) config", async () => {
-    const h = loadHarness({ config: {} });
+    const h = loadHarness({ allowInvalidConfig: true, config: {} });
     // evaluator fires: allow (no rules → undefined).
     const res = await h.evaluate(
       {
@@ -145,7 +145,10 @@ describe("loadHarness", () => {
     // The former defaults-injection harness flag is gone (#72):
     // harness callers construct configs explicitly, declaring each
     // shipping plugin they want active.
-    const h = loadHarness({ config: { plugins: [gitPlugin] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [gitPlugin] },
+    });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -161,7 +164,7 @@ describe("loadHarness", () => {
   });
 
   it("empty config stays rule-free (nothing is injected)", async () => {
-    const h = loadHarness({ config: {} });
+    const h = loadHarness({ allowInvalidConfig: true, config: {} });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -193,7 +196,10 @@ describe("loadHarness", () => {
       },
       rules: [rule],
     };
-    const h = loadHarness({ config: { plugins: [plugin] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     assert.ok(h.resolved.predicates["always"] !== undefined);
     assert.equal(h.resolved.rules.length, 1);
     assert.equal(h.resolved.rules[0]!.name, "no-cowsay");
@@ -213,6 +219,7 @@ describe("loadHarness", () => {
 
   it("applies config.disabledRules to named rules", async () => {
     const h = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [gitPlugin], disabledRules: ["no-force-push"] },
     });
     // Rule was filtered out → force-push no longer blocks.
@@ -236,6 +243,7 @@ describe("loadHarness", () => {
     // first-registered rule in the evaluator's [...userRules,
     // ...pluginRules] order — owns the block reason.
     const h = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [gitPlugin],
         rules: [
@@ -289,6 +297,7 @@ describe("loadHarness", () => {
       },
     };
     const h = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
       host,
     });
@@ -336,6 +345,7 @@ describe("loadHarness", () => {
       },
     };
     const h = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
     });
     const warnings: string[] = [];
@@ -374,6 +384,7 @@ describe("loadHarness", () => {
 
   it("exposes harness.config reflecting the effective (disable-filtered) state (T3)", () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [TEST_STRICT_FACTS],
         rules: [
@@ -416,6 +427,7 @@ describe("loadHarness", () => {
       reason: "drop",
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [
           {
@@ -446,6 +458,7 @@ describe("loadHarness", () => {
       reason: "clean",
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
     });
     assert.deepEqual(harness.diagnostics, []);
@@ -460,7 +473,10 @@ describe("loadHarness", () => {
       // block-reason tag (S3 boundary).
       name: "bad name",
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     const hit = harness.diagnostics.find((d) => d.kind === "invalid-name");
     assert.ok(
       hit,
@@ -470,17 +486,25 @@ describe("loadHarness", () => {
     assert.match(hit.message, /^plugin name "bad name".*disallowed/);
   });
 
-  it("surfaces a plugin-shipped orphan exemption as error-class without throwing (no-op harness)", () => {
+  it("throws on a plugin-shipped orphan exemption (error-class), and no-ops only on request", () => {
     // Severity split at harness level: a plugin explicitly shipping a
     // carve-out targeting a rule missing from the merged universe is
-    // error-class — the diagnostic is surfaced (no throw) and the
-    // harness short-circuits to the no-op pair, mirroring the
-    // invalid-name pattern above.
+    // error-class. Since 2026-12-15 the harness THROWS on it — the
+    // production contract — instead of handing back a no-op evaluator
+    // that allowed every tool call and read as "the rules did not fire".
     const plugin: Plugin = {
       name: "napkin",
       exemptions: [{ rule: "no-such-rule", when: { cwd: "/vault/" } }],
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    assert.throws(
+      () => loadHarness({ config: { plugins: [plugin] } }),
+      /exemption for rule "no-such-rule"/,
+      "an error-class diagnostic must throw out of loadHarness",
+    );
+    const harness = loadHarness({
+      config: { plugins: [plugin] },
+      allowInvalidConfig: true,
+    });
     const hit = harness.diagnostics.find((d) => d.kind === "exemption-orphan");
     assert.ok(
       hit,
@@ -497,6 +521,7 @@ describe("loadHarness", () => {
     // diagnostic in `harness.diagnostics`, harness still builds
     // (warning-class alone never short-circuits).
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         exemptions: [{ rule: "no-such-rule", when: { cwd: "/vault/" } }],
       },
@@ -510,13 +535,11 @@ describe("loadHarness", () => {
     assert.match(hit.message, /\(config\)/);
   });
 
-  it("returns a no-op harness on a plugin-merger-side error-class diagnostic (reserved-tracker-name)", () => {
-    // Symmetric short-circuit: any error-class diagnostic — from the
-    // loader, the cross-config merge, OR the plugin merger — produces
-    // a no-op harness so plugin-author tests see uniform behavior
-    // regardless of which surface flagged the problem. Before the
-    // short-circuit moved to AFTER `resolvePlugins`, plugin-merger
-    // errors flowed through to a partially-built harness.
+  it("throws on a plugin-merger-side error-class diagnostic (reserved-tracker-name)", () => {
+    // Same contract on every surface: an error-class diagnostic from the
+    // loader, the cross-config merge OR the plugin merger throws, with
+    // production's aggregated body. `allowInvalidConfig: true` keeps the
+    // no-op pair available for tests that are about this path.
     const t = {
       initial: "?" as const,
       unknown: "unknown" as const,
@@ -535,7 +558,15 @@ describe("loadHarness", () => {
         },
       ],
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    assert.throws(
+      () => loadHarness({ config: { plugins: [plugin] } }),
+      /tracker name "events" is reserved/,
+      "an error-class diagnostic must throw production's aggregated body",
+    );
+    const harness = loadHarness({
+      config: { plugins: [plugin] },
+      allowInvalidConfig: true,
+    });
     // Diagnostic surfaced.
     const hit = harness.diagnostics.find(
       (d) => d.kind === "reserved-tracker-name",
@@ -580,7 +611,10 @@ describe("loadHarness", () => {
       // synthesis; plugins must not register a tracker under that name.
       trackers: { events: t as never },
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     const hit = harness.diagnostics.find(
       (d) => d.kind === "reserved-tracker-name",
     );
@@ -601,6 +635,7 @@ describe("loadHarness", () => {
       predicates: { branch: () => false },
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [plugin1, plugin2] },
     });
     const hit = harness.diagnostics.find(
@@ -630,6 +665,7 @@ describe("loadHarness", () => {
       subshellSemantics: "isolated" as const,
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [
           { name: "pa", trackers: { branch: t as never } },
@@ -659,6 +695,7 @@ describe("loadHarness", () => {
     // `buildEvaluator`, contradicting the documented "does NOT throw
     // on error-class diagnostics" contract.
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         rules: [
           {
@@ -687,6 +724,7 @@ describe("loadHarness", () => {
     // Same shape as the rule-name case but for observers — confirms
     // the validation covers both surfaces of `validateUserConfigNames`.
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         observers: [
           {
@@ -719,6 +757,7 @@ describe("loadHarness", () => {
       subshellSemantics: "isolated" as const,
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [
           { name: "pa", trackers: { branch: t as never } },
@@ -1129,6 +1168,7 @@ describe("ctx.command harness integration", () => {
       },
     };
     const h = loadHarness({
+      allowInvalidConfig: true,
       config: {
         // Synthetic plugin-registered `-m` fact (issue #107
         // strict-always: the facade consumes only via descriptors).
@@ -1189,7 +1229,10 @@ describe("ctx.command harness integration", () => {
         },
       },
     };
-    const h = loadHarness({ config: { rules: [rule] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [rule] },
+    });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -1511,6 +1554,7 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
 
   it("expectBlocks returns result on block", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     const result = await expectBlocks(harness, { command: "anything" });
@@ -1519,7 +1563,10 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   });
 
   it("expectBlocks throws AssertionError on allow", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     await assert.rejects(
       () => expectBlocks(harness, { command: "anything" }),
       /expected block, got allow/,
@@ -1528,6 +1575,7 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
 
   it("expectBlocks { rule } asserts rule name match", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     await expectBlocks(harness, { command: "x" }, { rule: "block-all" });
@@ -1545,6 +1593,7 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
     // (below) and the RegExp branch (a `^`-anchored pattern that
     // would fail against the raw preamble-prefixed reason).
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     const result = await expectBlocks(
@@ -1566,6 +1615,7 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
 
   it("expectBlocks { reason: RegExp } asserts reason match", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     await expectBlocks(harness, { command: "x" }, { reason: /test block/ });
@@ -1576,12 +1626,16 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   });
 
   it("expectAllows succeeds on no block", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     await expectAllows(harness, { command: "anything" });
   });
 
   it("expectAllows throws on block", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     await assert.rejects(
@@ -1592,6 +1646,7 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
 
   it("expectRuleFires delegates to expectBlocks { rule }", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     await expectRuleFires(harness, { command: "x" }, "block-all");
@@ -1610,7 +1665,10 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
       reason: "no",
       noOverride: true,
     };
-    const harness = loadHarness({ config: { rules: [writeBlock] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [writeBlock] },
+    });
     await expectBlocks(harness, {
       write: { path: "f.txt", content: "forbidden content" },
     });
@@ -1631,6 +1689,7 @@ describe("runMatrix / formatMatrix", () => {
 
   it("tallies pass / fail counts", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     const result = await runMatrix(harness, [
@@ -1670,6 +1729,7 @@ describe("runMatrix / formatMatrix", () => {
       noOverride: true,
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [r1, r2] },
     });
     const result = await runMatrix(harness, [
@@ -1688,7 +1748,10 @@ describe("runMatrix / formatMatrix", () => {
   });
 
   it("never throws — failures appear in the result", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     // All cases will fail.
     const result = await runMatrix(harness, [
       { name: "f1", event: { command: "x" }, expect: "block" },
@@ -1700,6 +1763,7 @@ describe("runMatrix / formatMatrix", () => {
 
   it("formatMatrix renders a readable report", async () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
     });
     const result = await runMatrix(harness, [
@@ -1874,6 +1938,7 @@ describe("mockExtensionContext", () => {
     const host = createRecordingHost();
     const ctx = mockExtensionContext("/repo", host.entries);
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [TEST_STRICT_FACTS],
         rules: [rule],
@@ -2114,7 +2179,10 @@ describe("issue #54: harness parity for plugin env trackers", () => {
         fired++;
       },
     };
-    const h = loadHarness({ config: { plugins: [plugin], observers: [obs] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin], observers: [obs] },
+    });
     await h.dispatch(
       {
         type: "tool_result",

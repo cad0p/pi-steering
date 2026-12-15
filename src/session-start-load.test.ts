@@ -158,6 +158,23 @@ async function fireBashToolCall(
   return r as ToolCallEventResult | undefined;
 }
 
+/** A read-only tool call: the failed-load guard must let these through. */
+async function fireReadToolCall(
+  mock: MockPi,
+  cwd: string,
+): Promise<ToolCallEventResult | undefined> {
+  const h = mock.handlers.tool_call;
+  if (!h) throw new Error("tool_call handler not registered");
+  const event = {
+    type: "tool_call",
+    toolName: "read",
+    toolCallId: "call-read",
+    input: { path: "/tmp/anything" },
+  } as unknown as ToolCallEvent;
+  const r = await h(event, makeCtx(cwd));
+  return r as ToolCallEventResult | undefined;
+}
+
 /* -------------------------------------------------------------------------- */
 /* session_start error-surface assertion helper                               */
 /* -------------------------------------------------------------------------- */
@@ -206,9 +223,15 @@ async function expectSessionStartThrow(
   for (const m of matchers) {
     assert.match(body, m);
   }
-  assert.equal(
-    notifications.messages[0],
-    `pi-steering disabled (strict mode): ${body}`,
+  // The notify says what is now REFUSED (2026-12-15) and still carries the
+  // full body, not a count: the banner is the thing an agent that lost its
+  // rails cannot miss.
+  assert.ok(
+    notifications.messages[0]?.includes("FAILED TO LOAD"),
+    `notify must say the config failed to load; got: ${JSON.stringify(notifications.messages)} `,
+  );
+  assert.ok(
+    notifications.messages[0]?.endsWith(body),
     "notify must carry the full aggregated body, not a count",
   );
   extraChecks?.(body);
@@ -832,14 +855,21 @@ describe("session_start: aggregated render snapshot", () => {
     // prefixed by the disabled banner, with type "error".
     assert.deepEqual(notifications.types, ["error"]);
     assert.equal(notifications.messages.length, 1);
-    assert.equal(
-      notifications.messages[0],
-      `pi-steering disabled (strict mode): ${body}`,
+    assert.ok(
+      notifications.messages[0]?.includes("FAILED TO LOAD") &&
+        notifications.messages[0]?.endsWith(body),
+      "notify carries the banner and the full body, not a count",
     );
 
-    // Unsteered session: tool_call afterwards returns undefined.
+    // NOT unsteered any more (2026-12-15): a mutating tool call is REFUSED
+    // with the diagnostics as its reason, so "the config did not load" can
+    // never read as "the rule allowed it".
     const result = await fireBashToolCall(mock, "git push --force", tmpHome);
-    assert.equal(result, undefined);
+    assert.equal(result?.block, true, "a failed load must refuse bash");
+    assert.match(result?.reason ?? "", /FAILED TO LOAD|refused/i);
+    // Read-only tools keep working, so the config can still be fixed.
+    const readResult = await fireReadToolCall(mock, tmpHome);
+    assert.equal(readResult, undefined);
   });
 });
 
@@ -893,14 +923,17 @@ describe("session_start: notify content pin", () => {
     // bullets, not a count), type "error".
     assert.deepEqual(notifications.types, ["error"]);
     assert.equal(notifications.messages.length, 1);
-    assert.equal(
-      notifications.messages[0],
-      `pi-steering disabled (strict mode): ${body}`,
+    assert.ok(
+      notifications.messages[0]?.includes("FAILED TO LOAD") &&
+        notifications.messages[0]?.endsWith(body),
+      "notify carries the banner and the full body",
     );
 
-    // Unsteered: the failed build left the runtime null.
+    // Fail-closed since 2026-12-15: the runtime is null, so the guard refuses
+    // what mutates and passes what only reads.
     const result = await fireBashToolCall(mock, "git push --force", tmpHome);
-    assert.equal(result, undefined);
+    assert.equal(result?.block, true, "a failed load must refuse bash");
+    assert.equal(await fireReadToolCall(mock, tmpHome), undefined);
   });
 });
 
@@ -925,18 +958,23 @@ describe("session_start: rethrow path", () => {
     });
     const h = mock.handlers.session_start;
     assert.ok(h, "session_start handler not registered");
-    // The handler rejects — pi renders it as an `Extension "..." error:`
-    // line with the stack. NOT caught, NOT notified, NOT console.error'd.
-    await assert.rejects(
-      () =>
-        h(
-          { type: "session_start", reason: "startup" },
-          makeCtx(tmpHome, [], notifications),
-        ) as Promise<unknown>,
-      /boom/,
+    // A non-aggregate error is caught too (2026-12-15): rethrowing it out of
+    // the handler is what pi renders as "Extension error" while the session
+    // runs UNGUARDED — the worst shape of the three. It is notified, logged,
+    // and the mutating tools are refused from then on.
+    await h(
+      { type: "session_start", reason: "startup" },
+      makeCtx(tmpHome, [], notifications),
     );
-    assert.equal(notifications.messages.length, 0, "notify must NOT fire");
-    assert.equal(capturedErrors.length, 0, "console.error must NOT fire");
+    assert.equal(notifications.types[0], "error");
+    assert.match(notifications.messages[0] ?? "", /boom/);
+    assert.ok(
+      capturedErrors.some((m) => m.includes("boom")),
+      "console.error carries the failure",
+    );
+    const blocked = await fireBashToolCall(mock, "git push --force", tmpHome);
+    assert.equal(blocked?.block, true, "a failed load must refuse bash");
+    assert.match(String(blocked?.reason ?? ""), /boom/);
   });
 });
 
@@ -967,11 +1005,9 @@ describe("session_start: unsteered → reload recovery", () => {
       notifications1.messages[0] ?? "",
       /exemption for rule "no-such-rule"/,
     );
-    assert.equal(
-      await fireBashToolCall(mock1, "git push --force", tmpHome),
-      undefined,
-      "failed build must leave the session unsteered",
-    );
+    const refused = await fireBashToolCall(mock1, "git push --force", tmpHome);
+    assert.equal(refused?.block, true, "failed build must REFUSE bash");
+    assert.match(String(refused?.reason ?? ""), /no-such-rule/);
 
     // Fix the config (declare the git plugin so no-force-push is
     // active post-#72), then simulate `/reload`: a FRESH instance

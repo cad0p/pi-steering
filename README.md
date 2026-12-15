@@ -903,7 +903,7 @@ await expectBlocks(
 await expectAllows(harness, { command: "git push" });
 ```
 
-`loadHarness` runs the same `resolvePlugins` + `buildEvaluator` + `buildObserverDispatcher` path as production. `expectBlocks` / `expectAllows` accept bash/write/edit shorthand plus full `ToolCallEvent` shapes. Optional `rule` / `reason` fields on `expectBlocks` narrow the assertion.
+`loadHarness` runs the same `resolvePlugins` + `buildEvaluator` + `buildObserverDispatcher` path as production, and it **throws on error-class diagnostics** — the same aggregated body `buildSessionRuntime` throws — so a config the runtime would refuse can never read as "no rule fired". Tests that are about the invalid-config path pass `allowInvalidConfig: true` and read `harness.diagnostics` off a harness that never fires. `expectBlocks` / `expectAllows` accept bash/write/edit shorthand plus full `ToolCallEvent` shapes. Optional `rule` / `reason` fields on `expectBlocks` narrow the assertion.
 
 ### Unit-level
 
@@ -1044,7 +1044,9 @@ This is the out-of-band trust boundary. Within the steering engine, the invarian
 
 Strict mode = `failOnWarnings: true`, the default. Opt out per-config-layer with `failOnWarnings: false`.
 
-If your steering config fails to load (a plugin throws during import, a syntax error in `index.ts`, `pnpm` fails to resolve a dependency), the failure surfaces at the **first `session_start`** of each session: the bridge catches strict-mode aggregate diagnostics and writes the **full aggregated body** to `console.error` **and** shows it as an in-chat error notification (toast). The session runs **unsteered** (fail-closed — the same as an extension that failed to load). A broken config is **no longer fatal at boot**: pi opens normally, the toast tells you exactly what's wrong, and you can fix it.
+If your steering config fails to load (a plugin throws during import, a syntax error in `index.ts`, `pnpm` fails to resolve a dependency, an invalid config the merger rejects), the failure surfaces at the **first `session_start`** of each session: the bridge catches it, writes the **full aggregated body** to `console.error`, and shows it as an in-chat error notification (toast).
+
+**The session is not left unsteered.** Every mutating tool call — `bash`, `write`, `edit` — is then REFUSED with those diagnostics as the reason, and read-only tools keep working so the config can be fixed. A broken config is **not fatal at boot** (pi opens normally), but it is **not silent either**: "no rails" must never read as "the rails allowed it", which is exactly what a silently unsteered session looked like in the field (2026-12-15: a composed layer rejected by its own merger ran every command unguarded for two days, and the harness reported "allowed, zero exec calls").
 
 Default behavior: any warning-class loader/merger diagnostic (within-layer rule/observer collision, predicate-key collision, a failing import, a stray file, etc.) escalates to the same aggregate throw at session start. Error-class diagnostics (tracker-name collision, reserved-name violations) ALWAYS throw. **The exception is cross-layer shadowing** — `plugin-name-collision`, `rule-shadowed`, `observer-shadowed` — which is warning-class with `escalates: false`: it prints on stderr, but never throws, because the merger has already resolved it (the project copy is the one that runs). The aggregated message lists every diagnostic with errors first, one bullet per issue. Non-diagnostic engine errors are rethrown and render as a regular `Extension "..." error:` line — they are never mislabeled as config issues.
 

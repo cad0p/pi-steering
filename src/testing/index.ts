@@ -70,7 +70,10 @@ import {
 import { commandFromInput } from "../helpers/command.ts";
 import type { ReadRegularFileOptions } from "../helpers/read-regular-file.ts";
 import { finalizePluginState } from "../internal/finalize-plugin-state.ts";
-import { runMergerPipeline } from "../internal/session-runtime.ts";
+import {
+  formatAggregatedDiagnostics,
+  runMergerPipeline,
+} from "../internal/session-runtime.ts";
 import { WATCH_DEFAULT_WALK } from "../internal/walk-registry.ts";
 import { extractRefTextsForBash } from "../internal/watch-matcher.ts";
 import {
@@ -201,15 +204,15 @@ export interface Harness {
    * extension-orphan / reserved-name / invalid-name diagnostics,
    * plus user-config rule and observer name validation).
    *
-   * Unlike production, `loadHarness` does NOT throw on error-class
-   * diagnostics. Plugin-author tests assert directly on this array
-   * (e.g. `harness.diagnostics.some(d => d.kind === "reserved-tracker-name")`)
-   * so the failure surface is observable in test output rather than
-   * a thrown error that hides which other diagnostics fired. Both
-   * plugin-shipped and user-config malformed names route through the
-   * same `kind: "invalid-name"` diagnostic stream — plugin-author
-   * tests can use a uniform matrix of malformed-name cases without
-   * worrying about which surface raised the issue.
+   * Error-class diagnostics THROW (2026-12-15): an invalid config is
+   * not a harness you can read "allowed" off, so `loadHarness` throws
+   * production's aggregated body instead of returning a no-op
+   * evaluator. Tests that are ABOUT the invalid-config path opt out
+   * with `allowInvalidConfig: true` and then read this array — the
+   * no-op pair carries every diagnostic. Warning-class diagnostics
+   * never throw here, so a plugin-author test still asserts directly
+   * on this array for those (e.g.
+   * `harness.diagnostics.some(d => d.kind === "rule-collision")`).
    *
    * Production-strictness divergence: `loadHarness` does NOT honor
    * the merged config's `failOnWarnings` flag. Production's
@@ -242,6 +245,28 @@ export interface LoadHarnessOptions {
    * is a silent sink.
    */
   readonly host?: EvaluatorHost;
+
+  /**
+   * WHAT A TEST AUTHOR MEANS BY "THIS CONFIG IS INVALID".
+   *
+   * Default `false`: an error-class diagnostic THROWS out of
+   * {@link loadHarness}, with the same aggregated body production's
+   * `buildSessionRuntime` throws. That is the point — until
+   * 2026-12-15 the harness answered an invalid config with a NO-OP
+   * evaluator that allowed every tool call, so a whole composed
+   * config could be rejected while a test read "allowed, zero exec
+   * calls" and concluded the rules were inert (measured: pc-control's
+   * three rails, two days of every guard off). A harness that reports
+   * "allowed" for a config the runtime would refuse to load is a
+   * false green, which is the one thing a guardrail's test must never
+   * produce.
+   *
+   * `true` restores the no-op pair, for the tests that are ABOUT the
+   * invalid-config path itself: assert on
+   * `harness.diagnostics`/`harness.resolved` with a harness that
+   * never fires, instead of catching.
+   */
+  readonly allowInvalidConfig?: boolean;
 }
 
 /**
@@ -293,6 +318,13 @@ export function loadHarness(options: LoadHarnessOptions): Harness {
   // surface flagged the problem. Mirrors production's bridge-disabled
   // state under the same conditions.
   if (resolved === null || diagnostics.some((d) => d.type === "error")) {
+    // FAIL LOUD (2026-12-15). The default is production's own body, thrown
+    // here rather than swallowed into a no-op pair: a config the runtime
+    // refuses to load must never read as "no rule fired". See
+    // `LoadHarnessOptions.allowInvalidConfig` for the opt-out.
+    if (options.allowInvalidConfig !== true) {
+      throw new Error(formatAggregatedDiagnostics(diagnostics));
+    }
     return buildNoopHarness(filteredConfig, diagnostics);
   }
 

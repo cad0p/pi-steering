@@ -45,6 +45,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Drop the runtime import of pi from evaluator.ts (closes #130) ([#131](https://github.com/cad0p/pi-steering/pull/131))
 - *(core)* Project defineConfig's name unions in constant instantiation depth (closes #139)
 - *(core)* Cross-layer shadowing is non-escalating, and one config file loads once (closes #145)
+- A config that will not load throws in the harness and refuses the mutating tools, never silently unsteered (closes #147)
 
 ### 🚜 Refactor
 

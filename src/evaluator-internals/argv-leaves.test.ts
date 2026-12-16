@@ -1393,6 +1393,10 @@ describe("argv leaves: end-to-end acceptance (#90)", () => {
   it("go -v build blocks fail-closed (after-only invalid → unknown → block)", async () => {
     const h = loadHarness({
       config: {
+        // Explicit strict: the subject is the invalid after-only shape
+        // (unknown → block), and the build guard (#150) requires the
+        // routed basename to be declared.
+        plugins: [{ name: "go-facts", cliDescriptors: { go: {} } }],
         rules: [
           {
             name: "no-build",
@@ -1415,6 +1419,9 @@ describe("argv leaves: end-to-end acceptance (#90)", () => {
     const h = loadHarness({
       config: {
         // Synthetic plugin-registered aws descriptor for `--profile`.
+        // Explicit strict for git: the inner `sh -c` ref is the
+        // subject here, and the build guard (#150) requires every
+        // routed basename to be declared.
         plugins: [
           {
             name: "aws-facts",
@@ -1427,6 +1434,7 @@ describe("argv leaves: end-to-end acceptance (#90)", () => {
               },
             },
           },
+          { name: "git-facts", cliDescriptors: { git: {} } },
         ],
         rules: [
           {
@@ -1616,76 +1624,57 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
     await expectBlocks(h, { command: "mycli push" }, { rule: "no-sub" });
   });
 
-  it("absent descriptor → rule-TAGGED block (not generic engine error)", async () => {
-    const h = loadHarness({
-      config: {
-        rules: [
-          {
-            name: "no-sub",
-            tool: "bash",
-            command: "mycli",
-            reason: "no sub",
-            when: { subcommand: "push" },
-          },
-        ],
-      },
-    });
-    // No descriptor anywhere: the per-ref binding rethrows with rule
-    // context → top-level fail-closed catch emits an actionable block
-    // naming rule + basename + remedy (ask the user).
-    const res = await expectBlocks(
-      h,
-      { command: "mycli push" },
-      { rule: "no-sub" },
-    );
-    const reason =
-      res && "reason" in res && typeof res.reason === "string"
-        ? res.reason
-        : "";
-    assert.match(reason, /\[steering:no-sub@user\]/);
-    assert.match(reason, /No CLI descriptor for basename "mycli"/);
-    assert.match(reason, /Plugin\.cliDescriptors\.mycli/);
-    assert.match(reason, /\{ "mycli": \{\} \}/);
-    assert.match(reason, /Ask the user/);
-    assert.doesNotMatch(reason, /engine error/);
-  });
-
-  it("absent descriptor on the condition path → same tagged block", async () => {
-    const h = loadHarness({
-      config: {
-        rules: [
-          {
-            name: "no-mycli",
-            tool: "bash",
-            command: "mycli",
-            reason: "no mycli",
-            when: {
-              condition: (ctx) => ctx.command.positionals().length > 0,
+  it("absent descriptor is refused at LOAD for subcommand, condition and not: shapes", async () => {
+    // Timing flipped by issue #150. These were three separate pins of
+    // the old contract: the per-ref binding threw
+    // `MissingDescriptorError`, the rethrow attached rule context and
+    // the top-level fail-closed catch emitted a rule-tagged block — for
+    // a plain leaf, a `condition:` closure and a `not:` wrapper
+    // (nothing inverts a throw to an allow). None of them can reach
+    // evaluation now: the build-time membership guard refuses the
+    // config first, so the three shapes are pinned in one loop rather
+    // than three copies of one assertion. The runtime
+    // `MissingDescriptorError` is still pinned where it is genuinely
+    // reachable on a loaded config — `evaluator.test.ts`'s
+    // `requires`/`unless` fn throw — plus the direct-call unit pin
+    // below ("exemption path: descriptor throw → non-match + warn"),
+    // which exercises `evaluateExemptionClause` in isolation: an
+    // exemption clause in a loaded config evaluates the SAME routed ref
+    // as its rule, so that basename is declared by construction.
+    const shapes: Array<[string, NonNullable<Rule["when"]>]> = [
+      ["subcommand", { subcommand: "push" }],
+      [
+        "condition",
+        { condition: (ctx) => ctx.command.positionals().length > 0 },
+      ],
+      ["not", { not: { subcommand: "push" } }],
+    ];
+    for (const [label, when] of shapes) {
+      assert.throws(
+        () =>
+          loadHarness({
+            config: {
+              rules: [
+                {
+                  name: "no-mycli",
+                  tool: "bash",
+                  command: "mycli",
+                  reason: "no mycli",
+                  when,
+                },
+              ],
             },
-          },
-        ],
-      },
-    });
-    await expectBlocks(h, { command: "mycli push" }, { rule: "no-mycli" });
-  });
-
-  it("not:-wrapped absent leaf → block (no inversion)", async () => {
-    const h = loadHarness({
-      config: {
-        rules: [
-          {
-            name: "no-sub",
-            tool: "bash",
-            command: "mycli",
-            reason: "no sub",
-            when: { not: { subcommand: "push" } },
-          },
-        ],
-      },
-    });
-    // Binding throws before the not-block ever runs; the throw is a
-    // verdict-never — nothing inverts it to allow.
-    await expectBlocks(h, { command: "mycli push" }, { rule: "no-sub" });
+          }),
+        (err: Error) => {
+          assert.match(
+            err.message,
+            /rule "no-mycli"@user routes on command basename "mycli"/,
+            `${label} shape must be refused at load`,
+          );
+          return true;
+        },
+      );
+    }
   });
 
   it("invalid registry policy → skip + one-shot WARN ([invalid-descriptor])", async () => {
@@ -1812,6 +1801,10 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
     // valueless (the #106 presence-only limitation is lifted).
     const h = loadHarness({
       config: {
+        // Explicit strict: nothing consumes, so the block/allow
+        // verdicts below are the ones the flag table does not decide —
+        // and the build guard (#150) requires the routed basename.
+        plugins: [{ name: "git-facts", cliDescriptors: { git: {} } }],
         rules: [
           gitRule({
             flag: { anyOf: [{ aliases: ["--delete"], takesValue: false }] },
@@ -1935,23 +1928,32 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
     assert.deepEqual(dctx.command.positionals(), ["pr", "merge", "--force"]);
   });
 
-  it("exemption parity: unknown never exempts (kept pin)", async () => {
-    const h = loadHarness({
-      config: {
-        rules: [
-          {
-            name: "no-git",
-            tool: "bash",
-            command: "git",
-            reason: "no git",
+  it("exemption over an undeclared basename is refused at LOAD (#150)", async () => {
+    // Was "exemption parity: unknown never exempts (kept pin)", which
+    // relied on the RULE-side binding throwing for an undescribed
+    // `git`. That timing is gone (#150): the config never loads. What
+    // it pinned is not lost: the end-to-end parity pin is "exemption
+    // with subcommand exempts on match, never on unknown" (declared
+    // `git`, so it exercises the same allow-default projection), and
+    // the direct-call unit pin below is "exemption path: descriptor
+    // throw → non-match + warn".
+    assert.throws(
+      () =>
+        loadHarness({
+          config: {
+            rules: [
+              {
+                name: "no-git",
+                tool: "bash",
+                command: "git",
+                reason: "no git",
+              },
+            ],
+            exemptions: [{ rule: "no-git", when: { subcommand: "pull" } }],
           },
-        ],
-        exemptions: [{ rule: "no-git", when: { subcommand: "pull" } }],
-      },
-    });
-    // No git descriptor anywhere: the per-ref binding throws →
-    // rule-tagged block (guard still fires — unknown never exempts).
-    await expectBlocks(h, { command: "git --version" }, { rule: "no-git" });
+        }),
+      /rule "no-git"@user routes on command basename "git"/,
+    );
   });
 
   it("exemption definite-flip: subcommand push matches git -C /x push via the git plugin's descriptor", async () => {

@@ -172,9 +172,11 @@ export type AllPluginNames<P extends readonly Plugin[]> = ProjectField<
  * descriptors in scope is rejected). Plugin-shipped tables and
  * inline-literal plugin `cliDescriptors` keys in the same `plugins:`
  * tuple both contribute; a widened `: Plugin` element contributes
- * `string` ("can't verify" means "skip" — the runtime backstop in
- * `buildEvaluator` throws loud on unknown `command` basenames at
- * build time to cover that path).
+ * `string` ("can't verify" means "skip") — and `buildEvaluator`'s
+ * build-time guard refuses a `command` basename that no plugin and no
+ * core table declares, naming the rule, its source tag, the basename
+ * and both remedies (issue #150). So the widened path fails when the
+ * config is built, not on the first matched tool call.
  *
  * Falls back to `never` when no plugin declares a descriptor — any
  * `command:` literal without a declared table is then a compile

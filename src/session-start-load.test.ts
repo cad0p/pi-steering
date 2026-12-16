@@ -351,6 +351,9 @@ describe("session_start: throws on diagnostics", () => {
 				plugins: [
 					{
 						name: "shared",
+						// Explicit strict: the routed basename must be declared
+						// (#150), and the subject here is the shadowing warn.
+						cliDescriptors: { mkfs: {} },
 						rules: [
 							{ name: "no-mkfs", tool: "bash", command: "mkfs", reason: "day mode" },
 						],

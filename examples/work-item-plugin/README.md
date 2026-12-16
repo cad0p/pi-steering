@@ -75,12 +75,15 @@ every example's suite, including this one.
 ```ts
 // .pi/steering/index.ts
 import { defineConfig } from "@cad0p/pi-steering";
+import gitPlugin from "@cad0p/pi-steering/plugins/git";
 import workItemPlugin from "@examples/work-item-plugin";
 
 export default defineConfig({
-  plugins: [workItemPlugin],
+  plugins: [workItemPlugin, gitPlugin],
 });
 ```
+
+`gitPlugin` is not decoration: all three rules here route on `command: "git"`, and a rule may only route on a basename some plugin declares (since #150 the config refuses to load otherwise). The git plugin owns git's argv facts; this plugin deliberately ships none.
 
 In a real project, you'd replace `@examples/work-item-plugin` with your own published plugin that follows this same layout.
 

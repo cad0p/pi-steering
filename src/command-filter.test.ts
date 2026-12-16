@@ -20,7 +20,7 @@ import { resolvePlugins } from "./plugin-merger.ts";
 import shippedGitPlugin from "./plugins/git/index.ts";
 import { noForcePush } from "./plugins/git/rules/no-force-push.ts";
 import shippedRmPlugin, { noRmRfSlash } from "./plugins/rm/index.ts";
-import type { Plugin, Rule } from "./schema.ts";
+import type { Plugin, Rule, SteeringConfig } from "./schema.ts";
 
 describe("command: typing pins (issue #117)", () => {
   it("accepts a declared basename", () => {
@@ -74,12 +74,13 @@ describe("command: typing pins (issue #117)", () => {
     assert.equal(cfg.rules?.[0]?.name, "mycli-only");
   });
 
-  it("widened `: Plugin` skips the check (runtime backstop covers)", async () => {
+  it("widened `: Plugin` skips the type check; the build refuses at load", async () => {
     // Bare `: Plugin` widens `cliDescriptors` to
     // `Record<string, CLIDescriptor>` — "can't verify" means "skip",
-    // never a false-positive. The fail-closed rule-tagged
-    // `MissingDescriptorError` block covers the widened path at
-    // evaluation time (no silent never-fire).
+    // never a false-positive. The build-time membership guard
+    // (issue #150) is what covers the widened path: the config still
+    // compiles, and `buildEvaluator` refuses it at load instead of
+    // blocking on the first matched call.
     const wide: Plugin = {
       name: "wide",
       cliDescriptors: { widecli: { flags: {} } },
@@ -96,26 +97,15 @@ describe("command: typing pins (issue #117)", () => {
       ],
     });
     assert.equal(cfg.rules?.[0]?.name, "wide-rule");
-    // Runtime side of the skip: evaluating a matched ref without a
-    // registered descriptor fails CLOSED (rule-tagged MDE block),
-    // never silently.
-    const ev = buildEvaluator(
-      { rules: cfg.rules ?? [] },
-      resolvePlugins([wide], {}),
-      makeHost(),
+    assert.throws(
+      () =>
+        buildEvaluator(
+          { rules: cfg.rules ?? [] },
+          resolvePlugins([wide], {}),
+          makeHost(),
+        ),
+      /rule "wide-rule"@user routes on command basename "anything"/,
     );
-    const res = await ev.evaluate(
-      {
-        type: "tool_call",
-        toolCallId: "t1",
-        toolName: "bash",
-        input: { command: "anything run" },
-      } as BashToolCallEvent,
-      makeCtx("/r"),
-      0,
-    );
-    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
-    assert.match(reason, /No CLI descriptor for basename "anything"/);
   });
 
   it("rejects an undeclared basename at tsc", () => {
@@ -283,23 +273,29 @@ describe("command: evaluator behavior (issue #117)", () => {
     );
   });
 
-  it("unknown command basename fails closed at evaluation (rule-tagged MDE block)", async () => {
-    // No build-time throw: the fail-closed `MissingDescriptorError`
-    // block (with remedy) on the first MATCHED evaluation is the
-    // runtime backstop — it covers widened-`: Plugin` / plain-JS
-    // configs the type union can't see, and keeps the §5 throw
-    // contract unchanged (unmatched refs never reach it).
+  it("unknown command basename fails at BUILD, not on the first matched call", async () => {
+    // Timing flipped by issue #150. Before it, this config built and
+    // only the first MATCHED evaluation threw the fail-closed
+    // rule-tagged `MissingDescriptorError` block — a rule that reads
+    // no argv was told to declare argv knowledge it never consumes.
+    // The build-time membership guard now refuses the config at load,
+    // for widened-`: Plugin` / plain-JS configs the type union can't
+    // see. `MissingDescriptorError` itself is unchanged and stays the
+    // runtime backstop on the paths load cannot cover: a
+    // `requires`/`unless` fn that throws it (pinned in
+    // `evaluator.test.ts`) and a descriptor map mutated after the
+    // merge. NOT an exemption clause — it evaluates the same routed ref
+    // as its rule, so that basename is declared by construction.
     const rule: Rule = {
       name: "mystery",
       tool: "bash",
       command: "mycli",
       reason: "r",
     };
-    const ev = evaluatorWith([rule], []);
-    const res = await ev.evaluate(bashEvent("mycli push"), makeCtx("/r"), 0);
-    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
-    assert.match(reason, /\[steering:mystery@user\]/);
-    assert.match(reason, /No CLI descriptor for basename "mycli"/);
+    assert.throws(
+      () => evaluatorWith([rule], []),
+      /\[pi-steering\] rule "mystery"@user routes on command basename "mycli"/,
+    );
   });
 
   it("whitespace in command is rejected at build", async () => {
@@ -313,6 +309,147 @@ describe("command: evaluator behavior (issue #117)", () => {
       () => evaluatorWith([rule], [shippedGitPlugin]),
       /invalid command entry "git commit"/,
     );
+  });
+
+  it("undeclared basename is refused at build (string and array entries)", async () => {
+    // Issue #150: the #117 guard checks MEMBERSHIP too, so a rule that
+    // routes on a basename nothing describes cannot load. The message
+    // names the rule, its source tag, the basename and both remedies.
+    const single: Rule = {
+      name: "no-cat",
+      tool: "bash",
+      command: "cat",
+      reason: "no-cat",
+    };
+    assert.throws(
+      () => evaluatorWith([single], []),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(msg, /\[pi-steering\] rule "no-cat"@user/);
+        assert.match(msg, /command basename "cat"/);
+        assert.match(msg, /cliDescriptors: \{ "cat": \{\} \}/);
+        assert.match(msg, /Plugin\.cliDescriptors\["cat"\]/);
+        return true;
+      },
+    );
+
+    // A plugin-shipped rule carries the plugin's source tag, and an
+    // array entry is refused on its own (first violation throws).
+    const shipping = {
+      name: "facts",
+      cliDescriptors: { git: {} },
+      rules: [
+        {
+          name: "no-gti",
+          tool: "bash" as const,
+          command: ["git", "gti"] as const,
+          reason: "r",
+        },
+      ],
+    } as const satisfies Plugin;
+    assert.throws(
+      () => evaluatorWith([], [shipping]),
+      /\[pi-steering\] rule "no-gti"@facts routes on command basename "gti"/,
+    );
+  });
+
+  it("the same rule loads once the basename is declared, and blocks on its own reason", async () => {
+    // Acceptance row from #150: an explicit-strict empty entry
+    // (`{ cat: {} }` — nothing consumes) is all the routing needs; the
+    // rule then fires with its own reason, not a descriptor refusal.
+    const rule: Rule = {
+      name: "no-cat",
+      tool: "bash",
+      command: "cat",
+      reason: "no-cat",
+    };
+    const ev = evaluatorWith(
+      [rule],
+      [
+        {
+          name: "cat-facts",
+          cliDescriptors: { cat: {} },
+        } as const satisfies Plugin,
+      ],
+    );
+    const res = await ev.evaluate(
+      bashEvent("cat /etc/hosts"),
+      makeCtx("/r"),
+      0,
+    );
+    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
+    assert.match(reason, /\[steering:no-cat@user\] no-cat/);
+    assert.doesNotMatch(reason, /No CLI descriptor/);
+  });
+
+  it("every violation is reported in one load error (#150)", () => {
+    // A 176-rule config with three typos should cost ONE reload, so the
+    // guard collects before it throws: rules and entries in author
+    // order, each line naming rule, source tag and basename.
+    const rules: Rule[] = [
+      { name: "first", tool: "bash", command: ["git", "zz1"], reason: "r" },
+      { name: "second", tool: "bash", command: "zz2", reason: "r" },
+      { name: "third", tool: "bash", command: "zz3", reason: "r" },
+    ];
+    assert.throws(
+      () => evaluatorWith(rules, [shippedGitPlugin]),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(
+          msg,
+          /\[pi-steering\] 3 rules route on a command basename/,
+        );
+        assert.match(msg, /rule "first"@user → "zz1"/);
+        assert.match(msg, /rule "second"@user → "zz2"/);
+        assert.match(msg, /rule "third"@user → "zz3"/);
+        return true;
+      },
+    );
+  });
+
+  it("a disabled plugin that declares the basename is named in the refusal", () => {
+    // The trap this closes: the author DID declare the basename, then
+    // put the declarer in disabledPlugins — the merged registry drops
+    // it, so the refusal must say so instead of "nothing declares it".
+    const rule: Rule = {
+      name: "no-nuke",
+      tool: "bash",
+      command: "nuke",
+      reason: "r",
+    };
+    const declarer = {
+      name: "nuke-facts",
+      cliDescriptors: { nuke: {} },
+    } as const satisfies Plugin;
+    const config: SteeringConfig = {
+      plugins: [declarer],
+      disabledPlugins: ["nuke-facts"],
+      rules: [rule],
+    };
+    assert.throws(
+      () => buildEvaluator(config, resolvePlugins([], {}), makeHost()),
+      /Plugin "nuke-facts" does declare it, but is listed in disabledPlugins/,
+    );
+  });
+
+  it("the guard refuses exactly what the runtime cannot resolve (#150, #152)", () => {
+    // The predicate mirrors `resolveDescriptor`'s lookup
+    // (`descriptors[basename] ?? CORE_CLI_DESCRIPTORS[basename]`), not
+    // `Object.hasOwn`, so the guard never refuses a basename the engine
+    // would resolve. `constructor` is the sharp case: the merged map
+    // inherits `Object.prototype`, so today it resolves to a function
+    // and the rule loads. That inherited-member resolution is a defect
+    // in its own right (null-prototype map, key rejection) and is
+    // tracked in #152 — when it lands, this pin flips to a refusal with
+    // the same message as any other undeclared basename.
+    const rule: Rule = {
+      name: "no-constructor",
+      tool: "bash",
+      command: "constructor",
+      reason: "r",
+    };
+    const ev = evaluatorWith([rule], []);
+    assert.ok(ev);
   });
 
   it("empty command array never fires (mirrors empty-anyOf)", async () => {
@@ -707,7 +844,7 @@ describe("zero-literal pins (issue #123)", () => {
       'examples/combined-git-discipline/steering.ts :: draft: { aliases: ["--draft"], takesValue: false },',
       'examples/combined-git-discipline/steering.ts :: repo: { aliases: ["-R", "--repo"], takesValue: true },',
       'examples/dynamic-reason-runtime-cwd/steering.ts :: prefix: { aliases: ["--prefix"], takesValue: true },',
-      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). No descriptor for the ref\'s basename → `MissingDescriptorError` block (loud); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict.',
+      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). A basename with no table cannot be routed on at all (refused at load, see `command:` above); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict.',
     ]);
     const unexpected = hits.filter((hit) => {
       const rel = hit.split(" :: ")[0] ?? "";

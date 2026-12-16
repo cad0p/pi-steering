@@ -176,7 +176,11 @@ describe("work-item-plugin (end-to-end)", () => {
 
   it("does not fire on unrelated commands", async () => {
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      // The plugin's three rules route on `git`, and since #150 a rule
+      // may only route on a basename a plugin declares: the git plugin
+      // owns git's facts, so every consumer config lists it (the same
+      // pairing the rule tests use).
+      config: { plugins: [workItemPlugin, gitPlugin] },
     });
     await expectAllows(harness, { command: "ls -la" });
   });
@@ -192,7 +196,7 @@ describe("work-item-plugin (end-to-end)", () => {
 
     const run = async (obs: Observer) => {
       const h = loadHarness({
-        config: { plugins: [workItemPlugin], observers: [obs] },
+        config: { plugins: [workItemPlugin, gitPlugin], observers: [obs] },
         host,
       });
       await h.dispatch(

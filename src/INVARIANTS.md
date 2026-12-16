@@ -37,7 +37,14 @@ A `when`-path predicate that throws — built-in or plugin-supplied,
  fn counts as satisfied, a throwing `unless` fn counts as absent
  (issue #118). `MissingDescriptorError` is rethrown with rule context
  from every path — absent descriptors fail CLOSED (loud block), never
- warn+skip. The top-level wrap in `evaluator.ts` is the outermost
+ warn+skip. Since #150 a rule that routes on an undeclared command
+ basename is refused when the config is built (`buildEvaluator`'s
+ membership guard), so this backstop is reached from a `requires`/`unless`
+ fn that throws it and from a descriptor map mutated after the merge —
+ not from a config as loaded, and not from an exemption clause (it
+ evaluates the same routed ref, whose basename is declared by
+ construction). The top-level wrap in
+ `evaluator.ts` is the outermost
 catch: if the engine's own scaffolding throws (parse errors, walker
 bugs, corrupted session JSONL), the tool is BLOCKED with an
 engine-tagged reason so the agent sees the throw came from the

@@ -43,7 +43,20 @@ A `when`-path predicate that throws — built-in or plugin-supplied,
  fn that throws it and from a descriptor map mutated after the merge —
  not from a config as loaded, and not from an exemption clause (it
  evaluates the same routed ref, whose basename is declared by
- construction). The top-level wrap in
+ construction).
+
+ Since #154 a rule may route with the match-all arm
+ (`command: { any: true, except? }`). Such a rule resolves NO
+ descriptor: `runPredicateChain` binds `EMPTY_ARITY` into
+ `ctx.command` and never calls `arityOf`, so this error is
+ unreachable from it even for a ref whose basename has no table
+ (`mv`). The guard that keeps that honest is at LOAD
+ (`buildEvaluator`): the argv-reading built-in leaves
+ (`ARGV_LEAF_KEYS`) are refused on an arm rule, and every `except`
+ entry goes through the #150 membership guard (an `except` that
+ declares nothing skips nothing, silently WIDENING the rule).
+
+ The top-level wrap in
  `evaluator.ts` is the outermost
 catch: if the engine's own scaffolding throws (parse errors, walker
 bugs, corrupted session JSONL), the tool is BLOCKED with an

@@ -20,6 +20,7 @@ The loader walks up from `cwd` to the nearest `.pi/` dir, falling back to `~/.pi
 | User says | You do |
 |---|---|
 | "block X" | Add a `Rule` with `tool`, `field`, and `pattern` to the `rules` array. |
+| "block everything except git" | `command: { any: true, except: ["git"] }` — the match-all arm routes on every bash ref minus the `except` basenames (exact equality, never regexes; each must be a declared descriptor key, or the config refuses to load instead of silently widening). No ARGV: `when.subcommand` / `when.flag` are refused at load on such a rule (its refs carry `EMPTY_ARITY`), so narrow with `when.cwd`, `not:`, `when.missing`, a plugin predicate, or the reason fn. Prefer it over enumerating basenames: an enumeration fails OPEN on the binary you forgot. |
 | "block X only in dir Y" | Add `when: { cwd: /Y/ }` to the rule. The walker resolves `cd "$WS/pkg"`-style dynamic targets through `envTracker`; intractable targets (unknown `$VAR`, command substitution) surface as `"unknown"` and fire `onUnknown: "block"` by default. |
 | "block X unless on branch Z" | `when: { not: { branch: /Z/ } }` — requires the git plugin. |
 | "block X unless `--flag`" | `unless: /--flag\b/`. |

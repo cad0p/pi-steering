@@ -25,6 +25,7 @@ import type {
   CLIFlag,
   Exemption,
   FlagLeaf,
+  PredicateContext,
   PredicateWord,
   Rule,
   SubcommandLeaf,
@@ -2380,5 +2381,151 @@ describe("unknown-predicate projection (issue #75 layer 2)", () => {
       ),
       false,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Match-all arm: no ARGV, by construction (issue #154)
+// ---------------------------------------------------------------------------
+
+describe("argv leaves: the match-all arm has no ARGV (issue #154)", () => {
+  const armRule = (name: string, command: unknown): Rule =>
+    ({
+      name,
+      tool: "bash",
+      command,
+      reason: name,
+    }) as unknown as Rule;
+
+  it("ARGV_LEAF_KEYS names exactly the leaves that resolve a descriptor", async () => {
+    const { ARGV_LEAF_KEYS } = await import("./predicates.ts");
+    // Deletion-safety pin: a new argv-reading built-in leaf must join
+    // this set (the lockstep record in predicates.ts forces the
+    // decision) — the match-all refusal derives from it.
+    assert.deepEqual([...ARGV_LEAF_KEYS].sort(), ["flag", "subcommand"]);
+  });
+
+  it("refuses when.subcommand / when.flag / an argv leaf inside not:, naming the rule", async () => {
+    const cases: readonly (readonly [string, TopLevelWhenClause])[] = [
+      ["arm-sub", { subcommand: "push" }],
+      [
+        "arm-flag",
+        { flag: { anyOf: [{ aliases: ["-f"], takesValue: false }] } },
+      ],
+      ["arm-not-sub", { not: { subcommand: "push" } }],
+      [
+        "arm-not-flag",
+        {
+          not: {
+            subcommand: ["push"],
+            flag: { anyOf: [{ aliases: ["-f"], takesValue: false }] },
+          },
+        },
+      ],
+    ];
+    for (const [name, when] of cases) {
+      assert.throws(
+        () =>
+          loadHarness({
+            config: {
+              plugins: [gitPlugin],
+              rules: [
+                { ...armRule(name, { any: true }), when } as unknown as Rule,
+              ],
+            },
+          }),
+        (err: Error) => {
+          const msg = err.message;
+          assert.ok(
+            msg.includes(
+              `rule "${name}"@user routes on command: { any: true } and declares `,
+            ),
+            msg,
+          );
+          // Every offending argv leaf of the rule is named in ONE
+          // error: the last case carries two.
+          if (name === "arm-not-sub")
+            assert.ok(msg.includes("when.not.subcommand"), msg);
+          if (name === "arm-not-flag") {
+            assert.ok(msg.includes("when.not.subcommand"), msg);
+            assert.ok(msg.includes("when.not.flag"), msg);
+          }
+          return true;
+        },
+      );
+    }
+    // The refusal is argv-specific: `when.cwd` and a `not:` block
+    // over non-argv leaves stay available on an arm rule.
+    const armWithCwd = {
+      ...armRule("arm-cwd", { any: true }),
+      when: { cwd: /.*/, not: { cwd: /matches\/nothing/ } },
+    } as unknown as Rule;
+    const ok = loadHarness({
+      config: { plugins: [gitPlugin], rules: [armWithCwd] },
+    });
+    await expectBlocks(ok, { command: "git status" }, { rule: "arm-cwd" });
+  });
+
+  it("a ref matched by the arm binds EMPTY_ARITY into ctx.command", async () => {
+    // git's descriptor declares `-m` as value-consuming, so the
+    // positionals view is the observable difference between
+    // EMPTY_ARITY and arityOf("git"): under the arm nothing consumes,
+    // so `-m` and its value both surface as positionals.
+    const seen: string[][] = [];
+    const capture = (name: string): Rule =>
+      ({
+        name,
+        tool: "bash",
+        reason: (ctx: PredicateContext) => {
+          seen.push(ctx.command.positionals());
+          return name;
+        },
+      }) as unknown as Rule;
+    const arm = {
+      ...capture("cap-arm"),
+      command: { any: true },
+    } as unknown as Rule;
+    const routed = {
+      ...capture("cap-git"),
+      command: "git",
+    } as unknown as Rule;
+
+    const armHarness = loadHarness({
+      config: { plugins: [gitPlugin], rules: [arm] },
+    });
+    await expectBlocks(
+      armHarness,
+      { command: "git commit -m msg" },
+      { rule: "cap-arm" },
+    );
+    assert.deepEqual(seen.at(-1), ["commit", "-m", "msg"]);
+
+    const routedHarness = loadHarness({
+      config: { plugins: [gitPlugin], rules: [routed] },
+    });
+    await expectBlocks(
+      routedHarness,
+      { command: "git commit -m msg" },
+      { rule: "cap-git" },
+    );
+    assert.deepEqual(seen.at(-1), ["commit"]);
+  });
+
+  it("a ref whose basename has no descriptor never throws MissingDescriptorError", async () => {
+    // `mv` has no table anywhere, so arityOf("mv") would throw. The
+    // arm resolves nothing: the ref blocks with the rule's own reason,
+    // which is the runtime proof that arityOf is not reached.
+    const h = loadHarness({
+      config: {
+        plugins: [],
+        rules: [armRule("broad", { any: true })],
+      },
+    });
+    const result = await expectBlocks(
+      h,
+      { command: "mv x y" },
+      { rule: "broad" },
+    );
+    assert.doesNotMatch(result.reason ?? "", /No CLI descriptor/);
   });
 });

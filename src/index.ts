@@ -317,6 +317,7 @@ export type {
   FlagLeafInner,
   FlagSpreadBase,
   InnerValue,
+  MatchAllCommand,
   Observer,
   ObserverContext,
   ObserverWatch,

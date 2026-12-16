@@ -62,6 +62,7 @@ import type {
 import {
   arityOf,
   CORE_CLI_DESCRIPTORS,
+  EMPTY_ARITY,
   MissingDescriptorError,
   missingDescriptorRemedy,
 } from "./arity.ts";
@@ -75,6 +76,7 @@ import {
 } from "./evaluator-internals/context.ts";
 import { extractOverride } from "./evaluator-internals/override.ts";
 import {
+  collectArgvLeafPaths,
   evaluateWhen,
   matchesPattern,
   matchesPatternOrFn,
@@ -91,6 +93,11 @@ import {
   ENGINE_ERROR_PREAMBLE,
 } from "./helpers/block-reason-preamble.ts";
 import { commandFromInput } from "./helpers/command.ts";
+import {
+  isMatchAllCommand,
+  matchAllExceptOf,
+  matchAllSkips,
+} from "./helpers/match-all-command.ts";
 import { mergeObserversUserFirst } from "./internal/merge-observers.ts";
 import {
   refToTextResolved,
@@ -375,6 +382,21 @@ export function buildEvaluator(
   // construction — a different class from a basename nothing
   // declares.
   //
+  // Issue #154 extends the same guard to the match-all arm
+  // (`command: { any: true, except? }`), in two steps. STRUCTURE
+  // comes first, per rule: the `any` discriminant must be exactly
+  // `true`, `except` must be an array of basenames, and no
+  // argv-reading built-in leaf (`ARGV_LEAF_KEYS`) may appear anywhere
+  // in the rule's `when:` clause — the arm resolves no descriptor, so
+  // its refs bind `EMPTY_ARITY` and such a leaf could never be
+  // honoured. MEMBERSHIP comes second, over the whole config: the arm
+  // itself has no basename to check (the sweep skips it), while every
+  // `except` entry must resolve exactly like a `command:` entry — an
+  // `except` naming a basename nothing declares skips nothing, so it
+  // silently WIDENS the rule it was written to narrow. Both halves
+  // report through the same collect-then-throw report, so one reload
+  // shows every violation of a 176-rule config (#150's shape).
+  //
   // Blast radius, documented in the README: one refused rule refuses
   // the WHOLE config, and the extension's fail-closed bridge
   // (`session-could-not-load`) then refuses every mutating tool call
@@ -408,19 +430,102 @@ export function buildEvaluator(
         `(Plugin.cliDescriptors[${bin}]) if the rule reads argv.`
       );
     };
-    const undeclared: { name: string; source: string; basename: string }[] = [];
+    // One basename-per-entry shape check, shared by `command:` route
+    // entries and match-all `except` entries: same rule, same message
+    // wording, different key named.
+    const assertBasenameEntry = (
+      entry: unknown,
+      key: string,
+      rule: { name: string },
+      source: string,
+    ): string => {
+      if (typeof entry !== "string" || entry.length === 0 || /\s/.test(entry)) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid ${key} entry ${JSON.stringify(entry)} — ${key}: takes one basename per entry (e.g. "git", never "git commit").`,
+        );
+      }
+      return entry;
+    };
+    // Issue #154 match-all arm, validated BEFORE the membership sweep so
+    // a structurally broken arm reports its own shape problem instead of
+    // the "nothing declares this basename" one. Both halves are LOAD
+    // failures because both shapes read as a working rail at authoring
+    // time and are not: a non-`true` `any` is a routing accident
+    // waiting to happen (the schema's widest arm reached with a falsy
+    // discriminant), and an argv leaf on a no-basename rule reads as
+    // "present" while it can never be resolved.
     for (const rule of allRules) {
       if (rule.tool !== "bash") continue;
       const source = ruleSources.get(rule) ?? "user";
-      const cmds = Array.isArray(rule.command) ? rule.command : [rule.command];
-      for (const cmd of cmds) {
-        if (typeof cmd !== "string" || cmd.length === 0 || /\s/.test(cmd)) {
-          throw new Error(
-            `[pi-steering] rule "${rule.name}"@${source} has an invalid command entry ${JSON.stringify(cmd)} — command: takes one basename per entry (e.g. "git", never "git commit").`,
-          );
-        }
-        if (!resolvesAtRuntime(cmd)) {
-          undeclared.push({ name: rule.name, source, basename: cmd });
+      const command: unknown = rule.command;
+      if (
+        command === null ||
+        typeof command !== "object" ||
+        Array.isArray(command)
+      ) {
+        continue; // string / list arm — handled by the sweep below
+      }
+      const any = (command as { any?: unknown }).any;
+      if (any !== true) {
+        const shown = Object.hasOwn(command, "any")
+          ? JSON.stringify({ any })
+          : "{ /* no any */ }";
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid command arm ${shown} — the match-all arm requires the exact discriminant any: true (command: { any: true, except?: ["git"] }); anything else would route nothing while reading as every invocation.`,
+        );
+      }
+      const rawExcept = (command as { except?: unknown }).except;
+      if (rawExcept !== undefined && !Array.isArray(rawExcept)) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid except on its command: { any: true } arm (${JSON.stringify(rawExcept)}) — except: takes an array of basenames (e.g. ["git"]).`,
+        );
+      }
+      for (const entry of matchAllExceptOf(command)) {
+        assertBasenameEntry(entry, "except", rule, source);
+      }
+      const argvLeaves = collectArgvLeafPaths(rule.when);
+      if (argvLeaves.length > 0) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} routes on command: { any: true } and declares ${argvLeaves.join(", ")} — an ARGV leaf needs the ref's CLI descriptor, and a match-all rule has no basename to resolve one from (its refs bind EMPTY_ARITY). Remove the leaf, or route on the basenames it needs (command: ["git"]).`,
+        );
+      }
+    }
+
+    // Membership sweep: `command:` entries AND match-all `except`
+    // entries. An undeclared `except` is the #154 mirror of the #150
+    // refusal — it skips nothing, so it silently WIDENS the rule it was
+    // written to narrow (the basename it was meant to let through keeps
+    // matching).
+    const undeclared: {
+      name: string;
+      source: string;
+      basename: string;
+      arm: "command" | "except";
+    }[] = [];
+    for (const rule of allRules) {
+      if (rule.tool !== "bash") continue;
+      const source = ruleSources.get(rule) ?? "user";
+      const command: unknown = rule.command;
+      const arm = isMatchAllCommand(command);
+      const entries: unknown[] = arm
+        ? [...matchAllExceptOf(command)]
+        : Array.isArray(command)
+          ? command
+          : [command];
+      for (const entry of entries) {
+        const basename = assertBasenameEntry(
+          entry,
+          arm ? "except" : "command",
+          rule,
+          source,
+        );
+        if (!resolvesAtRuntime(basename)) {
+          undeclared.push({
+            name: rule.name,
+            source,
+            basename,
+            arm: arm ? "except" : "command",
+          });
         }
       }
     }
@@ -433,7 +538,9 @@ export function buildEvaluator(
           ? ""
           : ` Plugin "${disabled}" does declare it, but is listed in disabledPlugins.`;
       throw new Error(
-        `[pi-steering] rule "${only.name}"@${only.source} routes on command basename ${JSON.stringify(only.basename)}, which no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). ${remedyFor(only.basename)}${note}`,
+        only.arm === "except"
+          ? `[pi-steering] rule "${only.name}"@${only.source} lists except basename ${JSON.stringify(only.basename)} on its command: { any: true } arm, which no enabled plugin and no core table declares — an except entry that skips nothing silently WIDENS the rule it was meant to narrow. ${remedyFor(only.basename)}${note}`
+          : `[pi-steering] rule "${only.name}"@${only.source} routes on command basename ${JSON.stringify(only.basename)}, which no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). ${remedyFor(only.basename)}${note}`,
       );
     }
     if (undeclared.length > 1) {
@@ -443,10 +550,18 @@ export function buildEvaluator(
           disabled === undefined
             ? ""
             : ` (plugin "${disabled}" declares it but is in disabledPlugins)`;
-        return `  - rule "${v.name}"@${v.source} → ${JSON.stringify(v.basename)}${note}`;
+        const label =
+          v.arm === "except"
+            ? `except ${JSON.stringify(v.basename)}`
+            : JSON.stringify(v.basename);
+        return `  - rule "${v.name}"@${v.source} → ${label}${note}`;
       });
+      const mixed = undeclared.some((v) => v.arm === "except");
+      const header = mixed
+        ? `[pi-steering] ${undeclared.length} violations: a command basename that no enabled plugin and no core table declares — no rule may route on one (it would fail on its first match), and no match-all arm may except one (it skips nothing, so it silently WIDENS the rule):`
+        : `[pi-steering] ${undeclared.length} rules route on a command basename that no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match):`;
       throw new Error(
-        `[pi-steering] ${undeclared.length} rules route on a command basename that no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match):\n${lines.join("\n")}\n${remedyFor("<basename>")}`,
+        `${header}\n${lines.join("\n")}\n${remedyFor("<basename>")}`,
       );
     }
   }
@@ -971,6 +1086,12 @@ async function runPredicateChain(
       throw err;
     }
   };
+  // Match-all arm (issue #154), resolved ONCE per rule×ref: the
+  // routing filter below and the arity binding further down both read
+  // this flag, so they can never disagree about whether the rule
+  // carries a basename.
+  const matchAll = rule.tool === "bash" && isMatchAllCommand(rule.command);
+
   try {
     if (rule.tool === "bash") {
       // Exact-equality first filter (issue #117): routing, never
@@ -979,9 +1100,24 @@ async function runPredicateChain(
       // Nameless refs (`basename === undefined` — bare `VAR=x`
       // chains) never match: no throw (carve-out preserved). An empty
       // array never matches (mirrors the empty-`anyOf` invalid rule).
-      const cmds = Array.isArray(rule.command) ? rule.command : [rule.command];
+      //
+      // The match-all arm (issue #154) sits on the SAME path: every
+      // extracted ref matches, minus the `except` basenames (exact
+      // equality, names only). Read through `unknown`: a plain-JS
+      // caller can put any value behind the type, and a shape this
+      // filter does not recognise must MISS (never match everything by
+      // accident). The load guard refuses those shapes before a rule
+      // ever runs.
       const basename = cand.input.basename;
-      if (basename === undefined || !cmds.includes(basename)) return null;
+      if (basename === undefined) return null;
+      const command: unknown = rule.command;
+      if (matchAll) {
+        if (matchAllSkips(rule.command as object, basename)) return null;
+      } else if (Array.isArray(command)) {
+        if (!command.includes(basename)) return null;
+      } else if (command !== basename) {
+        return null;
+      }
     } else if (!matchesPattern(rule.pattern, cand.target)) {
       // Write / edit rules keep `pattern` as their whole mechanism.
       // Pattern-miss is the common case; exit before allocating ctx.
@@ -992,11 +1128,17 @@ async function runPredicateChain(
     // the descriptor for this ref's basename once per tool_call (cached),
     // bind its arity into the facade view (same arity the ARGV leaves
     // resolve). Nameless refs → EMPTY_ARITY via arityOf, never throw.
-    const arity = arityOf(
-      cand.input.basename,
-      shared.descriptors,
-      shared.arityCache,
-    );
+    //
+    // A ref matched by the match-all arm (issue #154) binds
+    // EMPTY_ARITY and `arityOf` is NOT called: the arm names no
+    // basename, so there is no descriptor to resolve (it may not even
+    // exist — `mv` has no table anywhere) and no argv knowledge to
+    // bind. By construction no consumer can read argv that was never
+    // resolved: the argv leaves that would (`when.subcommand` /
+    // `when.flag`) are refused at LOAD on such a rule.
+    const arity = matchAll
+      ? EMPTY_ARITY
+      : arityOf(cand.input.basename, shared.descriptors, shared.arityCache);
     const ctx: PredicateContext = {
       cwd: cand.cwd,
       tool: cand.tool,

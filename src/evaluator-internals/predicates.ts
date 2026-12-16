@@ -345,13 +345,80 @@ function isModifierKey(key: string): boolean {
  * {@link MODIFIER_KEYS}). Everything else must resolve against the
  * merged predicate registry.
  */
-const BUILT_IN_LEAF_KEYS: ReadonlySet<string> = new Set([
+const BUILT_IN_LEAF_KEY_LIST = [
   "cwd",
   "subcommand",
   "flag",
   "missing",
   "condition",
-]);
+] as const;
+
+const BUILT_IN_LEAF_KEYS: ReadonlySet<string> = new Set(BUILT_IN_LEAF_KEY_LIST);
+
+/**
+ * ARGV class of every built-in leaf key, in lockstep with
+ * {@link BUILT_IN_LEAF_KEY_LIST}.
+ *
+ * `Record<union, boolean>` is the lockstep: a new built-in leaf key
+ * cannot be added without picking a class here (a missing key, or a key
+ * that is not in the list, fails to typecheck). The class decides the
+ * match-all arm's load refusal (`buildEvaluator`): an ARGV-reading leaf
+ * needs the ref's CLI descriptor, and a `command: { any: true }` rule
+ * has no basename to resolve one from — its refs bind `EMPTY_ARITY`
+ * (issue #154). Adding an argv-reading leaf therefore extends the
+ * refusal by construction, not by remembering to edit a second list.
+ */
+const BUILT_IN_LEAF_ARGV_CLASS: Record<
+  (typeof BUILT_IN_LEAF_KEY_LIST)[number],
+  boolean
+> = {
+  cwd: false,
+  subcommand: true,
+  flag: true,
+  missing: false,
+  condition: false,
+};
+
+/**
+ * Built-in leaves that read the ref's ARGV shape — they resolve a CLI
+ * descriptor for the ref's basename (`arityOf` / `resolveDescriptor`).
+ *
+ * Public so `buildEvaluator`'s match-all guard (issue #154) refuses
+ * exactly these, naming the rule, instead of shipping a match-all rule
+ * whose leaf would read argv that was never resolved. Derived from
+ * {@link BUILT_IN_LEAF_ARGV_CLASS}, never hand-maintained.
+ */
+export const ARGV_LEAF_KEYS: ReadonlySet<string> = new Set(
+  Object.entries(BUILT_IN_LEAF_ARGV_CLASS)
+    .filter(([, readsArgv]) => readsArgv)
+    .map(([key]) => key),
+);
+
+/**
+ * Paths of every ARGV-reading leaf in a `when:` clause, recursing into
+ * `not:` blocks — e.g. `["when.subcommand", "when.not.flag"]`.
+ *
+ * Used by `buildEvaluator`'s match-all guard (issue #154) so one load
+ * error names EVERY offending leaf of the rule instead of the first.
+ * Modifiers are skipped (they are not leaves) and non-object values are
+ * ignored here — {@link validateWhenClauseShape} owns shape errors.
+ */
+export function collectArgvLeafPaths(block: unknown, path = "when"): string[] {
+  if (block === null || typeof block !== "object" || Array.isArray(block)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(block)) {
+    if (value === undefined) continue;
+    if (isModifierKey(key)) continue;
+    if (key === "not") {
+      out.push(...collectArgvLeafPaths(value, `${path}.not`));
+      continue;
+    }
+    if (ARGV_LEAF_KEYS.has(key)) out.push(`${path}.${key}`);
+  }
+  return out;
+}
 
 /**
  * Load-time unknown-predicate check (issue #75, layer 1 — primary).

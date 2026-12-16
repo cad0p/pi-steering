@@ -1474,6 +1474,63 @@ export type Basename<P extends readonly Plugin[] = never> = [P] extends [never]
     : BasenameWalk<P>;
 
 /**
+ * Match-all arm of {@link BashRule.command} (issue #154).
+ *
+ * `{ any: true }` routes on EVERY bash ref the walker extracts, minus
+ * the basenames listed in {@link MatchAllCommand.except}. It exists
+ * because no other arm could say "every invocation": enumerating
+ * basenames missed `mv`, `cp`, `rm`, `perl -pi`, `tee` and
+ * `find -delete` (measured 2026-12-16: a fallback whose docblock
+ * claimed "nothing can be CHANGED" ran all of them), and throwing
+ * instead removed the `git` that repairs the checkout (measured: a
+ * 90-minute standstill, exit only through two human commands).
+ *
+ * The discriminant is the LITERAL `true`: `{ any: false }`,
+ * `{ any: "yes" }` and `{}` are compile errors, and a runtime value
+ * that is not exactly `true` is refused at load, naming the rule — the
+ * arm is the widest routing shape the schema has, so a smuggled
+ * `falsy` discriminant must never read as "some narrower rule".
+ *
+ * ## No ARGV, by construction
+ *
+ * A ref matched by this arm carries `EMPTY_ARITY` in its `ctx.command`
+ * (`src/evaluator.ts`, `runPredicateChain`) and `arityOf` is never
+ * called for it: the arm routes on no basename, so there is no
+ * descriptor to resolve. Consequently `when.subcommand` and
+ * `when.flag` — and any argv-reading leaf added later, see
+ * `ARGV_LEAF_KEYS` — are refused at LOAD on a rule whose `command` is
+ * this arm. `when.cwd`, `condition:`, plugin predicates, `not:`,
+ * `when.missing` and the reason fn stay available. Deferred variant
+ * (argv predicates resolving lazily on such a rule): issue #149.
+ *
+ * @see BashRule.command for the routing contract and the load-time
+ * refusals.
+ */
+export interface MatchAllCommand<Cmd extends string = string> {
+  /**
+   * Required exact discriminant: the literal `true`. Anything else —
+   * `false`, a string, an absent key — is a compile error here and a
+   * load-time refusal at `buildEvaluator`.
+   */
+  readonly any: true;
+  /**
+   * Basenames the arm does NOT match — names, exact equality, never
+   * patterns or regexes. One basename per entry (whitespace is refused
+   * at build), and one DECLARED basename per entry: an entry absent
+   * from `cliDescriptors` ∪ `CORE_CLI_DESCRIPTORS` is refused at build
+   * too, because an `except` naming a basename nothing declares skips
+   * nothing and therefore silently WIDENS the rule.
+   *
+   * At `defineConfig` sites `Cmd` narrows to the descriptor-key union
+   * across the `plugins` tuple, exactly like the string and list arms
+   * (`except: ["gti"]` is a compile error where `except: ["git"]` is
+   * not); plain-JS / widened-type configs are covered by the same
+   * load-time guard.
+   */
+  readonly except?: readonly Cmd[];
+}
+
+/**
  * Bash rule: gates pi's `bash` tool.
  *
  * Routing is the required `command:` first filter (issue #117) —
@@ -1517,10 +1574,43 @@ export type BashRule<
    * absent from `cliDescriptors` ∪ `CORE_CLI_DESCRIPTORS` is
    * rejected at evaluator build too (issue #150).
    *
+   * ## Match-all arm (issue #154)
+   *
+   * The third arm is {@link MatchAllCommand}: `{ any: true, except? }`
+   * routes on EVERY bash ref the walker extracts, minus the basenames in
+   * `except` (names, exact equality — never patterns, never regexes).
+   * It is the shape a fail-closed fallback needs: the alternative
+   * (enumerate basenames) missed `mv` / `cp` / `rm` / `perl -pi` /
+   * `tee` / `find -delete` in the field, and the other alternative
+   * (throw) took away the `git` that repairs the checkout. A nameless
+   * ref (bare `VAR=x`) still never matches, and membership is unchanged
+   * — `except` is a SKIP list, not a route.
+   *
+   * What the arm cannot carry, by construction: it has no basename, so
+   * it resolves no descriptor and its refs bind `EMPTY_ARITY` in
+   * `ctx.command` (`arityOf` is never called). Every argv-reading
+   * built-in leaf — `when.subcommand`, `when.flag`, at the clause top
+   * level OR inside `not:`, and any leaf added to `ARGV_LEAF_KEYS`
+   * later — is therefore refused at LOAD, naming the rule. Args still
+   * surface as `ctx.input.args` / `ctx.command.positionals()` (strict
+   * empty arity: nothing consumes), and `when.cwd`, `condition:`,
+   * plugin predicates, `not:`, `when.missing` and the reason fn stay
+   * available. Predicates that resolve argv lazily on such a rule are
+   * the deferred variant in issue #149, NOT this arm.
+   *
+   * Load-time refusals on the arm (all naming the rule): a
+   * `command:` object whose `any` is not exactly `true`; an `except`
+   * that is not an array of non-empty whitespace-free basenames; an
+   * `except` entry that no plugin and no core table declares (it skips
+   * nothing, so it would silently WIDEN the rule); an argv leaf as
+   * described above. The #150 membership guard does not apply to the
+   * arm itself (no basename) and DOES apply to every `except` entry.
+   *
    * At `defineConfig` sites `Cmd` narrows to the descriptor-key
    * union across the `plugins` tuple (plugin-shipped +
    * inline-literal `cliDescriptors` keys), so `command: "gti"` is a
-   * compile error — the silent never-fire typo class is dead. Three
+   * compile error — the silent never-fire typo class is dead — and the
+   * arm's `except` entries narrow the same way. Three
    * inherited caveats (same as the exemption universe): widened
    * `: Plugin` skips the type check (the build-time membership guard
    * refuses an undeclared basename at load), per-file universes can
@@ -1528,7 +1618,7 @@ export type BashRule<
    * to a binary requires its facts: declare the plugin that ships its
    * `cliDescriptors`.
    */
-  command: Cmd | readonly Cmd[];
+  command: Cmd | readonly Cmd[] | MatchAllCommand<Cmd>;
 };
 
 /**
@@ -1576,8 +1666,9 @@ export interface EditRule<
  * errors.
  *
  * Shape refinements vs. v1:
- *   - Bash: `command: Basename | readonly Basename[]` (required,
- *     exact equality); no `field`, no `pattern`.
+ *   - Bash: `command: Basename | readonly Basename[]
+ *     | { any: true; except?: Basename[] }` (required, exact
+ *     equality); no `field`, no `pattern`.
  *   - Write/edit: `pattern` accepts `RegExp` in addition to `string`.
  *   - `requires` / `unless` accept `Pattern | PredicateFn` (Patterns
  *     kept transiently — see the retirement note in the README).

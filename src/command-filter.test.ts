@@ -21,6 +21,7 @@ import shippedGitPlugin from "./plugins/git/index.ts";
 import { noForcePush } from "./plugins/git/rules/no-force-push.ts";
 import shippedRmPlugin, { noRmRfSlash } from "./plugins/rm/index.ts";
 import type { Plugin, Rule, SteeringConfig } from "./schema.ts";
+import { expectAllows, loadHarness } from "./testing/index.ts";
 
 describe("command: typing pins (issue #117)", () => {
   it("accepts a declared basename", () => {
@@ -844,7 +845,7 @@ describe("zero-literal pins (issue #123)", () => {
       'examples/combined-git-discipline/steering.ts :: draft: { aliases: ["--draft"], takesValue: false },',
       'examples/combined-git-discipline/steering.ts :: repo: { aliases: ["-R", "--repo"], takesValue: true },',
       'examples/dynamic-reason-runtime-cwd/steering.ts :: prefix: { aliases: ["--prefix"], takesValue: true },',
-      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). A basename with no table cannot be routed on at all (refused at load, see `command:` above); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict.',
+      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). A basename with no table cannot be routed on at all (refused at load, see `command:` above); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict. A rule routing on the match-all arm (`command: { any: true }`, issue [#154](https://github.com/cad0p/pi-steering/issues/154)) binds `EMPTY_ARITY` instead: it names no basename, so `arityOf` is never called for its refs and nothing consumes — `positionals()` surfaces every token, and the argv leaves a table would have fed are refused at load.',
     ]);
     const unexpected = hits.filter((hit) => {
       const rel = hit.split(" :: ")[0] ?? "";
@@ -858,5 +859,337 @@ describe("zero-literal pins (issue #123)", () => {
       return !LINE_ALLOW.has(hit);
     });
     assert.deepEqual(unexpected, []);
+  });
+});
+
+describe("command: match-all arm (issue #154)", () => {
+  function bashEvent(command: string): BashToolCallEvent {
+    return {
+      type: "tool_call",
+      toolCallId: "t1",
+      toolName: "bash",
+      input: { command },
+    };
+  }
+
+  function evaluatorWith(rules: readonly Rule[], plugins: readonly Plugin[]) {
+    return buildEvaluator({ rules }, resolvePlugins(plugins, {}), makeHost());
+  }
+
+  // The acceptance shape from #154: every invocation under /a, nothing
+  // outside it. Nothing is declared — the arm needs no basename and no
+  // table, which is the whole point (mv / perl / find -delete have no
+  // descriptors anywhere).
+  const broadUnderA = {
+    name: "broad-under-a",
+    tool: "bash",
+    command: { any: true },
+    when: { cwd: /^\/a$/ },
+    reason: "broad-arm",
+  } as const satisfies Rule;
+
+  it("matches every extracted ref (mv / perl -pi / git) under the cwd, and nothing outside", async () => {
+    const ev = evaluatorWith([broadUnderA], []);
+    for (const cmd of [
+      "mv x y",
+      "perl -pi -e s/a/b/ f",
+      "git status",
+      "find . -name '*.tmp' -delete",
+    ]) {
+      const r = await ev.evaluate(bashEvent(cmd), makeCtx("/a"), 0);
+      assert.equal(
+        (r as { block?: boolean } | undefined)?.block,
+        true,
+        `expected block: ${cmd}`,
+      );
+    }
+    // Outside the cwd the same refs pass: the arm widens ROUTING, not
+    // the leaves — a `when:` clause still decides per ref.
+    assert.equal(
+      await ev.evaluate(bashEvent("mv x y"), makeCtx("/b"), 0),
+      undefined,
+    );
+  });
+
+  it('except: ["git"] lets git through and still blocks mv, on the block reason', async () => {
+    const rule = {
+      ...broadUnderA,
+      name: "broad-except-git",
+      command: { any: true, except: ["git"] },
+      reason: "broad-except-git",
+    } as const satisfies Rule;
+    // An `except` entry must be DECLARED (the #150 rule, mirrored):
+    // the git plugin supplies it here.
+    const ev = evaluatorWith([rule], [shippedGitPlugin]);
+    assert.equal(
+      await ev.evaluate(bashEvent("git status"), makeCtx("/a"), 0),
+      undefined,
+    );
+    const blocked = await ev.evaluate(bashEvent("mv x y"), makeCtx("/a"), 0);
+    const reason = (blocked as { reason?: string } | undefined)?.reason ?? "";
+    assert.match(reason, /\[steering:broad-except-git@user\] broad-except-git/);
+  });
+
+  it("except is exact-equality over ref basenames, never a prefix or a pattern", async () => {
+    // `git` in `except` must not skip `git-lfs` (a different
+    // basename) nor `gti` — exempting `git` alone is the only thing it
+    // says. The arm needs no descriptor for either, by design.
+    const rule = {
+      name: "broad-except-git",
+      tool: "bash",
+      command: { any: true, except: ["git"] },
+      reason: "broad-except-git",
+    } as const satisfies Rule;
+    const ev = evaluatorWith([rule], [shippedGitPlugin]);
+    for (const cmd of [
+      "git-lfs install",
+      "gti status",
+      "git-filter-repo --analyze",
+    ]) {
+      const r = await ev.evaluate(bashEvent(cmd), makeCtx("/r"), 0);
+      assert.equal(
+        (r as { block?: boolean } | undefined)?.block,
+        true,
+        `expected block: ${cmd}`,
+      );
+    }
+    assert.equal(
+      await ev.evaluate(bashEvent("git status"), makeCtx("/r"), 0),
+      undefined,
+    );
+  });
+
+  it("a nameless ref (bare VAR=x) never matches the arm", async () => {
+    const rule = {
+      name: "broad",
+      tool: "bash",
+      command: { any: true },
+      reason: "broad",
+    } as const satisfies Rule;
+    const ev = evaluatorWith([rule], []);
+    assert.equal(
+      await ev.evaluate(bashEvent("VAR=x"), makeCtx("/r"), 0),
+      undefined,
+    );
+    // Same chain, one real invocation: the ref for it matches.
+    const envPlusCmd = await ev.evaluate(
+      bashEvent("VAR=x true"),
+      makeCtx("/r"),
+      0,
+    );
+    assert.equal((envPlusCmd as { block?: boolean } | undefined)?.block, true);
+  });
+
+  it("a non-true `any` is a compile error and a load refusal naming the rule", async () => {
+    defineConfig({
+      plugins: [],
+      rules: [
+        {
+          name: "ts-false",
+          tool: "bash",
+          // @ts-expect-error — the discriminant is the literal `true`.
+          command: { any: false },
+          reason: "r",
+        },
+        {
+          name: "ts-empty",
+          tool: "bash",
+          // @ts-expect-error — the arm requires the `any` key.
+          command: {},
+          reason: "r",
+        },
+        {
+          name: "ts-string",
+          tool: "bash",
+          // @ts-expect-error — not a truthy-anything discriminant.
+          command: { any: "yes" },
+          reason: "r",
+        },
+      ],
+    });
+    for (const [name, command] of [
+      ["false", { any: false }],
+      ["string", { any: "yes" }],
+      ["missing", {}],
+    ] as const) {
+      const rule = {
+        name: `bad-any-${name}`,
+        tool: "bash",
+        command,
+        reason: "r",
+      } as unknown as Rule;
+      assert.throws(
+        () => evaluatorWith([rule], []),
+        (err: Error) => {
+          assert.match(err.message, /\[pi-steering\] rule "bad-any-/);
+          assert.match(
+            err.message,
+            /requires the exact discriminant any: true/,
+          );
+          return true;
+        },
+      );
+    }
+  });
+
+  it("an except entry is a basename: malformed shapes are refused at load", async () => {
+    const nonArray = {
+      name: "except-not-array",
+      tool: "bash",
+      command: { any: true, except: "git" },
+      reason: "r",
+    } as unknown as Rule;
+    assert.throws(
+      () => evaluatorWith([nonArray], []),
+      /rule "except-not-array"@user has an invalid except .*except: takes an array of basenames/,
+    );
+    const spaced = {
+      name: "except-spaced",
+      tool: "bash",
+      command: { any: true, except: ["git commit"] },
+      reason: "r",
+    } as unknown as Rule;
+    assert.throws(
+      () => evaluatorWith([spaced], []),
+      /rule "except-spaced"@user has an invalid except entry "git commit"/,
+    );
+  });
+
+  it("an except naming nothing declared is refused at load, naming the rule", async () => {
+    const rule = {
+      name: "no-mystery-skip",
+      tool: "bash",
+      command: { any: true, except: ["undeclared-bin"] },
+      reason: "r",
+    } as const satisfies Rule;
+    assert.throws(
+      () => evaluatorWith([rule], [shippedGitPlugin]),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(msg, /\[pi-steering\] rule "no-mystery-skip"@user/);
+        assert.match(msg, /except basename "undeclared-bin"/);
+        assert.match(msg, /silently WIDENS the rule/);
+        assert.match(msg, /cliDescriptors: \{ "undeclared-bin": \{\} \}/);
+        return true;
+      },
+    );
+    // Declared → loads, and the skip takes effect.
+    const declared = {
+      name: "skip-cat",
+      tool: "bash",
+      command: { any: true, except: ["cat"] },
+      reason: "skip-cat",
+    } as const satisfies Rule;
+    const ev = evaluatorWith(
+      [declared],
+      [
+        {
+          name: "cat-facts",
+          cliDescriptors: { cat: {} },
+        } as const satisfies Plugin,
+      ],
+    );
+    assert.equal(
+      await ev.evaluate(bashEvent("cat /etc/hosts"), makeCtx("/r"), 0),
+      undefined,
+    );
+    assert.equal(
+      (
+        (await ev.evaluate(bashEvent("mv x y"), makeCtx("/r"), 0)) as
+          | { block?: boolean }
+          | undefined
+      )?.block,
+      true,
+    );
+  });
+
+  it("the arm's except violation and an ordinary #150 violation arrive in one error", () => {
+    const rules = [
+      {
+        name: "arm-with-bad-except",
+        tool: "bash",
+        command: { any: true, except: ["zz-exc"] },
+        reason: "r",
+      },
+      { name: "plain-bad-route", tool: "bash", command: "zz-cmd", reason: "r" },
+    ] as unknown as Rule[];
+    assert.throws(
+      () => evaluatorWith(rules, [shippedGitPlugin]),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(msg, /\[pi-steering\] 2 violations:/);
+        assert.match(msg, /rule "arm-with-bad-except"@user → except "zz-exc"/);
+        assert.match(msg, /rule "plain-bad-route"@user → "zz-cmd"/);
+        return true;
+      },
+    );
+  });
+
+  it("except narrows to declared basenames at defineConfig sites", () => {
+    // The typo barrier of the string / list arms extends to `except`:
+    // a skip list naming a basename that is not declared cannot
+    // typecheck, and the load guard covers the widened / plain-JS
+    // paths the compiler cannot see.
+    defineConfig({
+      plugins: [shippedGitPlugin],
+      rules: [
+        {
+          name: "arm-typo-except",
+          tool: "bash",
+          // @ts-expect-error — "gti" is not a declared descriptor key.
+          command: { any: true, except: ["gti"] },
+          reason: "r",
+        },
+      ],
+    });
+    const ok = defineConfig({
+      plugins: [shippedGitPlugin],
+      rules: [
+        {
+          name: "arm-ok-except",
+          tool: "bash",
+          command: { any: true, except: ["git"] },
+          reason: "r",
+        },
+      ],
+    });
+    assert.equal(ok.rules?.[0]?.name, "arm-ok-except");
+  });
+
+  it("the arm itself needs no declared basename (membership skips it)", () => {
+    // #150's guard refuses an undeclared ROUTE; the arm routes on
+    // nothing, so it loads against a registry with zero entries.
+    const rule = {
+      name: "bare-arm",
+      tool: "bash",
+      command: { any: true },
+      reason: "r",
+    } as const satisfies Rule;
+    assert.ok(evaluatorWith([rule], []));
+  });
+
+  it("exemptions and disabledRules keep working on an arm rule", async () => {
+    const rule = {
+      name: "broad",
+      tool: "bash",
+      command: { any: true },
+      reason: "broad",
+    } as const satisfies Rule;
+    // Exemption: the carve-out matches on cwd, exactly as for a routed
+    // rule — the arm changes which refs the rule ROUTES on, nothing
+    // else.
+    const exempted = loadHarness({
+      config: {
+        plugins: [],
+        rules: [rule],
+        exemptions: [{ rule: "broad", when: { cwd: /^\/tmp\/test$/ } }],
+      },
+    });
+    await expectAllows(exempted, { command: "mv x y" });
+    // disabledRules: the name types as the usual single entry.
+    const disabled = loadHarness({
+      config: { plugins: [], rules: [rule], disabledRules: ["broad"] },
+    });
+    await expectAllows(disabled, { command: "mv x y" });
   });
 });

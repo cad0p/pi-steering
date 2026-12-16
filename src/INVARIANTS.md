@@ -43,7 +43,29 @@ A `when`-path predicate that throws — built-in or plugin-supplied,
  fn that throws it and from a descriptor map mutated after the merge —
  not from a config as loaded, and not from an exemption clause (it
  evaluates the same routed ref, whose basename is declared by
- construction). The top-level wrap in
+ construction).
+
+ Since #154 a rule may route with the match-all arm
+ (`command: { any: true, except? }`). Such a rule resolves NO
+ descriptor for its own `when:`: `runPredicateChain` binds
+ `EMPTY_ARITY` into `ctx.command` and never calls `arityOf`, so this
+ error is unreachable from an arm rule's own clauses even for a ref
+ whose basename has no table (`mv`). An EXEMPTION targeting such a rule
+ is a separate path — `evaluateExemptionClause` re-enters
+ `evaluateWhen`, whose ARGV leaves call `arityOf` /
+ `resolveDescriptor` themselves instead of reading the rule's
+ `ctx.command`, so before review it threw here (counted as "no
+ exemption": the carve-out was silently dead) or resolved a table the
+ rule never bound. Both paths are now LOAD refusals
+ (`buildEvaluator`): the argv-reading built-in leaves
+ (`ARGV_LEAF_KEYS`) are refused on an arm rule and on every exemption
+ whose target carries the arm, so the error is unreachable from either.
+ `except` is NOT membership-checked: the arm's matched set is maximal
+ and `except` only removes from it, so an entry naming nothing real
+ skips nothing and the rule blocks MORE than intended — fail-CLOSED,
+ the inverse of the `command:` case above.
+
+ The top-level wrap in
  `evaluator.ts` is the outermost
 catch: if the engine's own scaffolding throws (parse errors, walker
 bugs, corrupted session JSONL), the tool is BLOCKED with an

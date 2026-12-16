@@ -181,6 +181,18 @@ export type AllPluginNames<P extends readonly Plugin[]> = ProjectField<
  * Falls back to `never` when no plugin declares a descriptor — any
  * `command:` literal without a declared table is then a compile
  * error (correct: nothing routes without facts).
+ *
+ * This union constrains `command:` only — the arm is accepted
+ * regardless of `P` (it names no basename to check), and its
+ * `except` is NOT narrowed by it (issue #154): `except` is a skip
+ * list, not a route. Nothing resolves a descriptor for it, an entry
+ * that names nothing real only makes the rule stricter, and the
+ * basenames an author must be able to except — wrapper refs such as
+ * `cd`, `sh`, `sudo` — are exactly the ones nothing declares. The
+ * typo barrier stays where it belongs: a `command:` string or list
+ * entry that is not declared remains a compile error, and
+ * `buildEvaluator`'s membership sweep covers the paths the compiler
+ * cannot see.
  */
 export type AllBasenames<P extends readonly Plugin[]> = Basename<P>;
 

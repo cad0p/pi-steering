@@ -431,9 +431,11 @@ export interface SubcommandSpreadBase {
    * subcommands. No descriptor → the engine throws `MissingDescriptorError`
    * (loud block naming the missing facts; issue #150 refuses a rule that
    * routes on an undeclared basename at load, so the throw survives as the
-   * backstop for an exemption clause and for a map mutated after the
-   * merge); `{<bin>: {}}` present-empty is explicit strict. The walker
-   * stays arity-ignorant.
+   * backstop for a map mutated after the merge and for a
+   * `requires`/`unless` fn that throws it — never for an exemption
+   * clause, which evaluates the same routed ref the rule routed);
+   * `{<bin>: {}}` present-empty is explicit strict. The walker stays
+   * arity-ignorant.
    */
 }
 
@@ -529,10 +531,12 @@ export interface CLIFlag {
  * registry-only: no inline declaration). Resolution: registry entry
  * (present-empty `{<bin>: {}}` = explicit strict: nothing consumes, policy
  * table fallback) else throw `MissingDescriptorError` (loud block on the
- * rule path, non-match on the exemption path; issue #150 refuses a rule
- * that routes on an undeclared basename at load, so the throw is the
- * backstop, not the normal case). Registry `positionPolicy` always
- * overrides the table fallback.
+ * rule path, non-match on the exemption path — both reachable only
+ * through a map mutated after the merge or a `requires`/`unless` fn
+ * that throws it, because issue #150 refuses a rule that routes on an
+ * undeclared basename at load; the throw is the backstop, never the
+ * normal case). Registry `positionPolicy` always overrides the table
+ * fallback.
  *
  * Flag arity lives in the `flags` table (issue #110):
  * `flags?: Record<canonical-name, CLIFlag>`. Glue DERIVES (`takesValue` +
@@ -2301,8 +2305,10 @@ export interface Plugin {
    * `MissingDescriptorError` at resolution (loud block on the rule path,
    * non-match on the exemption path — a fail-CLOSED config hole); a rule
    * that routes on such a basename never loads (issue #150), so this
-   * throw is the backstop for the exemption clause and for a map
-   * mutated after the merge,
+   * throw is the backstop for a map mutated after the merge and for a
+   * `requires`/`unless` fn that throws it — an exemption clause
+   * evaluates the same routed ref, whose basename is declared by
+   * construction —
    * NOT an unknown-escape — no `onUnknown:` projection applies.
    * Present-empty (`{<bin>: {}}`) is explicit strict.
    */
@@ -2677,8 +2683,8 @@ export type SteeringDiagnosticKind =
    * `positionPolicy`). The entry is skipped at merge time (never throws
    * there), so the basename is absent: a rule that routes on it is
    * refused at load (issue #150), and a lookup that still reaches
-   * resolution — an exemption clause, a map mutated later — throws
-   * `MissingDescriptorError` (absent).
+   * resolution — a map mutated later, a `requires`/`unless` fn that
+   * throws it — reports `MissingDescriptorError` (absent).
    */
   | "invalid-descriptor";
 

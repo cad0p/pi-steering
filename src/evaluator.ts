@@ -343,30 +343,74 @@ export function buildEvaluator(
   // Every bash rule's `command` entries must be (a) well-formed — one
   // non-empty whitespace-free basename per entry, so
   // `command: "git commit"` is illegal — and (b) DECLARED: the
-  // basename must be a key of `resolved.cliDescriptors` ∪
-  // `CORE_CLI_DESCRIPTORS`, the same tables `resolveDescriptor`
-  // reads at evaluation time (core seeds none by design). A rule that
-  // routes on an undeclared basename cannot be honoured for any
-  // invocation — routing is exact basename equality, so the first
-  // match would throw `MissingDescriptorError` — and refusing it here
+  // basename must resolve through the registry, tested exactly as
+  // `resolveDescriptor` tests it (`descriptors[basename] ??
+  // CORE_CLI_DESCRIPTORS[basename]`, core seeds none by design), so
+  // this guard refuses precisely the basenames the runtime cannot
+  // resolve. A rule that routes on such a basename cannot be honoured
+  // for any invocation — routing is exact basename equality, so its
+  // first match throws `MissingDescriptorError` — and refusing it here
   // makes that typo barrier a LOAD failure instead of a surprise on
   // the first matched tool call (the compiler already enforces the
-  // same rule for `defineConfig` sites; this covers plugin,
-  // plain-JS and widened-type configs it cannot see). Rules and their
-  // entries are visited in the author's order and the first violation
-  // throws — the engine never reorders or lints rule order. The
-  // runtime `MissingDescriptorError` stays exactly as it is: it is
-  // still reachable from an exemption clause over an undescribed ref
-  // and from a `requires`/`unless` fn that throws it (and from
-  // post-merge mutation of the descriptor map). An empty array is NOT
-  // a throw: it never matches (mirrors the empty-`anyOf` invalid
-  // rule).
+  // same rule for `defineConfig` sites; this covers plugin, plain-JS
+  // and widened-type configs it cannot see).
+  //
+  // Rules and entries are visited in the author's order and EVERY
+  // violation is collected before the throw: an existing 176-rule
+  // config with three typos should cost one reload, not three, and
+  // the report is what tells the author all of them. Ordering here is
+  // validation order, not rule order — the engine still never
+  // reorders or lints rule order.
+  //
+  // Reachable backstops of the runtime `MissingDescriptorError` are
+  // exactly two, and neither is the exemption path — an exemption
+  // clause evaluates the SAME routed ref as the rule it exempts
+  // (`evaluateExemptionClause` receives `cand`), so that basename is
+  // declared by construction: (1) a `requires`/`unless` fn that
+  // throws `MissingDescriptorError` itself, (2) post-merge mutation
+  // of the merged descriptor map (plain-JS callers). Both keep a pin.
+  //
+  // An empty array stays a non-throw on purpose: it never matches
+  // (#117 routing semantics), which is a rule that cannot fire by
+  // construction — a different class from a basename nothing
+  // declares.
+  //
+  // Blast radius, documented in the README: one refused rule refuses
+  // the WHOLE config, and the extension's fail-closed bridge
+  // (`session-could-not-load`) then refuses every mutating tool call
+  // until the config loads.
   {
-    const hasDescriptor = (basename: string): boolean =>
-      Object.hasOwn(resolved.cliDescriptors, basename) ||
-      Object.hasOwn(CORE_CLI_DESCRIPTORS, basename);
-    const checkBashCommand = (rule: Rule): void => {
-      if (rule.tool !== "bash") return;
+    const resolvesAtRuntime = (basename: string): boolean =>
+      (resolved.cliDescriptors[basename] ?? CORE_CLI_DESCRIPTORS[basename]) !==
+      undefined;
+    // A basename can look undeclared to the merged registry and still
+    // be declared in the source the author is reading: a plugin in
+    // `disabledPlugins` contributes no descriptors. Naming that plugin
+    // is the difference between "you never declared it" and "you
+    // declared it, then disabled the declarer".
+    const disabledDeclarerOf = (basename: string): string | undefined => {
+      const disabled = config.disabledPlugins ?? [];
+      if (disabled.length === 0) return undefined;
+      for (const plugin of config.plugins ?? []) {
+        if (!disabled.includes(plugin.name)) continue;
+        if (Object.hasOwn(plugin.cliDescriptors ?? {}, basename)) {
+          return plugin.name;
+        }
+      }
+      return undefined;
+    };
+    const remedyFor = (basename: string): string => {
+      const bin = JSON.stringify(basename);
+      return (
+        `Declare it with an inline plugin — plugins: [{ name: "my-facts", ` +
+        `cliDescriptors: { ${bin}: {} } }] for explicit strict (nothing ` +
+        `consumes) — or give that entry a real table ` +
+        `(Plugin.cliDescriptors[${bin}]) if the rule reads argv.`
+      );
+    };
+    const undeclared: { name: string; source: string; basename: string }[] = [];
+    for (const rule of allRules) {
+      if (rule.tool !== "bash") continue;
       const source = ruleSources.get(rule) ?? "user";
       const cmds = Array.isArray(rule.command) ? rule.command : [rule.command];
       for (const cmd of cmds) {
@@ -375,14 +419,36 @@ export function buildEvaluator(
             `[pi-steering] rule "${rule.name}"@${source} has an invalid command entry ${JSON.stringify(cmd)} — command: takes one basename per entry (e.g. "git", never "git commit").`,
           );
         }
-        if (!hasDescriptor(cmd)) {
-          throw new Error(
-            `[pi-steering] rule "${rule.name}"@${source} routes on command basename ${JSON.stringify(cmd)}, which no plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). Declare { ${JSON.stringify(cmd)}: {} } for explicit strict (nothing consumes), or a real table via Plugin.cliDescriptors if the rule reads argv.`,
-          );
+        if (!resolvesAtRuntime(cmd)) {
+          undeclared.push({ name: rule.name, source, basename: cmd });
         }
       }
-    };
-    for (const rule of allRules) checkBashCommand(rule);
+    }
+    const [single] = undeclared;
+    if (undeclared.length === 1 && single !== undefined) {
+      const only = single;
+      const disabled = disabledDeclarerOf(only.basename);
+      const note =
+        disabled === undefined
+          ? ""
+          : ` Plugin "${disabled}" does declare it, but is listed in disabledPlugins.`;
+      throw new Error(
+        `[pi-steering] rule "${only.name}"@${only.source} routes on command basename ${JSON.stringify(only.basename)}, which no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). ${remedyFor(only.basename)}${note}`,
+      );
+    }
+    if (undeclared.length > 1) {
+      const lines = undeclared.map((v) => {
+        const disabled = disabledDeclarerOf(v.basename);
+        const note =
+          disabled === undefined
+            ? ""
+            : ` (plugin "${disabled}" declares it but is in disabledPlugins)`;
+        return `  - rule "${v.name}"@${v.source} → ${JSON.stringify(v.basename)}${note}`;
+      });
+      throw new Error(
+        `[pi-steering] ${undeclared.length} rules route on a command basename that no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match):\n${lines.join("\n")}\n${remedyFor("<basename>")}`,
+      );
+    }
   }
 
   // Effective walker registry — single source of truth shared with

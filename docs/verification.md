@@ -43,7 +43,7 @@ Why a live proof is feasible here: `scripts/smoke.mjs` records that an LLM-drive
 
 Rows are per change type; a PR fills the rows its change is subject to and records command, mode, output and verdict:
 
-- **Load-time validation**: a config the change newly refuses → a fresh pi refuses to start the session, and the message names the offending rule and basename.
+- **Load-time validation**: a config the change newly refuses → a fresh pi cannot load it: the session still opens, the load error is printed (transcript plus status line) and every mutating tool call is refused with that error as its reason, so the message — which must name the offending rule and basename — is what the operator is left reading.
 - **Blocking behaviour**: a command the change newly blocks → `--mode json -p` reports the rule that fired and its reason, not merely "blocked".
 - **Negative rows**: a command that must still pass (`git status`, `find`, `cat`) → confirmed allowed in the same session.
 - **Ordering**: when two rules match the same invocation, the one that answers is the one the documented order predicts, asserted on the reason text.

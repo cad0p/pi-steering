@@ -20,7 +20,7 @@ import { resolvePlugins } from "./plugin-merger.ts";
 import shippedGitPlugin from "./plugins/git/index.ts";
 import { noForcePush } from "./plugins/git/rules/no-force-push.ts";
 import shippedRmPlugin, { noRmRfSlash } from "./plugins/rm/index.ts";
-import type { Plugin, Rule } from "./schema.ts";
+import type { Plugin, Rule, SteeringConfig } from "./schema.ts";
 
 describe("command: typing pins (issue #117)", () => {
   it("accepts a declared basename", () => {
@@ -281,10 +281,11 @@ describe("command: evaluator behavior (issue #117)", () => {
     // The build-time membership guard now refuses the config at load,
     // for widened-`: Plugin` / plain-JS configs the type union can't
     // see. `MissingDescriptorError` itself is unchanged and stays the
-    // runtime backstop on the paths load cannot cover: an exemption
-    // clause resolving arity for an undescribed ref, and a
-    // `requires`/`unless` fn that throws it (both pinned in
-    // `evaluator.test.ts` / `argv-leaves.test.ts`).
+    // runtime backstop on the paths load cannot cover: a
+    // `requires`/`unless` fn that throws it (pinned in
+    // `evaluator.test.ts`) and a descriptor map mutated after the
+    // merge. NOT an exemption clause — it evaluates the same routed ref
+    // as its rule, so that basename is declared by construction.
     const rule: Rule = {
       name: "mystery",
       tool: "bash",
@@ -326,8 +327,8 @@ describe("command: evaluator behavior (issue #117)", () => {
         const msg = err.message;
         assert.match(msg, /\[pi-steering\] rule "no-cat"@user/);
         assert.match(msg, /command basename "cat"/);
-        assert.match(msg, /\{ "cat": \{\} \} for explicit strict/);
-        assert.match(msg, /a real table via Plugin\.cliDescriptors/);
+        assert.match(msg, /cliDescriptors: \{ "cat": \{\} \}/);
+        assert.match(msg, /Plugin\.cliDescriptors\["cat"\]/);
         return true;
       },
     );
@@ -379,6 +380,76 @@ describe("command: evaluator behavior (issue #117)", () => {
     const reason = (res as { reason?: string } | undefined)?.reason ?? "";
     assert.match(reason, /\[steering:no-cat@user\] no-cat/);
     assert.doesNotMatch(reason, /No CLI descriptor/);
+  });
+
+  it("every violation is reported in one load error (#150)", () => {
+    // A 176-rule config with three typos should cost ONE reload, so the
+    // guard collects before it throws: rules and entries in author
+    // order, each line naming rule, source tag and basename.
+    const rules: Rule[] = [
+      { name: "first", tool: "bash", command: ["git", "zz1"], reason: "r" },
+      { name: "second", tool: "bash", command: "zz2", reason: "r" },
+      { name: "third", tool: "bash", command: "zz3", reason: "r" },
+    ];
+    assert.throws(
+      () => evaluatorWith(rules, [shippedGitPlugin]),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(
+          msg,
+          /\[pi-steering\] 3 rules route on a command basename/,
+        );
+        assert.match(msg, /rule "first"@user → "zz1"/);
+        assert.match(msg, /rule "second"@user → "zz2"/);
+        assert.match(msg, /rule "third"@user → "zz3"/);
+        return true;
+      },
+    );
+  });
+
+  it("a disabled plugin that declares the basename is named in the refusal", () => {
+    // The trap this closes: the author DID declare the basename, then
+    // put the declarer in disabledPlugins — the merged registry drops
+    // it, so the refusal must say so instead of "nothing declares it".
+    const rule: Rule = {
+      name: "no-nuke",
+      tool: "bash",
+      command: "nuke",
+      reason: "r",
+    };
+    const declarer = {
+      name: "nuke-facts",
+      cliDescriptors: { nuke: {} },
+    } as const satisfies Plugin;
+    const config: SteeringConfig = {
+      plugins: [declarer],
+      disabledPlugins: ["nuke-facts"],
+      rules: [rule],
+    };
+    assert.throws(
+      () => buildEvaluator(config, resolvePlugins([], {}), makeHost()),
+      /Plugin "nuke-facts" does declare it, but is listed in disabledPlugins/,
+    );
+  });
+
+  it("the guard refuses exactly what the runtime cannot resolve (#150, #152)", () => {
+    // The predicate mirrors `resolveDescriptor`'s lookup
+    // (`descriptors[basename] ?? CORE_CLI_DESCRIPTORS[basename]`), not
+    // `Object.hasOwn`, so the guard never refuses a basename the engine
+    // would resolve. `constructor` is the sharp case: the merged map
+    // inherits `Object.prototype`, so today it resolves to a function
+    // and the rule loads. That inherited-member resolution is a defect
+    // in its own right (null-prototype map, key rejection) and is
+    // tracked in #152 — when it lands, this pin flips to a refusal with
+    // the same message as any other undeclared basename.
+    const rule: Rule = {
+      name: "no-constructor",
+      tool: "bash",
+      command: "constructor",
+      reason: "r",
+    };
+    const ev = evaluatorWith([rule], []);
+    assert.ok(ev);
   });
 
   it("empty command array never fires (mirrors empty-anyOf)", async () => {

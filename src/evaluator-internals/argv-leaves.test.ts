@@ -1635,10 +1635,12 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
     // config first, so the three shapes are pinned in one loop rather
     // than three copies of one assertion. The runtime
     // `MissingDescriptorError` is still pinned where it is genuinely
-    // reachable — the exemption-path unit test below ("exemption
-    // path: descriptor throw → non-match + warn", i.e.
-    // `evaluateExemptionClause` over an undescribed ref) and
-    // `evaluator.test.ts`'s `requires`/`unless` fn throw.
+    // reachable on a loaded config — `evaluator.test.ts`'s
+    // `requires`/`unless` fn throw — plus the direct-call unit pin
+    // below ("exemption path: descriptor throw → non-match + warn"),
+    // which exercises `evaluateExemptionClause` in isolation: an
+    // exemption clause in a loaded config evaluates the SAME routed ref
+    // as its rule, so that basename is declared by construction.
     const shapes: Array<[string, NonNullable<Rule["when"]>]> = [
       ["subcommand", { subcommand: "push" }],
       [
@@ -1929,13 +1931,12 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
   it("exemption over an undeclared basename is refused at LOAD (#150)", async () => {
     // Was "exemption parity: unknown never exempts (kept pin)", which
     // relied on the RULE-side binding throwing for an undescribed
-    // `git`. That timing is gone (#150): the config never loads. The
-    // exemption-side pin it was standing in for is the unit test
-    // "exemption path: descriptor throw → non-match + warn" below —
-    // `evaluateExemptionClause` over an undescribed ref still throws
-    // `MissingDescriptorError`, warns, and does NOT exempt — and the
-    // end-to-end parity pin is "exemption with subcommand exempts on
-    // match, never on unknown".
+    // `git`. That timing is gone (#150): the config never loads. What
+    // it pinned is not lost: the end-to-end parity pin is "exemption
+    // with subcommand exempts on match, never on unknown" (declared
+    // `git`, so it exercises the same allow-default projection), and
+    // the direct-call unit pin below is "exemption path: descriptor
+    // throw → non-match + warn".
     assert.throws(
       () =>
         loadHarness({

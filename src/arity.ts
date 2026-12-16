@@ -82,9 +82,10 @@ function warnInvalidDescriptorOnce(basename: string, detail: string): void {
  * the config at load, naming the rule, its source tag, the basename
  * and the remedies. So on a config as loaded the RULE path no longer
  * reaches this error. It stays the backstop for what load-time cannot
- * cover: an exemption clause resolving arity for an undescribed ref
- * (warn, no exemption), a `requires`/`unless` fn that throws it, and
- * a descriptor map mutated after the merge
+ * cover: a `requires`/`unless` fn that throws it, and a descriptor
+ * map mutated after the merge — NOT an exemption clause, which
+ * evaluates the same routed ref the rule routed, so its basename is
+ * declared by construction
  * (`ResolvedPluginState.cliDescriptors` is mutable by plain-JS
  * callers).
  */

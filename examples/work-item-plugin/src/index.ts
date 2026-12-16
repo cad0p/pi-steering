@@ -49,7 +49,7 @@
  * import workItemPlugin from "@examples/work-item-plugin";
  *
  * export default defineConfig({
- *   plugins: [workItemPlugin],
+ *   plugins: [workItemPlugin, gitPlugin],
  * });
  * ```
  */

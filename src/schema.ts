@@ -1489,7 +1489,35 @@ export type Basename<P extends readonly Plugin[] = never> = [P] extends [never]
  * `{ any: "yes" }` and `{}` are compile errors, and a runtime value
  * that is not exactly `true` is refused at load, naming the rule — the
  * arm is the widest routing shape the schema has, so a smuggled
- * `falsy` discriminant must never read as "some narrower rule".
+ * `falsy` discriminant must never read as "some narrower rule". An
+ * unknown key on the arm object (`{ any: true, bogus: 1 }`) is refused
+ * at load too, rather than silently ignored.
+ *
+ * ## `except` narrows — it never routes
+ *
+ * The matched set is MAXIMAL and `except` can only remove from it, so
+ * an `except` entry that names nothing real skips nothing: the rule
+ * blocks MORE than the author intended, never less. That is the
+ * opposite direction from a `command:` entry, where an undeclared
+ * basename is a rail that can never fire (a silent hole, #150). So
+ * `except` takes plain basenames — no descriptor needs to exist, and
+ * none is resolved — and a typo makes the rule STRICTER. It is not a
+ * routing key, which is also why it is deliberately NOT narrowed to
+ * the declared descriptor-key union at `defineConfig` sites: the
+ * basenames an author must be able to except (wrapper refs such as
+ * `cd`, `sh`, `sudo`) are exactly the ones nothing declares.
+ *
+ * ## Wrapper refs are refs
+ *
+ * The walker descends wrappers, so `cd repo && git status` yields the
+ * refs `cd` and `git`, `sh -c 'git status'` yields `sh` and `git`,
+ * and `sudo git status` yields `sudo` and `git`. The arm matches each
+ * of them: under `except: ["git"]` the `cd` / `sh` / `sudo` ref
+ * still fires. Except the wrapper explicitly if the wrapper form must
+ * pass. This is deliberate and is what `command: "git"` already does;
+ * an engine-side wrapper ignore-list would instead let
+ * `bash -lc '<anything>'` through a fail-closed fallback, since that
+ * command yields a single ref (`bash`).
  *
  * ## No ARGV, by construction
  *
@@ -1498,15 +1526,21 @@ export type Basename<P extends readonly Plugin[] = never> = [P] extends [never]
  * called for it: the arm routes on no basename, so there is no
  * descriptor to resolve. Consequently `when.subcommand` and
  * `when.flag` — and any argv-reading leaf added later, see
- * `ARGV_LEAF_KEYS` — are refused at LOAD on a rule whose `command` is
- * this arm. `when.cwd`, `condition:`, plugin predicates, `not:`,
- * `when.missing` and the reason fn stay available. Deferred variant
- * (argv predicates resolving lazily on such a rule): issue #149.
+ * `ARGV_LEAF_KEYS` — are refused at LOAD, on the rule AND on any
+ * exemption targeting it (an exemption re-enters `evaluateWhen`
+ * against the same ref, so it would resolve a descriptor the rule
+ * never bound). `when.cwd`, `condition:`, plugin predicates, `not:`,
+ * `when.missing` and the reason fn stay available — but they read the
+ * SAME strict-empty `ctx.command`: nothing consumes, so
+ * `positionals()[0]` is not necessarily the verb (`git -C /x commit`
+ * yields `-C` first). Read `ctx.input.args` or route on basenames
+ * instead. Deferred variant (argv predicates resolving lazily on such
+ * a rule): issue #149.
  *
  * @see BashRule.command for the routing contract and the load-time
  * refusals.
  */
-export interface MatchAllCommand<Cmd extends string = string> {
+export interface MatchAllCommand {
   /**
    * Required exact discriminant: the literal `true`. Anything else —
    * `false`, a string, an absent key — is a compile error here and a
@@ -1515,19 +1549,17 @@ export interface MatchAllCommand<Cmd extends string = string> {
   readonly any: true;
   /**
    * Basenames the arm does NOT match — names, exact equality, never
-   * patterns or regexes. One basename per entry (whitespace is refused
-   * at build), and one DECLARED basename per entry: an entry absent
-   * from `cliDescriptors` ∪ `CORE_CLI_DESCRIPTORS` is refused at build
-   * too, because an `except` naming a basename nothing declares skips
-   * nothing and therefore silently WIDENS the rule.
+   * patterns or regexes. One basename per entry: whitespace and
+   * non-strings are refused at load.
    *
-   * At `defineConfig` sites `Cmd` narrows to the descriptor-key union
-   * across the `plugins` tuple, exactly like the string and list arms
-   * (`except: ["gti"]` is a compile error where `except: ["git"]` is
-   * not); plain-JS / widened-type configs are covered by the same
-   * load-time guard.
+   * NO declaration is required (and none is looked up): a skip list
+   * cannot route, so an entry that names nothing real only makes the
+   * rule stricter. That is why the type is plain `string` rather than
+   * the declared descriptor-key union — `except: ["cd"]` /
+   * `["sh"]` / `["sudo"]` (wrapper refs, which have no descriptor
+   * anywhere) must stay expressible.
    */
-  readonly except?: readonly Cmd[];
+  readonly except?: readonly string[];
 }
 
 /**
@@ -1583,34 +1615,53 @@ export type BashRule<
    * (enumerate basenames) missed `mv` / `cp` / `rm` / `perl -pi` /
    * `tee` / `find -delete` in the field, and the other alternative
    * (throw) took away the `git` that repairs the checkout. A nameless
-   * ref (bare `VAR=x`) still never matches, and membership is unchanged
-   * — `except` is a SKIP list, not a route.
+   * ref (bare `VAR=x`) still never matches.
+   *
+   * `except` is a SKIP list, not a route, and it narrows in the safe
+   * direction: the matched set is maximal, so an entry that names
+   * nothing real skips nothing and the rule blocks MORE than intended —
+   * a typo makes the rule stricter, never weaker. It therefore needs no
+   * descriptor and no declaration (see {@link MatchAllCommand.except}).
+   *
+   * Wrapper refs are refs: the walker descends wrappers, so
+   * `cd repo && git status` matches through `cd` as well as `git`,
+   * `sh -c 'git status'` through `sh`, `sudo git status` through
+   * `sudo`. Under `except: ["git"]` those outer refs still fire;
+   * except the wrapper explicitly (`except: ["cd", "git"]`) if the
+   * wrapper form must pass. An engine-side wrapper ignore-list is NOT
+   * an option: `bash -lc '<anything>'` yields a single ref (`bash`),
+   * so ignoring wrapper refs would open the widest hole in the arm.
    *
    * What the arm cannot carry, by construction: it has no basename, so
    * it resolves no descriptor and its refs bind `EMPTY_ARITY` in
    * `ctx.command` (`arityOf` is never called). Every argv-reading
    * built-in leaf — `when.subcommand`, `when.flag`, at the clause top
    * level OR inside `not:`, and any leaf added to `ARGV_LEAF_KEYS`
-   * later — is therefore refused at LOAD, naming the rule. Args still
-   * surface as `ctx.input.args` / `ctx.command.positionals()` (strict
-   * empty arity: nothing consumes), and `when.cwd`, `condition:`,
-   * plugin predicates, `not:`, `when.missing` and the reason fn stay
-   * available. Predicates that resolve argv lazily on such a rule are
-   * the deferred variant in issue #149, NOT this arm.
+   * later — is therefore refused at LOAD, naming the rule, and refused
+   * too on any EXEMPTION whose target rule carries the arm (the
+   * exemption re-enters `evaluateWhen` against the same ref, so it
+   * would resolve a descriptor the rule never bound). `when.cwd`,
+   * `condition:`, plugin predicates, `not:`, `when.missing` and the
+   * reason fn stay available — but they read the SAME strict-empty
+   * `ctx.command`: `ctx.input.args` still carries every word, while
+   * `positionals()` has no consumption facts, so `positionals()[0]` is
+   * not necessarily the verb (`git -C /x commit` starts with `-C`).
+   * Predicates that resolve argv lazily on such a rule are the deferred
+   * variant in issue #149, NOT this arm.
    *
    * Load-time refusals on the arm (all naming the rule): a
-   * `command:` object whose `any` is not exactly `true`; an `except`
-   * that is not an array of non-empty whitespace-free basenames; an
-   * `except` entry that no plugin and no core table declares (it skips
-   * nothing, so it would silently WIDEN the rule); an argv leaf as
-   * described above. The #150 membership guard does not apply to the
-   * arm itself (no basename) and DOES apply to every `except` entry.
+   * `command:` object whose `any` is not exactly `true`; an unknown
+   * key on the arm object; an `except` that is not an array of
+   * non-empty whitespace-free basenames; an argv leaf on the rule or on
+   * an arm-targeted exemption. The #150 membership guard does not apply
+   * to the arm at all — it has no basename, and `except` is not a
+   * route.
    *
    * At `defineConfig` sites `Cmd` narrows to the descriptor-key
    * union across the `plugins` tuple (plugin-shipped +
    * inline-literal `cliDescriptors` keys), so `command: "gti"` is a
-   * compile error — the silent never-fire typo class is dead — and the
-   * arm's `except` entries narrow the same way. Three
+   * compile error — the silent never-fire typo class is dead. `except`
+   * is deliberately NOT narrowed (plain basenames). Three
    * inherited caveats (same as the exemption universe): widened
    * `: Plugin` skips the type check (the build-time membership guard
    * refuses an undeclared basename at load), per-file universes can
@@ -1618,7 +1669,7 @@ export type BashRule<
    * to a binary requires its facts: declare the plugin that ships its
    * `cliDescriptors`.
    */
-  command: Cmd | readonly Cmd[] | MatchAllCommand<Cmd>;
+  command: Cmd | readonly Cmd[] | MatchAllCommand;
 };
 
 /**

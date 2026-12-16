@@ -182,13 +182,17 @@ export type AllPluginNames<P extends readonly Plugin[]> = ProjectField<
  * `command:` literal without a declared table is then a compile
  * error (correct: nothing routes without facts).
  *
- * The match-all arm (issue #154) consumes the same union twice: the
- * arm itself is accepted regardless of `P` (it names no basename to
- * check), while its `except` entries narrow to the same union — a
- * skip list naming a basename that is not declared cannot typecheck at
- * a `defineConfig` site, exactly like `command:` itself. Widened /
- * plain-JS paths land on `buildEvaluator`'s membership sweep, which
- * refuses the arm's `except` entries with the #150 message shape.
+ * This union constrains `command:` only — the arm is accepted
+ * regardless of `P` (it names no basename to check), and its
+ * `except` is NOT narrowed by it (issue #154): `except` is a skip
+ * list, not a route. Nothing resolves a descriptor for it, an entry
+ * that names nothing real only makes the rule stricter, and the
+ * basenames an author must be able to except — wrapper refs such as
+ * `cd`, `sh`, `sudo` — are exactly the ones nothing declares. The
+ * typo barrier stays where it belongs: a `command:` string or list
+ * entry that is not declared remains a compile error, and
+ * `buildEvaluator`'s membership sweep covers the paths the compiler
+ * cannot see.
  */
 export type AllBasenames<P extends readonly Plugin[]> = Basename<P>;
 

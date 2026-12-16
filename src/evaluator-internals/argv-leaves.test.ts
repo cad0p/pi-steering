@@ -2509,6 +2509,106 @@ describe("argv leaves: the match-all arm has no ARGV (issue #154)", () => {
       { rule: "cap-git" },
     );
     assert.deepEqual(seen.at(-1), ["commit"]);
+
+    // D5 (review): "nothing consumes" is NOT "everything surfaces".
+    // Under EMPTY_ARITY `positionals()` still drops the bare `--`,
+    // attached `--flag=value` tokens and opaque single-dash bundles
+    // (`-rf`), because those are syntactic, not arity-derived.
+    const armMv = {
+      ...capture("cap-mv"),
+      command: { any: true },
+    } as unknown as Rule;
+    const mvHarness = loadHarness({
+      config: { plugins: [], rules: [armMv] },
+    });
+    await expectBlocks(
+      mvHarness,
+      { command: "mv -rf a b" },
+      { rule: "cap-mv" },
+    );
+    assert.deepEqual(seen.at(-1), ["a", "b"]);
+    await expectBlocks(
+      mvHarness,
+      { command: "mv --target-directory=x a b" },
+      { rule: "cap-mv" },
+    );
+    assert.deepEqual(seen.at(-1), ["a", "b"]);
+  });
+
+  it("an exemption targeting an arm rule cannot carry an argv leaf (D3)", async () => {
+    // `evaluateExemptionClause` re-enters `evaluateWhen`, whose argv
+    // leaves call `arityOf` / `resolveDescriptor` THEMSELVES instead of
+    // reading the rule's `ctx.command` — so an argv leaf in an
+    // exemption bypasses the arm's EMPTY_ARITY binding. Measured before
+    // this fix: arm rule `broad` + `when: { subcommand: "create" }`
+    // loaded, then `git create` was ALLOWED (a table the rule never
+    // bound) and `cat create` blocked with "exemption for rule \"broad\"
+    // threw: … No CLI descriptor for basename \"cat\"" — the carve-out
+    // silently dead on exactly the refs the arm exists for.
+    assert.throws(
+      () =>
+        loadHarness({
+          config: {
+            plugins: [gitPlugin],
+            rules: [armRule("broad", { any: true })],
+            exemptions: [{ rule: "broad", when: { subcommand: "create" } }],
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(
+          msg,
+          /1 exemption targets a match-all rule and declares an ARGV leaf/,
+        );
+        assert.match(msg, /exemption for rule "broad" → when.subcommand/);
+        return true;
+      },
+    );
+    // Collect-then-throw across the exemption list: both offenders in
+    // one error, pluralized.
+    assert.throws(
+      () =>
+        loadHarness({
+          config: {
+            plugins: [gitPlugin],
+            rules: [
+              armRule("broad", { any: true }),
+              armRule("broad-two", { any: true }),
+            ],
+            exemptions: [
+              {
+                rule: "broad",
+                when: {
+                  flag: { anyOf: [{ aliases: ["-f"], takesValue: false }] },
+                },
+              },
+              { rule: "broad-two", when: { not: { subcommand: "push" } } },
+            ],
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(
+          msg,
+          /2 exemptions target a match-all rule and declare an ARGV leaf/,
+        );
+        assert.match(msg, /exemption for rule "broad" → when.flag/);
+        assert.match(
+          msg,
+          /exemption for rule "broad-two" → when.not.subcommand/,
+        );
+        return true;
+      },
+    );
+    // Non-argv exemption clauses still load and still exempt.
+    const ok = loadHarness({
+      config: {
+        plugins: [gitPlugin],
+        rules: [armRule("broad", { any: true })],
+        exemptions: [{ rule: "broad", when: { cwd: /.*/ } }],
+      },
+    });
+    await expectAllows(ok, { command: "cat create" });
   });
 
   it("a ref whose basename has no descriptor never throws MissingDescriptorError", async () => {

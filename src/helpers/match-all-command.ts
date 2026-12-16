@@ -4,9 +4,11 @@
 /**
  * Runtime narrowing for the match-all `command:` arm (issue #154).
  *
- * The arm is `{ any: true, except?: Basename[] }` — see
- * {@link MatchAllCommand} in `schema.ts` for the contract. Two call
- * sites share these helpers, and they must agree:
+ * The arm is `{ any: true, except?: string[] }` — see
+ * {@link MatchAllCommand} in `schema.ts` for the contract. `except`
+ * is a SKIP list: nothing resolves a descriptor for it, no declaration
+ * is required, and an entry that names nothing real only makes the rule
+ * stricter. Two call sites share these helpers, and they must agree:
  *
  *   - `buildEvaluator`'s load guard (`src/evaluator.ts`) validates the
  *     arm and its membership before any tool call;
@@ -33,7 +35,7 @@ import type { MatchAllCommand } from "../schema.ts";
  */
 export function isMatchAllCommand(
   command: unknown,
-): command is MatchAllCommand<string> {
+): command is MatchAllCommand {
   return (
     command !== null &&
     typeof command === "object" &&

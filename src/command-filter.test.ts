@@ -845,7 +845,7 @@ describe("zero-literal pins (issue #123)", () => {
       'examples/combined-git-discipline/steering.ts :: draft: { aliases: ["--draft"], takesValue: false },',
       'examples/combined-git-discipline/steering.ts :: repo: { aliases: ["-R", "--repo"], takesValue: true },',
       'examples/dynamic-reason-runtime-cwd/steering.ts :: prefix: { aliases: ["--prefix"], takesValue: true },',
-      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). A basename with no table cannot be routed on at all (refused at load, see `command:` above); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict. A rule routing on the match-all arm (`command: { any: true }`, issue [#154](https://github.com/cad0p/pi-steering/issues/154)) binds `EMPTY_ARITY` instead: it names no basename, so `arityOf` is never called for its refs and nothing consumes — `positionals()` surfaces every token, and the argv leaves a table would have fed are refused at load.',
+      'README.md :: Bound arity is table-bound with no per-call opts (#110): the engine binds each ref\'s `arityOf(basename, descriptors, cache)` into `ctx.command`, so `getFlagValue` / `getAllFlagValues` / `positionals()` share one consumption source and cannot diverge. Unlisted flags never consume (strict always); attached `--flag=value` forms always apply; glued `-X<rest>` applies iff X derives from the table. `positionals()` is `--`-aware (everything after a bare `--` surfaces verbatim) while `when.flag` still scans post-`--` tokens as present (walker limitation, unchanged). A basename with no table cannot be routed on at all (refused at load, see `command:` above); obscure binaries with no owning plugin declare via an inline plugin literal `plugins: [{ name: "my-facts", cliDescriptors: { mycli: { flags: { repo: { aliases: ["-R"], takesValue: true } } } } }]` — or `{ mycli: {} }` for explicit strict. A rule routing on the match-all arm (`command: { any: true }`, issue [#154](https://github.com/cad0p/pi-steering/issues/154)) binds `EMPTY_ARITY` instead: it names no basename, so `arityOf` is never called for its refs, no table exists to consult, and the argv leaves that would have needed one are refused at load. "Nothing consumes" is not "everything surfaces": `positionals()` still drops what is syntactic rather than arity-derived — the bare `--`, attached `--flag=value` tokens and opaque single-dash bundles (`-rf`) never appear — so `mv -rf a b` and `mv --target-directory=x a b` both yield `["a", "b"]` under the arm. Read `ctx.input.args` when verbatim argv matters.',
     ]);
     const unexpected = hits.filter((hit) => {
       const rel = hit.split(" :: ")[0] ?? "";
@@ -1055,47 +1055,72 @@ describe("command: match-all arm (issue #154)", () => {
     );
   });
 
-  it("an except naming nothing declared is refused at load, naming the rule", async () => {
-    const rule = {
-      name: "no-mystery-skip",
+  it("except needs no declaration: a typo makes the rule STRICTER, never wider", async () => {
+    // D1 (review). The matched set is maximal and `except` only
+    // removes: an entry naming nothing real skips nothing, so the rule
+    // blocks MORE than intended. That is fail-CLOSED — the inverse of
+    // #150, where an undeclared `command:` basename is a rail that can
+    // never fire. So there is no membership check on `except`, and a
+    // typo must LOAD and keep blocking the basename the author meant to
+    // skip.
+    const typo = {
+      name: "typo-except",
       tool: "bash",
-      command: { any: true, except: ["undeclared-bin"] },
-      reason: "r",
+      command: { any: true, except: ["gti"] },
+      reason: "typo-except",
     } as const satisfies Rule;
-    assert.throws(
-      () => evaluatorWith([rule], [shippedGitPlugin]),
-      (err: Error) => {
-        const msg = err.message;
-        assert.match(msg, /\[pi-steering\] rule "no-mystery-skip"@user/);
-        assert.match(msg, /except basename "undeclared-bin"/);
-        assert.match(msg, /silently WIDENS the rule/);
-        assert.match(msg, /cliDescriptors: \{ "undeclared-bin": \{\} \}/);
-        return true;
-      },
-    );
-    // Declared → loads, and the skip takes effect.
-    const declared = {
-      name: "skip-cat",
-      tool: "bash",
-      command: { any: true, except: ["cat"] },
-      reason: "skip-cat",
-    } as const satisfies Rule;
-    const ev = evaluatorWith(
-      [declared],
-      [
-        {
-          name: "cat-facts",
-          cliDescriptors: { cat: {} },
-        } as const satisfies Plugin,
-      ],
+    const ev = evaluatorWith([typo], [shippedGitPlugin]);
+    const blocked = await ev.evaluate(
+      bashEvent("git status"),
+      makeCtx("/r"),
+      0,
     );
     assert.equal(
-      await ev.evaluate(bashEvent("cat /etc/hosts"), makeCtx("/r"), 0),
+      (blocked as { block?: boolean } | undefined)?.block,
+      true,
+      "a typo'd except must still block git — stricter, not wider",
+    );
+  });
+
+  it("except can name a wrapper no descriptor declares (cd), and it skips that ref", async () => {
+    // The shape that made the old membership check unusable: `cd` is an
+    // ordinary ref the arm matches (probe: `cd /x && git status` →
+    // refs cd, git) and nothing declares it, so refusing it at load
+    // made the wrapper inexpressible.
+    const skipCd = {
+      name: "skip-cd",
+      tool: "bash",
+      command: { any: true, except: ["cd"] },
+      reason: "skip-cd",
+    } as const satisfies Rule;
+    const ev = evaluatorWith([skipCd], []);
+    // `cd` ref skipped, `git` ref still matched by the arm.
+    assert.equal(
+      (
+        (await ev.evaluate(
+          bashEvent("cd /x && git status"),
+          makeCtx("/r"),
+          0,
+        )) as { block?: boolean } | undefined
+      )?.block,
+      true,
+    );
+    // Excepting both wrapper and inner binary lets the whole chain
+    // through, with no declaration for either.
+    const skipBoth = {
+      name: "skip-cd-git",
+      tool: "bash",
+      command: { any: true, except: ["cd", "git"] },
+      reason: "skip-cd-git",
+    } as const satisfies Rule;
+    const both = evaluatorWith([skipBoth], []);
+    assert.equal(
+      await both.evaluate(bashEvent("cd /x && git status"), makeCtx("/r"), 0),
       undefined,
     );
     assert.equal(
       (
-        (await ev.evaluate(bashEvent("mv x y"), makeCtx("/r"), 0)) as
+        (await both.evaluate(bashEvent("mv x y"), makeCtx("/r"), 0)) as
           | { block?: boolean }
           | undefined
       )?.block,
@@ -1103,57 +1128,107 @@ describe("command: match-all arm (issue #154)", () => {
     );
   });
 
-  it("the arm's except violation and an ordinary #150 violation arrive in one error", () => {
+  it("wrapper refs are refs: the unexcepted outer ref still fires", async () => {
+    // D2/A2 (review). The walker descends wrappers, so the outer ref
+    // is matched by the arm too. Documented consequence, pinned: the
+    // `git` ref being excepted does not let `sudo git status` through.
+    const exceptGit = {
+      name: "except-git-wrappers",
+      tool: "bash",
+      command: { any: true, except: ["git"] },
+      reason: "except-git-wrappers",
+    } as const satisfies Rule;
+    const ev = evaluatorWith([exceptGit], [shippedGitPlugin]);
+    for (const cmd of [
+      "cd /x && git status",
+      "sh -c 'git status'",
+      "sudo git status",
+      // The decisive case against an engine-side wrapper ignore-list:
+      // a single `bash` ref must still fire, or `bash -lc '<anything>'`
+      // walks through a fail-closed fallback.
+      "bash -lc 'git status'",
+    ]) {
+      const r = await ev.evaluate(bashEvent(cmd), makeCtx("/r"), 0);
+      assert.equal(
+        (r as { block?: boolean } | undefined)?.block,
+        true,
+        `expected block: ${cmd}`,
+      );
+    }
+    // The plain form is skipped as asked.
+    assert.equal(
+      await ev.evaluate(bashEvent("git status"), makeCtx("/r"), 0),
+      undefined,
+    );
+  });
+
+  it("an unknown key on the arm is refused at load, naming the key", () => {
+    // A stray key reads as configuration and is silently ignored — the
+    // same class as an unknown `when:` key, so the same treatment.
+    const rule = {
+      name: "arm-stray-key",
+      tool: "bash",
+      command: { any: true, bogus: 1 },
+      reason: "r",
+    } as unknown as Rule;
+    assert.throws(
+      () => evaluatorWith([rule], []),
+      /rule "arm-stray-key"@user has unknown key "bogus" on its command: \{ any: true \} arm/,
+    );
+  });
+
+  it("two undeclared route basenames in two rules arrive in one error", () => {
+    // #150's aggregate-then-throw report, still the shape after the arm
+    // stopped contributing to the membership sweep: an arm rule carrying
+    // a stray `except` entry neither refuses nor pollutes the report.
     const rules = [
       {
-        name: "arm-with-bad-except",
+        name: "arm-rule",
         tool: "bash",
-        command: { any: true, except: ["zz-exc"] },
+        command: { any: true, except: ["zz-skip"] },
         reason: "r",
       },
       { name: "plain-bad-route", tool: "bash", command: "zz-cmd", reason: "r" },
+      { name: "other-bad-route", tool: "bash", command: "zz-two", reason: "r" },
     ] as unknown as Rule[];
     assert.throws(
       () => evaluatorWith(rules, [shippedGitPlugin]),
       (err: Error) => {
         const msg = err.message;
-        assert.match(msg, /\[pi-steering\] 2 violations:/);
-        assert.match(msg, /rule "arm-with-bad-except"@user → except "zz-exc"/);
+        assert.match(
+          msg,
+          /\[pi-steering\] 2 rules route on a command basename/,
+        );
         assert.match(msg, /rule "plain-bad-route"@user → "zz-cmd"/);
+        assert.match(msg, /rule "other-bad-route"@user → "zz-two"/);
+        assert.doesNotMatch(msg, /zz-skip/);
         return true;
       },
     );
   });
 
-  it("except narrows to declared basenames at defineConfig sites", () => {
-    // The typo barrier of the string / list arms extends to `except`:
-    // a skip list naming a basename that is not declared cannot
-    // typecheck, and the load guard covers the widened / plain-JS
-    // paths the compiler cannot see.
-    defineConfig({
+  it("except is not a routing key: undeclared names typecheck at defineConfig sites", () => {
+    // A1 (review). `except` is deliberately NOT narrowed to
+    // `AllBasenames<P>`: nothing resolves a descriptor for it, and the
+    // names an author must be able to except (wrapper refs, and the
+    // declared plugin's OWN basenames) cannot be expressed through a
+    // union that only carries declared keys. The typo barrier stays on
+    // the `command:` string / list arms (`{ command: "gti" }` is still
+    // a `@ts-expect-error` in the suite above).
+    const cfg = defineConfig({
       plugins: [shippedGitPlugin],
       rules: [
         {
-          name: "arm-typo-except",
+          name: "arm-unconstrained-except",
           tool: "bash",
-          // @ts-expect-error — "gti" is not a declared descriptor key.
-          command: { any: true, except: ["gti"] },
+          // Compiles on purpose: "gti" is not declared, "cd" is a
+          // wrapper nothing declares.
+          command: { any: true, except: ["cd", "gti", "git"] },
           reason: "r",
         },
       ],
     });
-    const ok = defineConfig({
-      plugins: [shippedGitPlugin],
-      rules: [
-        {
-          name: "arm-ok-except",
-          tool: "bash",
-          command: { any: true, except: ["git"] },
-          reason: "r",
-        },
-      ],
-    });
-    assert.equal(ok.rules?.[0]?.name, "arm-ok-except");
+    assert.equal(cfg.rules?.[0]?.name, "arm-unconstrained-except");
   });
 
   it("the arm itself needs no declared basename (membership skips it)", () => {

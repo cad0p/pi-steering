@@ -17,6 +17,27 @@ import { ENGINE_ERROR_PREAMBLE } from "./helpers/block-reason-preamble.ts";
 import { buildSessionRuntime } from "./internal/session-runtime.ts";
 
 /**
+ * The marker every line out of this extension carries on stderr.
+ */
+const LOG_MARKER = "[pi-steering] ";
+
+/**
+ * Prefix a build-failure body with {@link LOG_MARKER} exactly once.
+ *
+ * Two families reach `session_start`'s catch and only one of them is
+ * marker-less: loader/merger diagnostics aggregate into
+ * `"<n> config issue(s): …"`, while the guards inside
+ * `buildEvaluator` (name validation, exemption-clause shape,
+ * `command:` shape and the descriptor membership check) throw
+ * messages that already start with the marker. Prepending
+ * unconditionally printed it twice for that second family
+ * (issue #151), which reads as two engines reporting one failure.
+ */
+function withLogMarker(body: string): string {
+  return body.startsWith(LOG_MARKER) ? body : `${LOG_MARKER}${body}`;
+}
+
+/**
  * The tools that CHANGE something. While the config has not loaded, these are
  * refused (see {@link disabledReason}) and nothing else is: `read`, `grep` and
  * the rest stay usable, so an agent can diagnose and fix the config instead of
@@ -139,7 +160,7 @@ export default function register(
       // rails simply were not there.
       const body = err instanceof Error ? err.message : String(err);
       disabled = body;
-      console.error(`[pi-steering] ${body}`);
+      console.error(withLogMarker(body));
       ui.notify(
         "pi-steering FAILED TO LOAD — bash, write and edit are REFUSED, not " +
           `run unguarded, until the config loads again: ${body}`,

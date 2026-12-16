@@ -272,7 +272,59 @@ describe("session_start: throws on diagnostics", () => {
           1,
           "tracker-name-collision must appear exactly once",
         );
+        // #151: the bridge adds the marker exactly once for this
+        // marker-less aggregate body. The next test covers the other
+        // family, whose body already carries it.
+        const line = capturedErrors.find((m) =>
+          m.includes("tracker name collision"),
+        );
+        assert.equal(
+          line?.match(/\[pi-steering\]/g)?.length,
+          1,
+          `marker must appear once; got: ${line}`,
+        );
       },
+    );
+  });
+
+  it("prints the [pi-steering] marker once when the body already carries it (#151)", async () => {
+    // The guards inside `buildEvaluator` (rule-name validation, the
+    // `when:` shape check, the #117 `command:` shape half and, since
+    // #150, the descriptor membership half) throw messages that already
+    // begin with the marker; the bridge used to prepend it again, so the
+    // operator read two engines reporting one failure.
+    writeSteeringSingleFileConfig(
+      tmpHome,
+      `export default {
+        rules: [
+          { name: "bad", tool: "bash", command: "git commit", reason: "r" },
+        ],
+      };`,
+    );
+    const mock = makeMockPi();
+    await register(mock.api as ExtensionAPI);
+    const notifications = makeNotifyRecorder();
+    await fireSessionStart(mock, tmpHome, "startup", notifications);
+    assert.equal(
+      capturedErrors.length,
+      1,
+      `expected exactly one console.error; got: ${JSON.stringify(capturedErrors)}`,
+    );
+    const line = capturedErrors[0] ?? "";
+    assert.match(
+      line,
+      /rule "bad"@user has an invalid command entry "git commit"/,
+    );
+    assert.equal(
+      line.match(/\[pi-steering\]/g)?.length,
+      1,
+      `marker must appear once; got: ${line}`,
+    );
+    assert.ok(
+      notifications.messages[0]?.includes(
+        'rule "bad"@user has an invalid command entry "git commit"',
+      ),
+      "the load-failure banner still carries the body",
     );
   });
 

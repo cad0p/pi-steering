@@ -46,6 +46,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Project defineConfig's name unions in constant instantiation depth (closes #139)
 - *(core)* Cross-layer shadowing is non-escalating, and one config file loads once (closes #145)
 - A config that will not load throws in the harness and refuses the mutating tools, never silently unsteered (closes #147)
+- *(core)* Refuse an undeclared command basename at load (closes #150)
 
 ### 🚜 Refactor
 

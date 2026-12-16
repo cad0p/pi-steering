@@ -429,8 +429,11 @@ export interface SubcommandSpreadBase {
    * (issue #107): flags that consume the following token (`-C`, `-c`,
    * `-R`, `--repo`, `--profile`, …) so values never read as
    * subcommands. No descriptor → the engine throws `MissingDescriptorError`
-   * before evaluation (loud block naming the missing facts); `{<bin>: {}}`
-   * present-empty is explicit strict. The walker stays arity-ignorant.
+   * (loud block naming the missing facts; issue #150 refuses a rule that
+   * routes on an undeclared basename at load, so the throw survives as the
+   * backstop for an exemption clause and for a map mutated after the
+   * merge); `{<bin>: {}}` present-empty is explicit strict. The walker
+   * stays arity-ignorant.
    */
 }
 
@@ -480,8 +483,9 @@ export interface FlagSpreadBase {
   /**
    * Arity resolves via the entries + descriptor table (issue #110):
    * consumption derives from the entries + registry-by-basename table.
-   * No descriptor → the engine throws `MissingDescriptorError` before
-   * evaluation (loud block); `{<bin>: {}}` present-empty is explicit strict.
+   * No descriptor → the engine throws `MissingDescriptorError` (loud
+   * block; a rule that routes on an undeclared basename is refused at
+   * load instead, #150); `{<bin>: {}}` present-empty is explicit strict.
    */
 }
 
@@ -525,8 +529,10 @@ export interface CLIFlag {
  * registry-only: no inline declaration). Resolution: registry entry
  * (present-empty `{<bin>: {}}` = explicit strict: nothing consumes, policy
  * table fallback) else throw `MissingDescriptorError` (loud block on the
- * rule path, non-match on the exemption path). Registry `positionPolicy`
- * always overrides the table fallback.
+ * rule path, non-match on the exemption path; issue #150 refuses a rule
+ * that routes on an undeclared basename at load, so the throw is the
+ * backstop, not the normal case). Registry `positionPolicy` always
+ * overrides the table fallback.
  *
  * Flag arity lives in the `flags` table (issue #110):
  * `flags?: Record<canonical-name, CLIFlag>`. Glue DERIVES (`takesValue` +
@@ -760,7 +766,8 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
    * The walker stays arity-ignorant; per-binary lists are
    * plugin-declared. Attached `--flag=value` forms consume without
    * declaration (single token by construction). No descriptor → the engine
-   * throws `MissingDescriptorError` before evaluation (loud block;
+   * throws `MissingDescriptorError` (loud block; a rule that routes on an
+   * undeclared basename is refused at load instead, #150;
    * `{<bin>: {}}` present-empty is explicit strict).
    *
    * Position policy resolves from the walker's
@@ -799,7 +806,8 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
    * (`i += 2`), never by content: `gh -R --force pr` with `-R`
    * declared (via a plugin `cliDescriptors` entry for `gh`) does NOT
    * report `--force` present. No descriptor → the engine throws
-   * `MissingDescriptorError` before evaluation (loud block). `--`
+   * `MissingDescriptorError` (loud block; a rule that routes on an
+   * undeclared basename is refused at load instead, #150). `--`
    * itself is a
    * flag-shaped token; post-`--` positionals are unmodelled (walker
    * limitation) — a `--force` after `--` still scans as present.
@@ -1420,19 +1428,18 @@ export interface BaseRule<
  * bare `: Plugin` annotation widens `cliDescriptors` to
  * `Record<string, CLIDescriptor>`, whose key union is `string` — the
  * constraint goes permissive ("can't verify" means "skip", never a
- * false-positive). The runtime backstop (the fail-closed
- * rule-tagged `MissingDescriptorError` block on the first MATCHED
- * evaluation, naming the missing-descriptor remedy) covers the
- * widened path.
+ * false-positive). The load-time backstop covers the widened path:
+ * `buildEvaluator`'s membership guard (issue #150) refuses a rule
+ * whose `command` names a basename absent from `cliDescriptors` ∪
+ * `CORE_CLI_DESCRIPTORS`, naming the rule, its source tag, the
+ * basename and both remedies.
  *
  * Defaults to the unconstrained (`string`) form when no facts exist:
  * no type argument, an empty tuple, or a tuple where no plugin
  * declares `cliDescriptors` all mean "can't verify" → skip (never a
- * false-positive). The runtime backstop (the fail-closed
- * rule-tagged `MissingDescriptorError` block on the first MATCHED
- * evaluation, naming the missing-descriptor remedy) covers those
- * paths — so a descriptor-less config still fails LOUD, never
- * silent. Strict (typo-killing) exactly when the tuple contributes
+ * false-positive). The same load-time guard covers those paths — a
+ * descriptor-less config still fails LOUD (at build), never silent.
+ * Strict (typo-killing) exactly when the tuple contributes
  * ≥1 descriptor key.
  */
 type PluginBasenames<PL> = PL extends Plugin
@@ -1502,17 +1509,20 @@ export type BashRule<
    * meaningless for a binary never fires its refs). An empty array
    * never matches (mirrors the empty-`anyOf` invalid rule). One
    * basename per entry — `"git commit"` (whitespace) is rejected at
-   * evaluator build.
+   * evaluator build — and one DECLARED basename per entry: an entry
+   * absent from `cliDescriptors` ∪ `CORE_CLI_DESCRIPTORS` is
+   * rejected at evaluator build too (issue #150).
    *
    * At `defineConfig` sites `Cmd` narrows to the descriptor-key
    * union across the `plugins` tuple (plugin-shipped +
    * inline-literal `cliDescriptors` keys), so `command: "gti"` is a
    * compile error — the silent never-fire typo class is dead. Three
    * inherited caveats (same as the exemption universe): widened
-   * `: Plugin` skips (runtime loud-throw backstop covers),
-   * per-file universes can false-positive across layers, plain
-   * `satisfies` escapes. Routing to a binary requires its facts:
-   * declare the plugin that ships its `cliDescriptors`.
+   * `: Plugin` skips the type check (the build-time membership guard
+   * refuses an undeclared basename at load), per-file universes can
+   * false-positive across layers, plain `satisfies` escapes. Routing
+   * to a binary requires its facts: declare the plugin that ships its
+   * `cliDescriptors`.
    */
   command: Cmd | readonly Cmd[];
 };
@@ -2289,7 +2299,10 @@ export interface Plugin {
    * each plugin owns its binary's facts via this slot), so absent
    * basenames stay absent. An absent descriptor throws
    * `MissingDescriptorError` at resolution (loud block on the rule path,
-   * non-match on the exemption path — a fail-CLOSED config hole),
+   * non-match on the exemption path — a fail-CLOSED config hole); a rule
+   * that routes on such a basename never loads (issue #150), so this
+   * throw is the backstop for the exemption clause and for a map
+   * mutated after the merge,
    * NOT an unknown-escape — no `onUnknown:` projection applies.
    * Present-empty (`{<bin>: {}}`) is explicit strict.
    */
@@ -2662,7 +2675,9 @@ export type SteeringDiagnosticKind =
    * A plugin's `cliDescriptors` entry is malformed (non-object
    * descriptor, malformed `flags` table, invalid
    * `positionPolicy`). The entry is skipped at merge time (never throws
-   * there); later lookups for that basename then throw
+   * there), so the basename is absent: a rule that routes on it is
+   * refused at load (issue #150), and a lookup that still reaches
+   * resolution — an exemption clause, a map mutated later — throws
    * `MissingDescriptorError` (absent).
    */
   | "invalid-descriptor";

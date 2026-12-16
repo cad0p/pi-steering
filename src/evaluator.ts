@@ -61,6 +61,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   arityOf,
+  CORE_CLI_DESCRIPTORS,
   MissingDescriptorError,
   missingDescriptorRemedy,
 } from "./arity.ts";
@@ -338,17 +339,32 @@ export function buildEvaluator(
     ruleSources.set(rule, resolved.rulePluginOwners[rule.name] ?? "user");
   }
 
-  // Issue #117 build-time shape guard: every bash rule's `command`
-  // entries must be well-formed (one non-empty whitespace-free
-  // basename per entry — `command: "git commit"` is illegal). This
-  // runs once at build (not per ref). Unknown basenames are NOT
-  // rejected here: they surface as the fail-closed rule-tagged
-  // `MissingDescriptorError` block (with remedy) on the first MATCHED
-  // evaluation — the `arityOf` throw contract is unchanged (§5), and
-  // unrouted / nameless refs never reach it (routing first,
-  // resolution second). An empty array is NOT a throw: it never
-  // matches (mirrors the empty-`anyOf` invalid rule).
+  // Issue #117 build-time guard, membership half added by issue #150.
+  // Every bash rule's `command` entries must be (a) well-formed — one
+  // non-empty whitespace-free basename per entry, so
+  // `command: "git commit"` is illegal — and (b) DECLARED: the
+  // basename must be a key of `resolved.cliDescriptors` ∪
+  // `CORE_CLI_DESCRIPTORS`, the same tables `resolveDescriptor`
+  // reads at evaluation time (core seeds none by design). A rule that
+  // routes on an undeclared basename cannot be honoured for any
+  // invocation — routing is exact basename equality, so the first
+  // match would throw `MissingDescriptorError` — and refusing it here
+  // makes that typo barrier a LOAD failure instead of a surprise on
+  // the first matched tool call (the compiler already enforces the
+  // same rule for `defineConfig` sites; this covers plugin,
+  // plain-JS and widened-type configs it cannot see). Rules and their
+  // entries are visited in the author's order and the first violation
+  // throws — the engine never reorders or lints rule order. The
+  // runtime `MissingDescriptorError` stays exactly as it is: it is
+  // still reachable from an exemption clause over an undescribed ref
+  // and from a `requires`/`unless` fn that throws it (and from
+  // post-merge mutation of the descriptor map). An empty array is NOT
+  // a throw: it never matches (mirrors the empty-`anyOf` invalid
+  // rule).
   {
+    const hasDescriptor = (basename: string): boolean =>
+      Object.hasOwn(resolved.cliDescriptors, basename) ||
+      Object.hasOwn(CORE_CLI_DESCRIPTORS, basename);
     const checkBashCommand = (rule: Rule): void => {
       if (rule.tool !== "bash") return;
       const source = ruleSources.get(rule) ?? "user";
@@ -357,6 +373,11 @@ export function buildEvaluator(
         if (typeof cmd !== "string" || cmd.length === 0 || /\s/.test(cmd)) {
           throw new Error(
             `[pi-steering] rule "${rule.name}"@${source} has an invalid command entry ${JSON.stringify(cmd)} — command: takes one basename per entry (e.g. "git", never "git commit").`,
+          );
+        }
+        if (!hasDescriptor(cmd)) {
+          throw new Error(
+            `[pi-steering] rule "${rule.name}"@${source} routes on command basename ${JSON.stringify(cmd)}, which no plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). Declare { ${JSON.stringify(cmd)}: {} } for explicit strict (nothing consumes), or a real table via Plugin.cliDescriptors if the rule reads argv.`,
           );
         }
       }

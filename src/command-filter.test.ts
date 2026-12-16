@@ -74,12 +74,13 @@ describe("command: typing pins (issue #117)", () => {
     assert.equal(cfg.rules?.[0]?.name, "mycli-only");
   });
 
-  it("widened `: Plugin` skips the check (runtime backstop covers)", async () => {
+  it("widened `: Plugin` skips the type check; the build refuses at load", async () => {
     // Bare `: Plugin` widens `cliDescriptors` to
     // `Record<string, CLIDescriptor>` — "can't verify" means "skip",
-    // never a false-positive. The fail-closed rule-tagged
-    // `MissingDescriptorError` block covers the widened path at
-    // evaluation time (no silent never-fire).
+    // never a false-positive. The build-time membership guard
+    // (issue #150) is what covers the widened path: the config still
+    // compiles, and `buildEvaluator` refuses it at load instead of
+    // blocking on the first matched call.
     const wide: Plugin = {
       name: "wide",
       cliDescriptors: { widecli: { flags: {} } },
@@ -96,26 +97,15 @@ describe("command: typing pins (issue #117)", () => {
       ],
     });
     assert.equal(cfg.rules?.[0]?.name, "wide-rule");
-    // Runtime side of the skip: evaluating a matched ref without a
-    // registered descriptor fails CLOSED (rule-tagged MDE block),
-    // never silently.
-    const ev = buildEvaluator(
-      { rules: cfg.rules ?? [] },
-      resolvePlugins([wide], {}),
-      makeHost(),
+    assert.throws(
+      () =>
+        buildEvaluator(
+          { rules: cfg.rules ?? [] },
+          resolvePlugins([wide], {}),
+          makeHost(),
+        ),
+      /rule "wide-rule"@user routes on command basename "anything"/,
     );
-    const res = await ev.evaluate(
-      {
-        type: "tool_call",
-        toolCallId: "t1",
-        toolName: "bash",
-        input: { command: "anything run" },
-      } as BashToolCallEvent,
-      makeCtx("/r"),
-      0,
-    );
-    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
-    assert.match(reason, /No CLI descriptor for basename "anything"/);
   });
 
   it("rejects an undeclared basename at tsc", () => {
@@ -283,23 +273,28 @@ describe("command: evaluator behavior (issue #117)", () => {
     );
   });
 
-  it("unknown command basename fails closed at evaluation (rule-tagged MDE block)", async () => {
-    // No build-time throw: the fail-closed `MissingDescriptorError`
-    // block (with remedy) on the first MATCHED evaluation is the
-    // runtime backstop — it covers widened-`: Plugin` / plain-JS
-    // configs the type union can't see, and keeps the §5 throw
-    // contract unchanged (unmatched refs never reach it).
+  it("unknown command basename fails at BUILD, not on the first matched call", async () => {
+    // Timing flipped by issue #150. Before it, this config built and
+    // only the first MATCHED evaluation threw the fail-closed
+    // rule-tagged `MissingDescriptorError` block — a rule that reads
+    // no argv was told to declare argv knowledge it never consumes.
+    // The build-time membership guard now refuses the config at load,
+    // for widened-`: Plugin` / plain-JS configs the type union can't
+    // see. `MissingDescriptorError` itself is unchanged and stays the
+    // runtime backstop on the paths load cannot cover: an exemption
+    // clause resolving arity for an undescribed ref, and a
+    // `requires`/`unless` fn that throws it (both pinned in
+    // `evaluator.test.ts` / `argv-leaves.test.ts`).
     const rule: Rule = {
       name: "mystery",
       tool: "bash",
       command: "mycli",
       reason: "r",
     };
-    const ev = evaluatorWith([rule], []);
-    const res = await ev.evaluate(bashEvent("mycli push"), makeCtx("/r"), 0);
-    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
-    assert.match(reason, /\[steering:mystery@user\]/);
-    assert.match(reason, /No CLI descriptor for basename "mycli"/);
+    assert.throws(
+      () => evaluatorWith([rule], []),
+      /\[pi-steering\] rule "mystery"@user routes on command basename "mycli"/,
+    );
   });
 
   it("whitespace in command is rejected at build", async () => {
@@ -313,6 +308,77 @@ describe("command: evaluator behavior (issue #117)", () => {
       () => evaluatorWith([rule], [shippedGitPlugin]),
       /invalid command entry "git commit"/,
     );
+  });
+
+  it("undeclared basename is refused at build (string and array entries)", async () => {
+    // Issue #150: the #117 guard checks MEMBERSHIP too, so a rule that
+    // routes on a basename nothing describes cannot load. The message
+    // names the rule, its source tag, the basename and both remedies.
+    const single: Rule = {
+      name: "no-cat",
+      tool: "bash",
+      command: "cat",
+      reason: "no-cat",
+    };
+    assert.throws(
+      () => evaluatorWith([single], []),
+      (err: Error) => {
+        const msg = err.message;
+        assert.match(msg, /\[pi-steering\] rule "no-cat"@user/);
+        assert.match(msg, /command basename "cat"/);
+        assert.match(msg, /\{ "cat": \{\} \} for explicit strict/);
+        assert.match(msg, /a real table via Plugin\.cliDescriptors/);
+        return true;
+      },
+    );
+
+    // A plugin-shipped rule carries the plugin's source tag, and an
+    // array entry is refused on its own (first violation throws).
+    const shipping = {
+      name: "facts",
+      cliDescriptors: { git: {} },
+      rules: [
+        {
+          name: "no-gti",
+          tool: "bash" as const,
+          command: ["git", "gti"] as const,
+          reason: "r",
+        },
+      ],
+    } as const satisfies Plugin;
+    assert.throws(
+      () => evaluatorWith([], [shipping]),
+      /\[pi-steering\] rule "no-gti"@facts routes on command basename "gti"/,
+    );
+  });
+
+  it("the same rule loads once the basename is declared, and blocks on its own reason", async () => {
+    // Acceptance row from #150: an explicit-strict empty entry
+    // (`{ cat: {} }` — nothing consumes) is all the routing needs; the
+    // rule then fires with its own reason, not a descriptor refusal.
+    const rule: Rule = {
+      name: "no-cat",
+      tool: "bash",
+      command: "cat",
+      reason: "no-cat",
+    };
+    const ev = evaluatorWith(
+      [rule],
+      [
+        {
+          name: "cat-facts",
+          cliDescriptors: { cat: {} },
+        } as const satisfies Plugin,
+      ],
+    );
+    const res = await ev.evaluate(
+      bashEvent("cat /etc/hosts"),
+      makeCtx("/r"),
+      0,
+    );
+    const reason = (res as { reason?: string } | undefined)?.reason ?? "";
+    assert.match(reason, /\[steering:no-cat@user\] no-cat/);
+    assert.doesNotMatch(reason, /No CLI descriptor/);
   });
 
   it("empty command array never fires (mirrors empty-anyOf)", async () => {

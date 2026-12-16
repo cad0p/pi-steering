@@ -146,6 +146,7 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       tmpHome,
       `export default {
 				failOnWarnings: false,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				rules: [
 					{ name: "dup", tool: "bash", command: "never", reason: "first" },
 					{ name: "dup", tool: "bash", command: "never", reason: "second" },
@@ -443,6 +444,7 @@ describe("buildSessionRuntime: project-trust gate", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				rules: [
 					{ name: "proj-rule", tool: "bash", command: "never", reason: "proj" },
 				],
@@ -450,6 +452,7 @@ describe("buildSessionRuntime: project-trust gate", () => {
     );
     writeGlobalConfig(
       `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				rules: [
 					{ name: "global-rule", tool: "bash", command: "never", reason: "global" },
 				],
@@ -539,6 +542,7 @@ describe("buildSessionRuntime: project-trust gate", () => {
     writeGlobalConfig(
       `export default {
 				failOnWarnings: false,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				rules: [
 					{ name: "dup", tool: "bash", command: "never", reason: "first" },
 					{ name: "dup", tool: "bash", command: "never", reason: "second" },
@@ -677,6 +681,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				observers: [
 					{
 						name: "obs-x",
@@ -718,6 +723,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				observers: [
 					{
 						name: "obs-x",

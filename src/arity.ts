@@ -76,6 +76,17 @@ function warnInvalidDescriptorOnce(basename: string, detail: string): void {
  *
  * Present-but-empty descriptors (`{ npm: {} }`) are EXPLICIT strict
  * and never throw — only a wholly absent entry does.
+ *
+ * Since issue #150 a rule that routes on an undeclared command
+ * basename never builds: `buildEvaluator`'s membership guard refuses
+ * the config at load, naming the rule, its source tag, the basename
+ * and the remedies. So on a config as loaded the RULE path no longer
+ * reaches this error. It stays the backstop for what load-time cannot
+ * cover: an exemption clause resolving arity for an undescribed ref
+ * (warn, no exemption), a `requires`/`unless` fn that throws it, and
+ * a descriptor map mutated after the merge
+ * (`ResolvedPluginState.cliDescriptors` is mutable by plain-JS
+ * callers).
  */
 export class MissingDescriptorError extends Error {
   /** Ref basename with no registry entry. */

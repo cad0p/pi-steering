@@ -3519,7 +3519,10 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     try {
       const ev = buildEvaluator(
         { rules: [rule] },
-        resolvePlugins([trinaryPlugin(() => "true" as unknown as boolean)], {}),
+        // `resolve` adds the test explicit-strict descriptors (git
+        // among them): the routed basename must be declared, and the
+        // subject here is the malformed handler return, not routing.
+        resolve([trinaryPlugin(() => "true" as unknown as boolean)]),
         makeHost(),
       );
       const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -5554,9 +5557,14 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     // resolvePlugins honors config.disabledRules for plugin rules.
     // User rules come through `config.rules` directly — buildEvaluator
     // does NOT filter them on `disabledRules`, so the user rule survives.
+    // The git facts plugin is explicit strict: the routed basename must
+    // be declared (#150), and the subject here is the source tag.
     const evaluator = buildEvaluator(
       cfg,
-      resolvePlugins([plugin], cfg),
+      resolvePlugins(
+        [plugin, { name: "git-facts", cliDescriptors: { git: {} } }],
+        cfg,
+      ),
       makeHost(),
     );
     const res = await evaluator.evaluate(
@@ -5605,7 +5613,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     console.warn = () => {};
     let resolved: ResolvedPluginState;
     try {
-      resolved = resolvePlugins([p1, p2], {});
+      // Explicit strict git: the routed basename must be declared
+      // (#150), and the subject here is which plugin's tag survives.
+      resolved = resolvePlugins(
+        [p1, p2, { name: "git-facts", cliDescriptors: { git: {} } }],
+        {},
+      );
     } finally {
       console.warn = origWarn;
     }
@@ -7745,25 +7758,36 @@ describe("arityOf hoisting (issue #110)", () => {
     );
   });
 
-  it("absent→throw rule-tagged block preserved through entries", async () => {
-    const { loadHarness, expectBlocks } = await import("./testing/index.ts");
-    const h = loadHarness({
-      config: {
-        rules: [
-          {
-            name: "no-foo",
-            tool: "bash",
-            command: "foo",
-            reason: "no foo",
-            when: {
-              flag: {
-                anyOf: [{ aliases: ["--bar"], takesValue: false }],
+  it("absent descriptor is refused at LOAD, before any entries are read (#150)", async () => {
+    // Timing flipped by issue #150: this pinned the
+    // `MissingDescriptorError` rethrow surviving the entries path
+    // (`when.missing` / `findEntries`) and still landing as a
+    // rule-tagged block. A rule routing on `foo` cannot load any more,
+    // so nothing reaches an evaluation that reads entries. The runtime
+    // MDE stays pinned where it is still reachable: the
+    // `requires`/`unless` fn throw above and `argv-leaves.test.ts`'s
+    // exemption-clause pin.
+    const { loadHarness } = await import("./testing/index.ts");
+    assert.throws(
+      () =>
+        loadHarness({
+          config: {
+            rules: [
+              {
+                name: "no-foo",
+                tool: "bash",
+                command: "foo",
+                reason: "no foo",
+                when: {
+                  flag: {
+                    anyOf: [{ aliases: ["--bar"], takesValue: false }],
+                  },
+                },
               },
-            },
+            ],
           },
-        ],
-      },
-    });
-    await expectBlocks(h, { command: "foo --bar" }, { rule: "no-foo" });
+        }),
+      /rule "no-foo"@user routes on command basename "foo"/,
+    );
   });
 });

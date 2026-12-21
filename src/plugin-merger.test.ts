@@ -1110,6 +1110,63 @@ describe("resolvePlugins: CLI descriptors (issue #106; #110 table)", () => {
     assert.match(hit!.message, /second/);
   });
 
+  it("a bare {} registered FIRST yields to a later real table, silently", () => {
+    const real = {
+      flags: { title: { aliases: ["-t", "--title"], takesValue: true } },
+    };
+    const bare: Plugin = { name: "placeholder", cliDescriptors: { gh: {} } };
+    const owner: Plugin = { name: "github", cliDescriptors: { gh: real } };
+    const state = resolvePlugins([bare, owner], {});
+    assert.deepEqual(state.cliDescriptors["gh"], real);
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("a bare {} registered AFTER a real table is dropped, silently", () => {
+    const real = {
+      flags: { title: { aliases: ["-t", "--title"], takesValue: true } },
+    };
+    const owner: Plugin = { name: "github", cliDescriptors: { gh: real } };
+    const bare: Plugin = {
+      name: "placeholder",
+      cliDescriptors: { gh: { flags: {} } },
+    };
+    const state = resolvePlugins([owner, bare], {});
+    assert.deepEqual(state.cliDescriptors["gh"], real);
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("two bare declarations of one basename keep it declared, silently", () => {
+    const a: Plugin = { name: "a", cliDescriptors: { go: {} } };
+    const b: Plugin = { name: "b", cliDescriptors: { go: {} } };
+    const state = resolvePlugins([a, b], {});
+    assert.deepEqual(state.cliDescriptors["go"], {});
+    assert.equal(state.diagnostics.length, 0);
+  });
+
+  it("a bare entry with a positionPolicy is a real table and still collides", () => {
+    const a: Plugin = {
+      name: "a",
+      cliDescriptors: { mycli: { positionPolicy: "globals-before-only" } },
+    };
+    const b: Plugin = {
+      name: "b",
+      cliDescriptors: {
+        mycli: { flags: { x: { aliases: ["-x"], takesValue: true } } },
+      },
+    };
+    const state = resolvePlugins([a, b], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], {
+      positionPolicy: "globals-before-only",
+    });
+    assert.ok(state.diagnostics.some((d) => d.kind === "descriptor-collision"));
+  });
+
   it("absent keys stay absent (core seeds nothing — §13 amendment)", () => {
     const state = resolvePlugins([], {});
     assert.deepEqual(state.cliDescriptors, {});

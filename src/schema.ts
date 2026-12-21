@@ -2440,7 +2440,10 @@ export interface Plugin {
   /**
    * Per-binary argv knowledge keyed by command basename (`"git"`,
    * `"gh"`). Mirrors trackers/predicates: same first-wins collision
-   * / merge machinery, no new concepts. First-wins on collision;
+   * / merge machinery, no new concepts. First-wins on collision,
+   * except that a bare `{}` (no `positionPolicy`, no flag entries)
+   * only DECLARES the basename and never shadows a table with facts:
+   * it yields silently to one registered before or after it;
    * the core fallback map is currently empty (core seeds nothing —
    * each plugin owns its binary's facts via this slot), so absent
    * basenames stay absent. An absent descriptor throws

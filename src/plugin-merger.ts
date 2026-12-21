@@ -238,7 +238,9 @@ export interface ResolvedPluginState {
 
   /**
    * Merged CLI descriptors keyed by command basename (`"git"`,
-   * `"gh"`). First-registered plugin entry wins on collision;
+   * `"gh"`). First-registered plugin entry wins on collision,
+   * except that a bare `{}` (no policy, no flags) never shadows a
+   * table that has either — it yields silently in both orders;
    * core defaults fill absent basenames AFTER the plugin loop
    * (pure fallback, no WARN). A plugin entry shadowing a core
    * basename warns but still wins.
@@ -400,6 +402,16 @@ function validateDescriptorValue(value: unknown): CLIDescriptor | null {
     }
   }
   return obj as CLIDescriptor;
+}
+
+/**
+ * A descriptor that declares a basename and nothing else: no
+ * `positionPolicy`, no flag entries. It carries no argv facts, so it
+ * may never shadow a descriptor that does (see the CLI-descriptor merge).
+ */
+function isBareDescriptor(d: CLIDescriptor): boolean {
+  if (d.positionPolicy !== undefined) return false;
+  return d.flags === undefined || Object.keys(d.flags).length === 0;
 }
 
 /** True for `--long` / `-x` spellings (merger-side entry validation). */
@@ -803,8 +815,17 @@ export function resolvePlugins(
   // the loop (pure fallback, no WARN). A plugin entry shadowing a
   // core basename warns but still wins (loudness without blocking).
   // Malformed entries are skipped + WARNed (never throw).
+  //
+  // A BARE declaration (`{}`: no policy, no flags) only says "rules
+  // may route on this basename". It never displaces a table, whatever
+  // the registration order: a later real table replaces it silently,
+  // a later bare one is dropped silently, and it yields to a core
+  // default. Before this, an empty `{}` registered first won the
+  // basename and hid the real flag table behind it — every value flag
+  // of that binary unreadable, with only a collision warning to show.
   const cliDescriptors: Record<string, CLIDescriptor> = {};
   const descriptorOwner = new Map<string, string>();
+  const bareOnly = new Set<string>();
   for (const plugin of activePlugins) {
     if (!plugin.cliDescriptors) continue;
     for (const [basename, descriptor] of Object.entries(
@@ -822,6 +843,16 @@ export function resolvePlugins(
         });
         continue;
       }
+      const bare = isBareDescriptor(valid);
+      if (descriptorOwner.has(basename)) {
+        // A bare entry adds nothing to one already there; a real table
+        // replaces a bare one. Neither is a collision.
+        if (bare) continue;
+        if (bareOnly.has(basename)) {
+          bareOnly.delete(basename);
+          descriptorOwner.delete(basename);
+        }
+      }
       const prior = descriptorOwner.get(basename);
       if (prior !== undefined) {
         diagnostics.push({
@@ -834,6 +865,7 @@ export function resolvePlugins(
         continue;
       }
       descriptorOwner.set(basename, plugin.name);
+      if (bare) bareOnly.add(basename);
       // Per-entry split: malformed entries warn + skip, rest merges.
       const split = splitValidFlagEntries(
         basename,
@@ -849,6 +881,10 @@ export function resolvePlugins(
   for (const [basename, coreDescriptor] of Object.entries(
     CORE_CLI_DESCRIPTORS,
   )) {
+    if (bareOnly.has(basename)) {
+      cliDescriptors[basename] = coreDescriptor;
+      continue;
+    }
     if (basename in cliDescriptors) {
       const owner = descriptorOwner.get(basename) ?? "unknown";
       diagnostics.push({

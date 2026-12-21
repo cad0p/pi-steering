@@ -49,6 +49,7 @@ All notable changes to this project will be documented in this file.
 - A config that will not load throws in the harness and refuses the mutating tools, never silently unsteered (closes #147)
 - *(core)* Refuse an undeclared command basename at load (closes #150)
 - *(core)* Print the [pi-steering] marker once on the load-failure line (closes #151)
+- *(core)* A bare {} CLI descriptor never shadows a real flag table (closes #157)
 
 ### 🚜 Refactor
 

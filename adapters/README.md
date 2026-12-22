@@ -59,11 +59,18 @@ future "add only" mode belongs in `resolveRuleLayers` and nowhere else.
   engine is imported lazily, because pc-agentd logs and skips an extension whose
   module throws — which would mean no rules at all, looking exactly like a clean
   run.
-- **Pi Roam** will do the same through its worker facet. Its file is not in the
-  tree yet: the way a `beforeTool` hook reads the run's `env.cwd` in the pinned
-  build (1.10.0) is not settled, and guessing it would be the one thing this
-  adapter must not do. `plugin.json` and `plugin.ts` are here; `worker.ts`
-  follows the answer.
+- **Pi Roam** (`adapters/roam/`, copied to the release root as Roam's layout A
+  requires) has no `api.cwd` in its `beforeTool` hook: the folder lives on the
+  run's request, where a section's render receives `{ env, conversationId }`.
+  So one section of the plugin records `env.cwd` per conversation and adds no
+  text, and the gate reads that map; a conversation whose folder has not been
+  seen is refused, never steered in some other folder. The release root is found
+  through `pluginFile("plugin.json")` — the built plugin runs from Roam's build
+  cache, so `import.meta.url` cannot name the tree, and `pluginFile` is the one
+  name the build lets a facet use for its own folder. The gate is contributed to
+  `HarnessPlugins` (an always-installed extension), so a place cannot switch the
+  rules off. The pinned build has no `afterTool`; observers are the CLI's and
+  bb's surface, and v1 runs the state-free rules.
 
 ## The converge must go red, not the tenant
 

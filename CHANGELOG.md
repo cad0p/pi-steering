@@ -52,6 +52,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Refuse an undeclared command basename at load (closes #150)
 - *(core)* Print the [pi-steering] marker once on the load-failure line (closes #151)
 - *(core)* A bare {} CLI descriptor never shadows a real flag table (closes #157)
+- *(git)* The branch read follows the repository the flags select (closes #164)
 
 ### 🚜 Refactor
 

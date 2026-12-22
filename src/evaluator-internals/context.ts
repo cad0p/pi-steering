@@ -31,26 +31,53 @@
  * re-export is through `../evaluator.ts`.
  */
 
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ExecOptions as PiExecOptions,
-  ExecResult as PiExecResult,
-} from "@earendil-works/pi-coding-agent";
 import { readRegularFileAsync } from "../helpers/read-regular-file.ts";
+import type { SteeringEntry } from "../host.ts";
 import type { ExecOpts, ExecResult, PredicateContext } from "../schema.ts";
 
 /**
- * Narrow host surface the evaluator needs from the pi runtime. Lets
- * tests pass a stub without building a full fake `ExtensionAPI`, and
- * keeps the evaluator decoupled from the unrelated parts of pi's API
- * (tool registration, slash commands, OAuth, …).
+ * Narrow host surface the evaluator needs — host-free: no pi import,
+ * so the same engine runs behind the CLI adapter and the durable /
+ * Roam adapters. Accepts both result spellings so existing embedders
+ * that hand in pi's `{ stdout, stderr, code }` keep working; the core
+ * spells `{ stdout, stderr, exitCode }`.
  */
+export interface EvaluatorExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+}
+
+export interface LegacyEvaluatorExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number;
+}
+
+export interface EvaluatorExecOptions {
+  cwd?: string;
+  timeout?: number;
+}
+
 export interface EvaluatorHost {
-  /** See {@link ExtensionAPI.exec}. */
-  exec: ExtensionAPI["exec"];
-  /** See {@link ExtensionAPI.appendEntry}. */
-  appendEntry: ExtensionAPI["appendEntry"];
+  exec: (
+    cmd: string,
+    args: string[],
+    opts?: EvaluatorExecOptions,
+  ) => Promise<EvaluatorExecResult | LegacyEvaluatorExecResult>;
+  appendEntry: (customType: string, data?: unknown) => void;
+}
+
+/**
+ * The context the evaluator / observer dispatcher read a call against:
+ * a working folder and a session-entry source. pi's `ExtensionContext`
+ * is structurally assignable; the core builds one from `SteeringHost`.
+ */
+export interface EvaluatorContext {
+  readonly cwd: string;
+  readonly sessionManager: {
+    getEntries(): readonly SteeringEntry[];
+  };
 }
 
 /**
@@ -72,8 +99,14 @@ function execCacheKey(
  * authors don't need to distinguish "timed out" from "exited
  * non-zero"; both surface as a non-zero exit for guardrail purposes.
  */
-function toSchemaExecResult(r: PiExecResult): ExecResult {
-  return { stdout: r.stdout, stderr: r.stderr, exitCode: r.code };
+function toSchemaExecResult(
+  r: EvaluatorExecResult | LegacyEvaluatorExecResult,
+): ExecResult {
+  return {
+    stdout: r.stdout,
+    stderr: r.stderr,
+    exitCode: "exitCode" in r ? r.exitCode : r.code,
+  };
 }
 
 /**
@@ -96,9 +129,9 @@ export function createExecCache(
     const key = execCacheKey(cmd, args, cwd);
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    const piOpts: PiExecOptions = { cwd };
-    if (opts?.timeoutMs !== undefined) piOpts.timeout = opts.timeoutMs;
-    const p = host.exec(cmd, args, piOpts).then(toSchemaExecResult);
+    const execOpts: EvaluatorExecOptions = { cwd };
+    if (opts?.timeoutMs !== undefined) execOpts.timeout = opts.timeoutMs;
+    const p = host.exec(cmd, args, execOpts).then(toSchemaExecResult);
     cache.set(key, p);
     return p;
   };
@@ -267,7 +300,7 @@ export function createAppendEntry(
  * always see the freshest state (a new closure = a new cache).
  */
 export function createFindEntries(
-  ctx: ExtensionContext,
+  ctx: EvaluatorContext,
   cache?: Map<string, Array<{ data: unknown; timestamp: number }>>,
 ): PredicateContext["findEntries"] {
   const entryCache =
@@ -281,7 +314,10 @@ export function createFindEntries(
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom") continue;
       if (entry.customType !== customType) continue;
-      const ts = Date.parse(entry.timestamp);
+      const ts =
+        typeof entry.timestamp === "number"
+          ? entry.timestamp
+          : Date.parse(entry.timestamp ?? "");
       out.push({
         data: entry.data as T,
         timestamp: Number.isNaN(ts) ? 0 : ts,

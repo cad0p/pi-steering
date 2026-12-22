@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "pc.steering",
+	"version": "1.0.0",
+	"title": "Steering rules",
+	"description": "The same steering rules the pi CLI and bb enforce, applied to every agent tool call: a call a rule refuses never runs, and the agent is told why.",
+	"icon": "rule",
+	"default": "on"
+}

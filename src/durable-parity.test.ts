@@ -189,6 +189,10 @@ describe("DURABLE_TOOLS: every runtime name in one table", () => {
     ]) {
       assert.ok(name in DURABLE_TOOLS, name + " is missing from the table");
     }
+    // The subagents extension's Agent tool (step 5, 2026-12-22): it launches
+    // an agent that reads and writes, so it is a listed row and never the
+    // "unknown" arm — an unknown tool is PASSED while the engine is up.
+    assert.ok("Agent" in DURABLE_TOOLS, "Agent is missing from the table");
     for (const name of [
       "pi__terminals__tools__open",
       "pi__terminals__tools__send",
@@ -233,13 +237,22 @@ describe("DURABLE_TOOLS: every runtime name in one table", () => {
         kind: "mutating",
       },
     );
+    // The subagents launcher: mutating, no event, and NEVER "unknown" — the
+    // whole subagent run would otherwise be invisible to a down engine.
+    assert.deepEqual(
+      describeDurableTool({ name: "Agent", arguments: { prompt: "x" } }),
+      { kind: "mutating" },
+    );
   });
 
   it("mutating tools without an event are named, not hidden", () => {
     const mutatingWithoutEvent = Object.entries(DURABLE_TOOLS)
       .filter(([, row]) => row.kind === "mutating" && row.as === undefined)
       .map(([name]) => name);
-    assert.deepEqual(mutatingWithoutEvent, ["pi__terminals__tools__close"]);
+    assert.deepEqual(mutatingWithoutEvent, [
+      "Agent",
+      "pi__terminals__tools__close",
+    ]);
     // The engine's mutating set and this table agree on bash/write/edit.
     for (const name of MUTATING_TOOLS) {
       assert.equal(DURABLE_TOOLS[name]?.as, name, name + " maps to itself");
@@ -337,6 +350,23 @@ describe("durable parity: pi CLI adapter vs the durable adapter", () => {
     }
   });
 
+  it("the Agent tool passes while the engine is up, logged once as uncovered", async () => {
+    const agentDir = join(tmpHome, ".pi", "agent");
+    const { steering, log } = makeDurable(tmpHome, agentDir);
+    const context = { conversationId: "conv-1", cwd: tmpHome };
+    for (let call = 0; call < 2; call += 1) {
+      assert.equal(
+        await steering.beforeTool(
+          { name: "Agent", arguments: { prompt: "fix the thing" } },
+          context,
+        ),
+        undefined,
+      );
+    }
+    const said = log.messages.filter((m) => m.includes("Agent"));
+    assert.equal(said.length, 1, "one line per uncovered tool, not a drip");
+  });
+
   it("an unknown tool is logged once, not blocked, while the engine is up", async () => {
     const agentDir = join(tmpHome, ".pi", "agent");
     const { steering, log } = makeDurable(tmpHome, agentDir);
@@ -383,6 +413,15 @@ describe("durable adapter fails closed", () => {
     // rules are down.
     const unknown = await steering.beforeTool({ name: "bb_command" }, context);
     assert.ok(unknown);
+
+    // And so is the subagents launcher: it starts an agent that writes, so
+    // a down engine must not let the run begin at all.
+    const agent = await steering.beforeTool(
+      { name: "Agent", arguments: { prompt: "fix the thing" } },
+      context,
+    );
+    assert.ok(agent);
+    assert.match(agent.block, /REFUSED rather than run unguarded/);
 
     // A read stays usable: it is how the fix is found.
     assert.equal(

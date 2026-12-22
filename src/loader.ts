@@ -35,6 +35,7 @@ import type {
   Observer,
   Plugin,
   Rule,
+  RuleWhere,
   SteeringConfig,
   SteeringDiagnostic,
 } from "./schema.ts";
@@ -168,6 +169,91 @@ export function findConfigFile(
  */
 export type ProjectLayerMode = "trust" | "off";
 
+/**
+ * Which machine a load is for.
+ *
+ * `"laptop"` (the default everywhere) is the author's own machine and
+ * carries every rule that is absent, `"laptop"` or `"both"`. `"slice"`
+ * is a tenant's slice and carries only the rules marked `"slice"` or
+ * `"both"`. The target is a LOAD-time filter, not an evaluation-time
+ * check: a rule that does not belong here never enters the merged config,
+ * so it cannot fire, cannot shadow and cannot be counted.
+ */
+export type RuleTarget = "laptop" | "slice";
+
+/**
+ * Whether `rule` exists on `target`. A rule with no `where` is a LAPTOP
+ * rule (see {@link RuleWhere}): fail-safe by omission.
+ *
+ * Exported because the release's own check asks the SAME question of the
+ * shipped tree that the engine asks at load — one predicate, never a
+ * second policy.
+ */
+export function ruleAppliesTo(
+  rule: { readonly where?: RuleWhere },
+  target: RuleTarget,
+): boolean {
+  const where = rule.where ?? "laptop";
+  return where === "both" || where === target;
+}
+
+/**
+ * Drop the rules this target does not carry, BEFORE the merge.
+ *
+ * Applied to every layer as it is imported, so a dropped rule:
+ *   - cannot shadow a kept rule of the same name from another layer
+ *     (no `rule-shadowed` diagnostic — there is nothing to report),
+ *   - cannot collide with a kept rule inside its own layer
+ *     (no `rule-name-collision`), and
+ *   - never reaches the evaluator, the observer universe or an exemption.
+ *
+ * Both buckets are filtered: a config's `rules` and every plugin's
+ * `rules`. A rule the slice must not run is the same rule whichever
+ * array declares it, and a plugin that ships only laptop rules keeps its
+ * `cliDescriptors` (those route basenames; they fire nothing).
+ *
+ * Returns `config` itself when nothing is dropped, so a load that drops
+ * nothing is byte-identical to the pre-`where` behaviour.
+ *
+ * Exported for the release's bundle check (pc-tenant) and the tests.
+ */
+export function filterConfigToTarget(
+  config: SteeringConfig,
+  target: RuleTarget,
+): SteeringConfig {
+  const configRules = config.rules;
+  const keptConfigRules =
+    configRules === undefined
+      ? undefined
+      : configRules.filter((rule) => ruleAppliesTo(rule, target));
+  const configRulesDropped =
+    configRules !== undefined &&
+    keptConfigRules !== undefined &&
+    keptConfigRules.length !== configRules.length;
+
+  const configPlugins = config.plugins;
+  let pluginsDropped = false;
+  const keptPlugins =
+    configPlugins === undefined
+      ? undefined
+      : configPlugins.map((plugin) => {
+          const rules = plugin.rules;
+          if (rules === undefined) return plugin;
+          const kept = rules.filter((rule) => ruleAppliesTo(rule, target));
+          if (kept.length === rules.length) return plugin;
+          pluginsDropped = true;
+          return { ...plugin, rules: kept };
+        });
+
+  if (!configRulesDropped && !pluginsDropped) return config;
+  const filtered = { ...config } as {
+    -readonly [K in keyof SteeringConfig]: SteeringConfig[K];
+  };
+  if (keptConfigRules !== undefined) filtered.rules = keptConfigRules;
+  if (keptPlugins !== undefined) filtered.plugins = keptPlugins;
+  return filtered;
+}
+
 export interface LoadConfigsOptions {
   projectLayerTrusted?: boolean;
   /**
@@ -186,6 +272,14 @@ export interface LoadConfigsOptions {
    * replace or shadow a root rule) belongs here and nowhere else.
    */
   projectLayer?: ProjectLayerMode;
+  /**
+   * Which machine this load is for: `"laptop"` (default) or `"slice"`.
+   * Filters each layer's rules before the merge — see
+   * {@link RuleTarget} and {@link filterConfigToTarget}. The CLI adapter
+   * defaults to `"laptop"`; the slice entries (pc-agentd, Roam, and a
+   * slice's CLI through `PC_STEERING_TARGET=slice`) pass `"slice"`.
+   */
+  target?: RuleTarget;
 }
 
 /**
@@ -206,6 +300,7 @@ export function resolveRuleLayers(
   opts?: {
     readonly agentDir?: string;
     readonly projectLayer?: ProjectLayerMode;
+    readonly target?: RuleTarget;
   },
 ): {
   readonly mode: ProjectLayerMode;
@@ -213,6 +308,7 @@ export function resolveRuleLayers(
   readonly projectDir: string;
   readonly projectLayerEnabled: boolean;
   readonly projectLayerOff: boolean;
+  readonly target: RuleTarget;
 } {
   const mode = opts?.projectLayer ?? "trust";
   const projectLayerOff = mode === "off";
@@ -222,6 +318,7 @@ export function resolveRuleLayers(
     projectDir: join(input.cwd, ".pi", "steering"),
     projectLayerEnabled: !projectLayerOff && input.isTrusted !== false,
     projectLayerOff,
+    target: opts?.target ?? "laptop",
   };
 }
 
@@ -418,8 +515,10 @@ export async function loadConfigs(
       ...(opts?.projectLayer !== undefined
         ? { projectLayer: opts.projectLayer }
         : {}),
+      ...(opts?.target !== undefined ? { target: opts.target } : {}),
     },
   );
+  const target = plan.target;
   if (plan.projectLayerOff) {
     // Mode "off": the project layer is never probed, read or diagnosed
     // (slice v1: the rules come from the root layer only).
@@ -444,6 +543,7 @@ export async function loadConfigs(
       layers,
       diagnostics,
       loadedConfigFiles,
+      target,
     );
   }
   await loadLayer(
@@ -452,6 +552,7 @@ export async function loadConfigs(
     layers,
     diagnostics,
     loadedConfigFiles,
+    target,
   );
   return { layers, diagnostics };
 }
@@ -473,6 +574,7 @@ async function loadLayer(
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
   loadedRealPaths: Set<string>,
+  target: RuleTarget,
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
   if (file === null) {
@@ -508,7 +610,10 @@ async function loadLayer(
   loadedRealPaths.add(realPath);
   if (diagnostic !== null) diagnostics.push(diagnostic);
   try {
-    layers.push(await importConfigFile(file));
+    // Per-layer target filter, BEFORE the merge: what this machine does
+    // not carry never exists for the merger, so it cannot shadow a kept
+    // rule or raise a name collision (see filterConfigToTarget).
+    layers.push(filterConfigToTarget(await importConfigFile(file), target));
   } catch (err) {
     // Use err.message to drop the `Error: ` class prefix; native
     // runtime errors (jiti syntax errors) may embed their path inside

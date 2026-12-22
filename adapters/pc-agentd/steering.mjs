@@ -155,6 +155,11 @@ export default async function steeringExtension(host) {
           },
           agentDir: AGENT_DIR,
           projectLayer: PROJECT_LAYER,
+          // A slice: only the rules the release ships for slices
+          // (`where: "slice"` or `"both"`). A rule whose `where` is absent
+          // is a laptop rule and is never loaded here — fail-safe by
+          // omission, not by remembering.
+          target: "slice",
           notify: (level, text) => say(host, level, text),
         });
       })();

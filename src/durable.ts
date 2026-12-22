@@ -64,7 +64,7 @@ import type {
   SteeringToolResultEvent,
 } from "./host.ts";
 import type { buildSessionRuntime } from "./internal/session-runtime.ts";
-import type { ProjectLayerMode } from "./loader.ts";
+import type { ProjectLayerMode, RuleTarget } from "./loader.ts";
 
 // ---------------------------------------------------------------------------
 // The runtime's side of a tool call
@@ -382,6 +382,12 @@ export interface DurableSteeringOptions {
   /** How the folder's own layer is treated; `"off"` on a slice. */
   readonly projectLayer?: ProjectLayerMode;
   /**
+   * Which machine the rules are for. pc-agentd and Roam pass
+   * `"slice"` (their rules are the root-owned release copy); omitted,
+   * the core's default applies — `"laptop"`, the fail-safe side.
+   */
+  readonly target?: RuleTarget;
+  /**
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
    * and the override audit are inert — said once in the log through
@@ -516,6 +522,7 @@ export function createDurableSteering(
         ...(options.projectLayer !== undefined
           ? { projectLayer: options.projectLayer }
           : {}),
+        ...(options.target !== undefined ? { target: options.target } : {}),
         ...(options.build !== undefined ? { build: options.build } : {}),
       });
       const slot: EngineSlot = { cwd, engine };

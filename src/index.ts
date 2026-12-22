@@ -20,9 +20,25 @@ import type {
 import { createSteeringEngine } from "./core.ts";
 import type { SteeringHost } from "./host.ts";
 import type { buildSessionRuntime } from "./internal/session-runtime.ts";
+import type { RuleTarget } from "./loader.ts";
 
 /** The marker every line out of this extension carries on stderr. */
 const LOG_MARKER = "[pi-steering] ";
+
+/**
+ * Which machine this CLI's rules are for.
+ *
+ * `"laptop"` is the default — the fail-safe side, since a rule with no
+ * `where` is a laptop rule. A slice runs this same extension from the
+ * signed release, where the wrapper exports `PC_STEERING_TARGET=slice`;
+ * then only the `where: "slice"` and `"both"` rules load. An unset (or
+ * tenant-set) variable changes nothing on a slice: the release carries no
+ * laptop rule at all, so there is nothing left to keep. Read at session
+ * start, not at module load, so one build serves both machines.
+ */
+function ruleTarget(): RuleTarget {
+  return process.env["PC_STEERING_TARGET"] === "slice" ? "slice" : "laptop";
+}
 
 /**
  * Prefix a build-failure body with {@link LOG_MARKER} exactly once.
@@ -138,6 +154,7 @@ export default function register(
       },
     };
     engine = await createSteeringEngine(host, {
+      target: ruleTarget(),
       ...(deps.buildSessionRuntime !== undefined
         ? { build: deps.buildSessionRuntime }
         : {}),

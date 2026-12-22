@@ -1175,6 +1175,19 @@ export interface WhenClause<Writes extends string = string> {
 // ---------------------------------------------------------------------------
 
 /**
+ * The machines a rule guards: the author's own laptop, a tenant's slice,
+ * or both.
+ *
+ * ABSENT MEANS `"laptop"` (see {@link BaseRule.where}): the fail-safe
+ * default is that a rule stays where it was written, so a rule that names
+ * one person's machine — a home directory, a personal host, a vault note —
+ * can never reach another owner's slice by omission. `"both"` is the
+ * explicit decision to ship it, and a slice release carries only
+ * `"both"` and `"slice"` rules.
+ */
+export type RuleWhere = "laptop" | "slice" | "both";
+
+/**
  * Fields common to every tool-specific rule variant.
  *
  * `BaseRule` is the shared slice - everything except the `tool`
@@ -1200,6 +1213,21 @@ export interface BaseRule<
 > {
   /** Unique rule identifier. Used in override comments and audit logs. */
   name: string;
+
+  /**
+   * The machines this rule applies to: `"laptop"`, `"slice"` or
+   * `"both"`. See {@link RuleWhere}.
+   *
+   * ABSENT MEANS `"laptop"` — fail-safe by omission. The engine filters
+   * rules per layer for the target it was built for
+   * (`LoadConfigsOptions.target`, default `"laptop"`), BEFORE the merge,
+   * so a rule dropped for a target can neither shadow a kept rule of the
+   * same name nor raise a collision diagnostic. One source of rules (the
+   * signed config) then feeds both machines: the laptop keeps every rule
+   * that is absent, `"laptop"` or `"both"`; a slice gets the `"both"`
+   * and `"slice"` ones and nothing else.
+   */
+  where?: RuleWhere;
 
   /**
    * Main match predicate (write / edit rules only — bash rules route

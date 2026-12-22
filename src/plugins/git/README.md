@@ -131,6 +131,13 @@ repository the command names:
    separate spellings alike), and a `--work-tree` moves the work TREE
    without ever selecting the repository.
 
+A call with NO subcommand at all — `git --version`, `git --help`, bare
+`git`, `git --exec-path`, `git --no-pager` — answers `false` instead: it
+runs no git command, so there is no branch for a pattern to match and a
+branch-gated rule does not fire on it, on any branch (main included). That
+is deliberately NOT `"unknown"`, which means "there is a subcommand and its
+repository cannot be read" and therefore blocks.
+
 The predicate answers the engine's TRINARY verdict — `"unknown"`, not a
 boolean — and the EVALUATOR projects `onUnknown`, which defaults to
 `"block"` (fail-closed). So a branch-gated rule still fires when the
@@ -139,6 +146,13 @@ failed or empty read, detached HEAD), and an unknown stays out of
 exemptions and `not:` clauses instead of passing as a read. Every git
 read is capped by `timeoutMs`: a `.git/HEAD` that is a FIFO fails closed
 rather than parking pi.
+
+`--git-dir` is never re-anchored: git keeps that flag for the whole
+command, so `git --git-dir=$X -C <feature> commit` commits into whatever
+`$X` names and its repository is unknown here. Only the LAST `--git-dir`
+counts when several are given (measured: git honours the last one), and
+only `-C` folds, so only `-C` can be re-anchored by a later absolute
+target.
 
 ### `upstream`
 

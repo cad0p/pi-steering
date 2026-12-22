@@ -997,3 +997,130 @@ describe("rules: no-main-commit dynamic reason", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// steer165-final at d415b20 (2026-12-22) — the two findings
+// ---------------------------------------------------------------------------
+
+describe("rules: a git call with no subcommand changes nothing", () => {
+  // FINDING 1, a REGRESSION this PR introduced. selectionOf() answered a
+  // command with no subcommand run with null, effectiveGitRepository() read
+  // that as "no repository", and the branch predicate answered "unknown" —
+  // which a branch-gated rule projects as a block (the fail-closed default).
+  // At the base (git show 95af66c:src/plugins/git/predicates/branch.ts) the
+  // predicate read the session branch with no selection at all, so a FEATURE
+  // branch allowed all of these and main refused them. An all-flags call runs
+  // no git command, so it changes no branch: it is allowed on EVERY branch,
+  // main included — which is stricter than the base in one direction (the
+  // feature-branch regression) and deliberately better in the other (main).
+  const PROBES = [
+    "git --version",
+    "git --help",
+    "git",
+    "git --exec-path",
+    "git --no-pager",
+  ];
+
+  it("allows them on main, the strictest branch", async () => {
+    for (const command of PROBES) {
+      const { evaluator, host } = buildWithBranch("main");
+      const result = await evaluator.evaluate(
+        bashEvent(command),
+        makeCtx("/repo"),
+        0,
+      );
+      assert.equal(
+        result,
+        undefined,
+        `${command}: ${JSON.stringify(host.execCalls)}`,
+      );
+    }
+  });
+
+  it("allows them on a feature branch without reading a branch at all", async () => {
+    for (const command of PROBES) {
+      const { evaluator, host } = buildWithBranch("feat-login");
+      const result = await evaluator.evaluate(
+        bashEvent(command),
+        makeCtx("/repo"),
+        0,
+      );
+      assert.equal(result, undefined, command);
+      // Nothing to judge: the call must not even ask git for a branch. A read
+      // that can fail is a read that can turn into a refusal.
+      assert.deepEqual(host.execCalls, [], `${command} asked git something`);
+    }
+  });
+
+  it("keeps 'unknown' for a call that HAS a subcommand whose repository cannot be resolved", async () => {
+    // The other half of the ruling. This one is a COMMIT, and its repository
+    // is a variable: nothing about it may be inferred.
+    const { evaluator } = buildWithBranch("feat-login");
+    const result = await evaluator.evaluate(
+      bashEvent("git -C $TARGET commit -m 'x'"),
+      makeCtx("/repo"),
+      0,
+    );
+    assert.ok(result && result.block === true, JSON.stringify(result));
+  });
+});
+
+describe("rules: an unresolved --git-dir is never re-anchored by a later -C", () => {
+  // FINDING 2, a BYPASS. With X naming a main clone's git dir in the
+  // ENVIRONMENT (not set in the chain), 'git --git-dir=$X -C <feature> commit'
+  // commits to MAIN: git keeps --git-dir, and the -C only moves the working
+  // directory. replayOf() used to drop the unresolved --git-dir because an
+  // absolute -C followed, and then read the feature clone.
+  const branchAt = new Map([
+    ["/session/feature", "feat-login"],
+    ["/target/main", "main"],
+  ]);
+  const UNRESOLVED = [
+    "git --git-dir=$X -C /session/feature commit -m 'x'",
+    "git --git-dir $X -C /session/feature commit -m 'x'",
+    "git -C /session/feature --git-dir=$X commit -m 'x'",
+    "git -C /session/feature --git-dir $X commit -m 'x'",
+  ];
+
+  it("refuses every order and every spelling", async () => {
+    for (const command of UNRESOLVED) {
+      const { evaluator, host } = buildWithBranches(branchAt);
+      const result = await evaluator.evaluate(
+        bashEvent(command),
+        makeCtx("/session/feature"),
+        0,
+      );
+      assert.ok(
+        result && result.block === true,
+        `${command}: exec ${JSON.stringify(host.execCalls)}`,
+      );
+    }
+  });
+
+  it("a later READABLE --git-dir wins, as it does in git", async () => {
+    // git honours the LAST --git-dir, so this one commits to main even though
+    // the -C that follows names the feature clone. (Confirmed against real
+    // git; see the note beside replayOf.)
+    const { evaluator } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent(
+        "git --git-dir=$X --git-dir=/target/main/.git -C /session/feature commit -m 'x'",
+      ),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(result && result.block === true, JSON.stringify(result));
+  });
+
+  it("and the same shape naming a feature repository is allowed", async () => {
+    const { evaluator } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent(
+        "git --git-dir=$X --git-dir=/session/feature/.git -C /target/main commit -m 'x'",
+      ),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(result, undefined, JSON.stringify(result));
+  });
+});

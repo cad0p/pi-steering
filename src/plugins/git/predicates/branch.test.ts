@@ -15,6 +15,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { patternLeaf } from "../../../__test-helpers__.ts";
 import { commandFromInput } from "../../../helpers/command.ts";
 import type {
   ExecResult,
@@ -31,6 +32,7 @@ interface ExecCall {
   cmd: string;
   args: string[];
   cwd?: string | undefined;
+  timeoutMs?: number | undefined;
 }
 
 /**
@@ -50,17 +52,30 @@ function makeCtx(
   opts?: {
     cwd?: string;
     walkerState?: Partial<WhenWalkerState> & Record<string, unknown>;
+    /** Override the tool input (basename / args) — the git-flag cases need it. */
+    input?: Record<string, unknown>;
   },
 ): { ctx: PredicateContext; execCalls: ExecCall[] } {
   const execCalls: ExecCall[] = [];
+  const input = (opts?.input ?? {
+    tool: "bash",
+    command: "",
+  }) as unknown as PredicateContext["input"];
   const ctx: PredicateContext = {
     cwd: opts?.cwd ?? "/repo",
     tool: "bash",
-    input: { tool: "bash", command: "" },
-    command: commandFromInput({ tool: "bash", command: "" }),
+    input,
+    // Bound from the same input the evaluator would bind: `GIT_DIR=…` in the
+    // prefix is read through `command.hasEnvAssignment`.
+    command: commandFromInput(input),
     agentLoopIndex: 0,
     exec: async (cmd, args, execOpts) => {
-      execCalls.push({ cmd, args: [...args], cwd: execOpts?.cwd });
+      execCalls.push({
+        cmd,
+        args: [...args],
+        cwd: execOpts?.cwd,
+        timeoutMs: execOpts?.timeoutMs,
+      });
       for (const entry of responses) {
         if (entry.match(cmd, args)) {
           if (entry.throwError) throw entry.throwError;
@@ -116,17 +131,21 @@ describe("predicate: branch", () => {
     assert.equal(execCalls[0]!.cwd, "/repo");
   });
 
-  it('walkerState value `"unknown"` (dynamic checkout) short-circuits: default onUnknown=block fires, no exec fallback', async () => {
+  it('walkerState value `"unknown"` (dynamic checkout) returns the trinary unknown: no exec fallback', async () => {
     // The walker saw something like `git checkout $VAR` - a write
     // occurred but the target branch can't be resolved statically.
     // Falling through to `git branch --show-current` would return
     // the PRE-checkout branch and silently defeat the walker's
-    // whole purpose. Predicate must apply onUnknown without exec.
+    // whole purpose. The handler returns the engine's trinary
+    // `"unknown"` and the EVALUATOR projects it (rule mode -> the
+    // default `onUnknown: "block"` fires; exemptions, `not:` and an
+    // explicit `onUnknown` are the evaluator's calls, not ours - F1
+    // of the 2026-12-22 review).
     const { ctx, execCalls } = makeCtx([], {
       walkerState: { branch: "unknown" },
     });
     const matches = await branch(/^main$/, ctx);
-    assert.equal(matches, true);
+    assert.equal(matches, "unknown");
     assert.equal(
       execCalls.length,
       0,
@@ -134,7 +153,10 @@ describe("predicate: branch", () => {
     );
   });
 
-  it('walkerState value `"unknown"` with onUnknown: "allow" - rule skips, still no exec', async () => {
+  it('walkerState value `"unknown"` with onUnknown: "allow" - still the trinary unknown, still no exec', async () => {
+    // The leaf's `onUnknown` is the evaluator's projection, so the
+    // handler answers `"unknown"` either way: this pins that the
+    // handler no longer swallows the value it cannot vouch for.
     const { ctx, execCalls } = makeCtx([], {
       walkerState: { branch: "unknown" },
     });
@@ -142,7 +164,7 @@ describe("predicate: branch", () => {
       { pattern: /^main$/, onUnknown: "allow" },
       ctx,
     );
-    assert.equal(matches, false);
+    assert.equal(matches, "unknown");
     assert.equal(execCalls.length, 0);
   });
 
@@ -162,10 +184,10 @@ describe("predicate: branch", () => {
     assert.equal(execCalls.length, 1);
   });
 
-  it("onUnknown defaults to block - exec failure fires the predicate", async () => {
-    // `git branch --show-current` fails (not a repo). Default
-    // `onUnknown: "block"` means "the rule fires" - the predicate
-    // reports match=true so the surrounding rule does NOT skip.
+  it("exec failure returns the trinary unknown (the evaluator blocks it by default)", async () => {
+    // `git branch --show-current` fails (not a repo). The handler
+    // says what it knows: `"unknown"`. Default `onUnknown: "block"`
+    // then fires the rule in the evaluator.
     const { ctx } = makeCtx([
       {
         match: (cmd, args) => cmd === "git" && args[0] === "branch",
@@ -173,10 +195,10 @@ describe("predicate: branch", () => {
       },
     ]);
     const matches = await branch(/^main$/, ctx);
-    assert.equal(matches, true);
+    assert.equal(matches, "unknown");
   });
 
-  it('onUnknown: "allow" - exec failure skips the rule', async () => {
+  it('exec failure with onUnknown: "allow" is still the trinary unknown', async () => {
     const { ctx } = makeCtx([
       {
         match: (cmd, args) => cmd === "git" && args[0] === "branch",
@@ -187,19 +209,17 @@ describe("predicate: branch", () => {
       { pattern: /^main$/, onUnknown: "allow" },
       ctx,
     );
-    assert.equal(matches, false);
+    assert.equal(matches, "unknown");
   });
 
-  it("empty stdout (detached HEAD) applies onUnknown", async () => {
+  it("empty stdout (detached HEAD) returns the trinary unknown", async () => {
     const { ctx } = makeCtx([
       {
         match: (cmd, args) => cmd === "git" && args[0] === "branch",
         result: execOk(""),
       },
     ]);
-    // Default block -> fires.
-    assert.equal(await branch(/^main$/, ctx), true);
-    // Explicit allow -> skips.
+    assert.equal(await branch(/^main$/, ctx), "unknown");
     const { ctx: ctxAllow } = makeCtx([
       {
         match: (cmd, args) => cmd === "git" && args[0] === "branch",
@@ -208,7 +228,7 @@ describe("predicate: branch", () => {
     ]);
     assert.equal(
       await branch({ pattern: /^main$/, onUnknown: "allow" }, ctxAllow),
-      false,
+      "unknown",
     );
   });
 
@@ -225,15 +245,14 @@ describe("predicate: branch", () => {
     assert.equal(await branch(42 as unknown, ctx), false);
   });
 
-  it("thrown exec error treated as failure + applies onUnknown", async () => {
+  it("a thrown exec error is a failed read: the trinary unknown", async () => {
     const { ctx } = makeCtx([
       {
         match: (cmd) => cmd === "git",
         throwError: new Error("spawn ENOENT"),
       },
     ]);
-    // Default block -> fires.
-    assert.equal(await branch(/^main$/, ctx), true);
+    assert.equal(await branch(/^main$/, ctx), "unknown");
   });
 });
 
@@ -291,7 +310,7 @@ describe("predicate: branch (array form)", () => {
     assert.equal(execCalls.length, 0);
   });
 
-  it("object form with Pattern[] + onUnknown: 'allow' applies the policy on unknown", async () => {
+  it("object form with Pattern[] + onUnknown: 'allow' - the handler still answers unknown", async () => {
     const { ctx } = makeCtx([], {
       walkerState: { branch: "unknown" },
     });
@@ -300,15 +319,158 @@ describe("predicate: branch (array form)", () => {
         { pattern: [/^main$/, /^master$/], onUnknown: "allow" },
         ctx,
       ),
-      false,
+      "unknown",
     );
   });
 
-  it("object form with Pattern[] + default onUnknown blocks on unknown", async () => {
+  it("object form with Pattern[] (the evaluator's default block is not the handler's)", async () => {
     const { ctx } = makeCtx([], {
       walkerState: { branch: "unknown" },
     });
-    assert.equal(await branch({ pattern: [/^main$/, /^master$/] }, ctx), true);
+    assert.equal(
+      await branch(patternLeaf([/^main$/, /^master$/]), ctx),
+      "unknown",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The repository the command selects (the 2026-12-22 review's MUST 3/4, T5)
+// ---------------------------------------------------------------------------
+
+describe("predicate: branch — the repository a git command selects", () => {
+  it("caps every git read with a timeout (a FIFO at .git/HEAD must not park pi)", async () => {
+    // MUST 4: the read had no cap, so a `.git/HEAD` that is a FIFO
+    // parked the predicate — and pi's main thread with it. `timeoutMs`
+    // is the schema's own ExecOpts cap: the CLI host forwards it as
+    // pi's tool timeout and the durable host SIGKILLs the child.
+    const { ctx, execCalls } = makeCtx([
+      {
+        match: (cmd, args) => cmd === "git" && args[0] === "branch",
+        result: execOk("feature\n"),
+      },
+    ]);
+    assert.equal(await branch(/^feature$/, ctx), true);
+    assert.equal(execCalls.length, 1);
+    const cap = execCalls[0]!.timeoutMs;
+    assert.equal(typeof cap, "number", "the branch read must carry a timeout");
+    assert.ok(
+      cap !== undefined && cap > 0 && cap <= 5000,
+      `a bound of ${String(cap)} ms is not a bound`,
+    );
+  });
+
+  it("a non-git basename is not unknown: it reads its own cwd (T5)", async () => {
+    // T5: the base let a non-`git` command through; mid-PR the
+    // handler returned `"unknown"` for every non-git basename, which a
+    // branch-gated rule projects as a BLOCK. A command that is not git
+    // was never this predicate's business.
+    const { ctx, execCalls } = makeCtx(
+      [
+        {
+          match: (cmd, args) => cmd === "git" && args[0] === "branch",
+          result: execOk("feat-login\n"),
+        },
+      ],
+      {
+        walkerState: { branch: "feat-login" },
+        input: {
+          tool: "bash",
+          command: "make deploy",
+          basename: "make",
+          args: [{ text: "deploy", value: "deploy" }],
+          envAssignments: [],
+        },
+      },
+    );
+    assert.equal(await branch(/^feat-/, ctx), true);
+    assert.equal(execCalls.length, 0, "the tracker value answers first");
+  });
+
+  it("GIT_DIR / GIT_WORK_TREE in the shell prefix is unknown, not the session branch", async () => {
+    // The prefix assignment selects a repository exactly like the flags
+    // do, and it is invisible to the argv scan: refuse rather than read
+    // the session repo and call it the target's branch.
+    for (const env of ["GIT_DIR", "GIT_WORK_TREE"]) {
+      const { ctx, execCalls } = makeCtx(
+        [
+          {
+            match: (cmd, args) => cmd === "git" && args[0] === "branch",
+            result: execOk("feat-login\n"),
+          },
+        ],
+        {
+          walkerState: { branch: "main" },
+          input: {
+            tool: "bash",
+            command: `${env}=/other/.git git commit -m x`,
+            basename: "git",
+            args: [
+              { text: "commit", value: "commit" },
+              { text: "-m", value: "-m" },
+              { text: "x", value: "x" },
+            ],
+            envAssignments: [
+              { text: `${env}=/other/.git`, value: `${env}=/other/.git` },
+            ],
+          },
+        },
+      );
+      assert.equal(await branch(/^main$/, ctx), "unknown", env);
+      assert.equal(
+        execCalls.length,
+        0,
+        `${env}: nothing to read, nothing to guess`,
+      );
+    }
+  });
+
+  it("--work-tree never selects the repository", async () => {
+    // MUST 3: `--work-tree` moves the work TREE; the repository stays
+    // whatever `-C` / `--git-dir` selected. The read must never run in
+    // the work-tree path.
+    const { ctx, execCalls } = makeCtx(
+      [
+        {
+          match: (cmd, args) =>
+            cmd === "git" &&
+            args[0] === "rev-parse" &&
+            args[1] === "--absolute-git-dir",
+          result: execOk("/repo/.git\n"),
+        },
+        {
+          match: (cmd, args) =>
+            cmd === "git" && args[0] === "--git-dir" && args[2] === "branch",
+          result: execOk("feat-login\n"),
+        },
+      ],
+      {
+        input: {
+          tool: "bash",
+          command: "git --work-tree /tree commit -m x",
+          basename: "git",
+          args: [
+            { text: "--work-tree", value: "--work-tree" },
+            { text: "/tree", value: "/tree" },
+            { text: "commit", value: "commit" },
+          ],
+          envAssignments: [],
+        },
+      },
+    );
+    assert.equal(await branch(/^feat-/, ctx), true);
+    assert.ok(
+      execCalls.every((call) => call.cwd !== "/tree"),
+      `no read may run in the work tree: ${JSON.stringify(execCalls)}`,
+    );
+    assert.deepEqual(
+      execCalls.map((call) => call.args),
+      [
+        ["rev-parse", "--absolute-git-dir"],
+        ["--git-dir", "/repo/.git", "branch", "--show-current"],
+      ],
+      "the repository is resolved by git itself, then read through --git-dir",
+    );
   });
 });
 

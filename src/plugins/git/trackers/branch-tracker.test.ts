@@ -236,6 +236,74 @@ describe("branchTracker: pre-subcommand flags", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Flags between the checkout verb and the branch (2026-12-22 review, MUST 5)
+// ---------------------------------------------------------------------------
+//
+// `git checkout -q main` read `-q` as the branch name: the value matched no
+// protected pattern, so the rule skipped a commit that really did land on
+// main. Leading flags are skipped now; a flag whose value the tracker cannot
+// name (a pathspec-source / conflict flag) makes it UNKNOWN, which the rule
+// projects fail-closed.
+
+describe("branchTracker: flags before the branch name", () => {
+  it("`git checkout -q main` still advances to main (the -q was read as a branch)", () => {
+    const walked = walkBranches(
+      "git checkout -q main && git commit -m 'x'",
+      "feat-login",
+    );
+    assert.equal(branchOf(walked, "git commit"), "main");
+  });
+
+  it("`git switch -q feat-login` advances to feat-login", () => {
+    const walked = walkBranches(
+      "git switch -q feat-login && git commit -m 'x'",
+      "main",
+    );
+    assert.equal(branchOf(walked, "git commit"), "feat-login");
+  });
+
+  it("several boolean flags before the branch are skipped", () => {
+    const walked = walkBranches(
+      "git checkout --quiet --force main && git commit -m 'x'",
+      "feat-login",
+    );
+    assert.equal(branchOf(walked, "git commit"), "main");
+  });
+
+  it("`git checkout --orphan ghost` advances to ghost (its value IS the branch)", () => {
+    const walked = walkBranches(
+      "git checkout --orphan ghost && git commit -m 'x'",
+      "main",
+    );
+    assert.equal(branchOf(walked, "git commit"), "ghost");
+  });
+
+  it("`git checkout -B reset` advances to reset (reset-and-create names the branch)", () => {
+    const walked = walkBranches(
+      "git checkout -B reset && git commit -m 'x'",
+      "feat-login",
+    );
+    assert.equal(branchOf(walked, "git commit"), "reset");
+  });
+
+  it("a checkout that names no branch at all leaves the branch alone", () => {
+    const walked = walkBranches("git checkout -q && git status", "main");
+    assert.equal(branchOf(walked, "git status"), "main");
+  });
+
+  it("a flag whose value is a pathspec leaves the branch unknown, not the flag", () => {
+    // `--pathspec-from-file <file>` takes a FILE, not a branch: reading
+    // its value as the branch name is exactly the `-q` bug in another
+    // spelling, so the tracker says unknown and the rule fails closed.
+    const walked = walkBranches(
+      "git checkout --pathspec-from-file list.txt && git commit -m 'x'",
+      "feat-login",
+    );
+    assert.equal(branchOf(walked, "git commit"), "unknown");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Pathological cases (documented corners)
 // ---------------------------------------------------------------------------
 
@@ -253,12 +321,15 @@ describe("branchTracker: pathological cases (documented corners)", () => {
     assert.equal(branchOf(walked, "git status"), ".");
   });
 
-  it("`git checkout -- file.txt` sets branch to `--` (documented false-positive)", () => {
+  it("`git checkout -- file.txt` sets branch to the path (documented false-positive)", () => {
+    // `--` is skipped as a flag (as of the 2026-12-22 review's MUST 5),
+    // so the PATH becomes the "branch name". Still a false-positive,
+    // still fail-closed: a path matches no protected pattern.
     const walked = walkBranches(
       "git checkout -- file.txt && git status",
       "main",
     );
-    assert.equal(branchOf(walked, "git status"), "--");
+    assert.equal(branchOf(walked, "git status"), "file.txt");
   });
 });
 

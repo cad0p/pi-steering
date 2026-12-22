@@ -105,13 +105,18 @@ function execFail(exitCode: number, stderr = ""): ExecResult {
 // ---------------------------------------------------------------------------
 
 describe("predicates: explicit onUnknown:block form", () => {
-  it('branch { pattern, onUnknown: "block" } behaves like default', async () => {
+  it('branch { pattern, onUnknown: "block" } answers the trinary unknown, as the default does', async () => {
+    // The handler never projects `onUnknown` itself (2026-12-22 review
+    // F1): it reports `"unknown"` and the EVALUATOR applies the leaf's
+    // policy, so the explicit block form and the default agree here —
+    // and, unlike a boolean, an unknown also stays out of exemptions
+    // and `not:` clauses.
     const { ctx } = makeCtx([
       { match: (cmd) => cmd === "git", result: execFail(128) },
     ]);
     assert.equal(
       await branch({ pattern: /^main$/, onUnknown: "block" }, ctx),
-      true,
+      "unknown",
     );
   });
 

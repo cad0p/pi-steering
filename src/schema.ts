@@ -777,11 +777,20 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
    * Position policy resolves from the walker's
    * `DEFAULT_POSITION_POLICIES` table keyed on the ref basename
    * (`git` → globals-before-only), falling back to
-   * `"globals-anywhere"`. A `null` extraction (all-flags
-   * invocation, trailing consuming flag, after-only invalid shape
-   * like `go -v build`, assignment-only/nameless, non-bash tools
-   * with no `args`) surfaces `"unknown"` → `onUnknown:` policy
-   * (default `"block"` = fail-CLOSED, rule fires).
+   * `"globals-anywhere"`.
+   *
+   * TWO TRUTHS, and only one of them is `"unknown"` (2026-12-22):
+   *   - NO SUBCOMMAND — every word before the slot is a flag, or a DECLARED
+   *     flag's value (`git --version`, `git --help`, bare `git`) — answers
+   *     `false`: there is no subcommand, so a leaf naming one is decisively
+   *     not about this call.
+   *   - UNREADABLE — an operand exists but an UNDECLARED flag may have
+   *     consumed it (`git --attr-source HEAD commit`), or the operand itself
+   *     is not statically resolvable (`git $CMD commit`) — answers
+   *     `"unknown"`, which `onUnknown:` (default `"block"` = fail-CLOSED,
+   *     rule fires) projects.
+   * A `null` extraction that survives both (after-only invalid shapes like
+   * `go -v build`, non-bash tools with no `args`) is `"unknown"` too.
    *
    * Word forms are ENV-RESOLVED runtime forms (issue #51): `"$X"`
    * with `X=--force` classifies flag-shaped (it IS what executes).

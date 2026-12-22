@@ -132,11 +132,14 @@ repository the command names:
    without ever selecting the repository.
 
 A call with NO subcommand at all — `git --version`, `git --help`, bare
-`git`, `git --exec-path`, `git --no-pager` — answers `false` instead: it
-runs no git command, so there is no branch for a pattern to match and a
-branch-gated rule does not fire on it, on any branch (main included). That
-is deliberately NOT `"unknown"`, which means "there is a subcommand and its
-repository cannot be read" and therefore blocks.
+`git`, `git --exec-path`, `git --no-pager` — is read like any other call:
+every word is a global, so `-C` and `--git-dir` still select the repository
+and `git branch --show-current` still answers a real branch. The leaf does
+not invent a "nothing to judge" verdict for it: which branch a repository is
+on is a fact, and it is the SUBCOMMAND leaf that answers "this call names no
+subcommand" (it answers `false` when no operand survives the flags, and
+`"unknown"` only when it cannot prove what the subcommand is). One rule can
+therefore say `not: { subcommand: "commit", branch: "main" }` and mean it.
 
 The predicate answers the engine's TRINARY verdict — `"unknown"`, not a
 boolean — and the EVALUATOR projects `onUnknown`, which defaults to

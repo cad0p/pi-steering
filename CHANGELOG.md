@@ -35,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* A match-all bash rule arm (closes #154)
 - *(core)* Host-free core + one durable adapter for bb and Roam (closes #159)
 - *(core)* A rule says which machine it is for (closes #161)
+- *(durable)* The subagents Agent tool is a listed mutating row, and ./durable is a specifier (closes #166)
 
 ### 🐛 Bug Fixes
 

@@ -54,6 +54,7 @@ All notable changes to this project will be documented in this file.
 - *(core)* Print the [pi-steering] marker once on the load-failure line (closes #151)
 - *(core)* A bare {} CLI descriptor never shadows a real flag table (closes #157)
 - *(git)* The branch read follows the repository the flags select (closes #164)
+- *(git)* A call with no subcommand is NO MATCH for a subcommand leaf, and the branch leaf still reads its repository (closes #169)
 
 ### 🚜 Refactor
 

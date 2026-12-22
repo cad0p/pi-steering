@@ -54,11 +54,6 @@ import {
   type Word,
   walk,
 } from "@cad0p/unbash-walker";
-import type {
-  ExtensionContext,
-  ToolCallEvent,
-  ToolCallEventResult,
-} from "@earendil-works/pi-coding-agent";
 import {
   arityOf,
   CORE_CLI_DESCRIPTORS,
@@ -72,6 +67,7 @@ import {
   createFindEntries,
   createReadFile,
   createSessionEntryCache,
+  type EvaluatorContext,
   type EvaluatorHost,
 } from "./evaluator-internals/context.ts";
 import { extractOverride } from "./evaluator-internals/override.ts";
@@ -98,6 +94,7 @@ import {
   matchAllExceptOf,
   matchAllSkips,
 } from "./helpers/match-all-command.ts";
+import type { SteeringToolCallEvent, SteeringToolCallResult } from "./host.ts";
 import { mergeObserversUserFirst } from "./internal/merge-observers.ts";
 import {
   refToTextResolved,
@@ -138,10 +135,10 @@ import type {
  * re-derived from pi's discriminated union on `toolName`, so every
  * call site narrows exactly as before.
  */
-function isToolCallEventType<T extends ToolCallEvent["toolName"]>(
+function isToolCallEventType<T extends SteeringToolCallEvent["toolName"]>(
   toolName: T,
-  event: ToolCallEvent,
-): event is Extract<ToolCallEvent, { toolName: T }> {
+  event: SteeringToolCallEvent,
+): event is Extract<SteeringToolCallEvent, { toolName: T }> {
   return event.toolName === toolName;
 }
 
@@ -180,10 +177,10 @@ export interface EvaluatorRuntime {
    *   - `undefined`               — no rule fires; tool call proceeds.
    */
   evaluate(
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
+    event: SteeringToolCallEvent,
+    ctx: EvaluatorContext,
     agentLoopIndex: number,
-  ): Promise<ToolCallEventResult | void>;
+  ): Promise<SteeringToolCallResult | void>;
 }
 
 /**
@@ -198,7 +195,7 @@ export interface EvaluatorRuntime {
  *                    registry for the walker.
  *   - `host`      — narrow surface exposing pi's `exec` + `appendEntry`
  *                    (typically `pi` itself in production; tests pass
- *                    a stub). Kept separate from `ExtensionContext`
+ *                    a stub). Kept separate from `EvaluatorContext`
  *                    because the ctx shape does not expose these.
  *
  * Observers (`config.observers + resolved.observers`, user-first
@@ -1040,7 +1037,7 @@ interface Candidate {
 
 /**
  * Outcome of `evaluateCandidate`:
- *   - {@link ToolCallEventResult}  — rule fired + was NOT overridden.
+ *   - {@link SteeringToolCallResult}  — rule fired + was NOT overridden.
  *                                     Caller returns this to stop
  *                                     evaluation for the whole event.
  *   - `"no-fire"`                   — rule didn't match this candidate.
@@ -1054,7 +1051,7 @@ interface Candidate {
  *                                     the ref loop (override covers the
  *                                     whole tool_call per v1 semantics).
  */
-type CandidateOutcome = ToolCallEventResult | "no-fire" | "overridden";
+type CandidateOutcome = SteeringToolCallResult | "no-fire" | "overridden";
 
 /**
  * Run a rule's predicate chain (pattern → requires → unless → when).
@@ -1412,8 +1409,8 @@ export async function evaluateExemptionClause(
 }
 
 async function evaluateEvent(
-  event: ToolCallEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolCallEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   rules: readonly Rule[],
   trackers: Record<string, Tracker<unknown>>,
@@ -1424,7 +1421,7 @@ async function evaluateEvent(
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
   descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   // Top-level fail-closed wrap (S1). If the engine's own scaffolding
   // throws — parse errors, walker bugs, corrupted session JSONL, etc.
   // — we block the tool AS A SAFETY MEASURE and tag the reason so the
@@ -1475,8 +1472,8 @@ async function evaluateEvent(
 }
 
 async function evaluateEventInner(
-  event: ToolCallEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolCallEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   rules: readonly Rule[],
   trackers: Record<string, Tracker<unknown>>,
@@ -1487,7 +1484,7 @@ async function evaluateEventInner(
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
   descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   // Shared per-call closures: exec memoized by (cmd, args, cwd);
   // findEntries reads the current session JSONL on demand; appendEntry
   // auto-tags writes with `_agentLoopIndex` so rules using
@@ -1625,7 +1622,7 @@ async function evaluateBashRule(
   rawCommand: string,
   state: BashRefState[],
   shared: SharedEvalContext,
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   for (const refState of state) {
     const cand: Candidate = {
       target: refState.text,
@@ -1677,7 +1674,7 @@ async function evaluateWriteEditRule(
   path: string,
   sessionCwd: string,
   shared: SharedEvalContext,
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   const cand: Candidate = {
     target,
     cwd: sessionCwd,

@@ -235,10 +235,22 @@ export function formatSingleLineDiagnostic(d: SteeringDiagnostic): string {
  * untrusted project keeps global-layer steering in every strict-mode
  * setting.
  */
+/** Where info/warning diagnostics go when a build fails soft or breadcrumbs. */
+export interface RuntimeLogger {
+  info(message: string): void;
+  warning(message: string): void;
+}
+
+const CONSOLE_LOGGER: RuntimeLogger = {
+  info: (message) => console.info(message),
+  warning: (message) => console.warn(message),
+};
+
 export async function buildSessionRuntime(
   cwd: string,
   host: EvaluatorHost,
   opts?: LoadConfigsOptions,
+  logger: RuntimeLogger = CONSOLE_LOGGER,
 ): Promise<{
   evaluator: EvaluatorRuntime;
   dispatcher: ObserverDispatcher;
@@ -256,7 +268,7 @@ export async function buildSessionRuntime(
   // warning/error diagnostics. Mirrors the disabled-rules / dropped-
   // observer `console.info` breadcrumb pattern.
   for (const d of aggregated) {
-    if (d.type === "info") console.info(formatSingleLineDiagnostic(d));
+    if (d.type === "info") logger.info(formatSingleLineDiagnostic(d));
   }
 
   const {
@@ -291,7 +303,7 @@ export async function buildSessionRuntime(
     // producers existed before the trust gate); pins the single-route
     // contract.
     for (const d of aggregated) {
-      if (d.type === "warning") console.warn(formatSingleLineDiagnostic(d));
+      if (d.type === "warning") logger.warning(formatSingleLineDiagnostic(d));
     }
   }
 

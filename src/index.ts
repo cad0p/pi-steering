@@ -4,111 +4,64 @@
 // pi-steering — deterministic steering hooks for pi agents.
 // Inspired by @samfp/pi-steering-hooks (schema, override-comment,
 // defaults). AST backend + command-level effective-cwd via
-// unbash-walker. This file is the thin wiring layer between pi's
-// extension API and the engine (loader + plugin-merger + evaluator
-// + observer-dispatcher).
+// unbash-walker.
+//
+// This file is the THIN pi CLI adapter: it maps pi's ExtensionAPI and
+// ExtensionContext onto the host-free core (`src/core.ts`,
+// `src/host.ts`) and nothing else. Every decision and every refusal
+// text comes from the core, shared with the pc-agentd durable
+// extension and the Pi Roam plugin. Parity with those adapters is
+// pinned by `core-parity.test.ts`.
 
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import type { EvaluatorHost } from "./evaluator.ts";
-import { ENGINE_ERROR_PREAMBLE } from "./helpers/block-reason-preamble.ts";
-import { buildSessionRuntime } from "./internal/session-runtime.ts";
+import { createSteeringEngine } from "./core.ts";
+import type { SteeringHost } from "./host.ts";
+import type { buildSessionRuntime } from "./internal/session-runtime.ts";
 
-/**
- * The marker every line out of this extension carries on stderr.
- */
+/** The marker every line out of this extension carries on stderr. */
 const LOG_MARKER = "[pi-steering] ";
 
 /**
  * Prefix a build-failure body with {@link LOG_MARKER} exactly once.
- *
- * Two families reach `session_start`'s catch and only one of them is
- * marker-less: loader/merger diagnostics aggregate into
- * `"<n> config issue(s): …"`, while the guards inside
- * `buildEvaluator` (name validation, exemption-clause shape,
- * `command:` shape and the descriptor membership check) throw
- * messages that already start with the marker. Prepending
- * unconditionally printed it twice for that second family
- * (issue #151), which reads as two engines reporting one failure.
+ * Loader/merger diagnostics aggregate into `"<n> config issue(s): …"`,
+ * while guards inside `buildEvaluator` throw messages that already start
+ * with the marker; prepending unconditionally printed it twice
+ * (issue #151).
  */
 function withLogMarker(body: string): string {
   return body.startsWith(LOG_MARKER) ? body : `${LOG_MARKER}${body}`;
 }
 
 /**
- * The tools that CHANGE something. While the config has not loaded, these are
- * refused (see {@link disabledReason}) and nothing else is: `read`, `grep` and
- * the rest stay usable, so an agent can diagnose and fix the config instead of
- * being locked out of its own session.
- */
-const MUTATING_TOOLS: ReadonlySet<string> = new Set(["bash", "write", "edit"]);
-
-/**
- * The refusal an agent reads while the config will not load: the tool call did
- * not run, WHY (the diagnostics), and what unblocks it.
- */
-function disabledReason(diagnostics: string): string {
-  return (
-    `${ENGINE_ERROR_PREAMBLE}\n\n` +
-    "pi-steering could not load this session's configuration, so every mutating " +
-    "tool call is REFUSED rather than run unguarded — the rails are missing, not " +
-    "satisfied. Fix the config (or the checkout it composes from), restart pi, " +
-    "and they come back.\n\n" +
-    diagnostics
-  );
-}
-
-/**
- * Pi extension factory. Wires the steering engine onto pi's
+ * Pi extension factory. Wires the host-free steering engine onto pi's
  * lifecycle events.
  *
- * Strict-mode contract: see {@link SteeringConfig.failOnWarnings}.
- *
- * Lifecycle wiring:
+ * Strict-mode contract: see `SteeringConfig.failOnWarnings`. Lifecycle:
  *
  *   - factory time      — register-only, synchronous: no config load,
- *                         no evaluator construction, no `process.cwd()`
- *                         capture. One-shot CLI contexts (`pi config`,
- *                         `pi list`) never fire `session_start`, so
- *                         they never execute steering configs.
- *   - `agent_start`     — bump the internal `agentLoopIndex` counter
- *                         so tool_call / tool_result handlers can
- *                         forward it into the evaluator + dispatcher.
- *                         One agent loop = one user prompt + all the
- *                         tool calls it spawns.
- *   - `session_start`   — lazily build the runtime on the first event,
- *                         anchored on the session's `ctx.cwd` (NOT the
- *                         process launch cwd). The project layer is
- *                         gated on pi's RESOLVED project-trust decision
- *                         (`ctx.isProjectTrusted()`, captured before the
- *                         await; absent → gate inert); the global layer
- *                         always loads. A build failure — an invalid
- *                         config OR any thrown error — is LOUD and
- *                         FAIL-CLOSED (2026-12-15): the full body goes
- *                         to `console.error` and an in-chat
- *                         `ui.notify` ("error"), and from then on every
- *                         MUTATING tool call (bash / write / edit) is
- *                         REFUSED with that body as the reason until the
- *                         config loads. The session is never silently
- *                         unsteered — which used to be exactly what a
- *                         rejected config looked like: every command
- *                         unguarded, and a test reading "allowed".
- *                         Read-only tools keep working, so an agent can
- *                         still diagnose and fix the config. Later
- *                         `session_start`s on
- *                         the same instance are no-ops (safety net;
- *                         fresh instance per session — `/reload`,
- *                         `/new`, `/resume`, `/fork` re-validate).
- *   - `tool_call` / `tool_result` — route through the evaluator and
- *     dispatcher when the runtime is built; while unbuilt, the
- *     failed-load guard above refuses the mutating tools and every
- *     other call passes. See {@link buildSessionRuntime}.
+ *                         no evaluator construction, no `process.cwd()`.
+ *   - `agent_start`     — bump the agent-loop counter forwarded into the
+ *                         core so `when.missing: { in: "agent_loop" }`
+ *                         entries are attributed to one prompt.
+ *   - `session_start`   — lazily build the engine on the first event,
+ *                         anchored on the session's `ctx.cwd`; the
+ *                         project layer is gated on pi's RESOLVED
+ *                         project trust (`ctx.isProjectTrusted()`, captured
+ *                         before the await; absent → gate inert). A build
+ *                         failure is LOUD and FAIL-CLOSED: the core sets
+ *                         its load error, this adapter logs + notifies, and
+ *                         every MUTATING tool call is REFUSED with the
+ *                         diagnostics as its reason. Later `session_start`s
+ *                         on the same instance are no-ops; a fresh instance
+ *                         per session (reload/new/resume/fork) re-validates.
+ *   - `tool_call` / `tool_result` — route through the core's `evaluate`
+ *                         and `dispatch`.
  *
- * Exported as the default export per pi's extension convention.
- *
- * The optional `deps` parameter is a TEST-ONLY injection seam for the
+ * Exported as the default export per pi's extension convention. The
+ * optional `deps` parameter is a TEST-ONLY injection seam for the
  * runtime builder; pi calls `register(pi)` with a single argument.
  */
 export default function register(
@@ -116,74 +69,92 @@ export default function register(
   deps: { buildSessionRuntime?: typeof buildSessionRuntime } = {},
 ): void {
   let agentLoopIndex = 0;
-  let runtime: Awaited<ReturnType<typeof buildSessionRuntime>> | null = null;
-  /**
-   * Why the runtime is not there, when the build failed. Null means
-   * "not built YET". While set, {@link MUTATING_TOOLS} are refused with
-   * this text: an unloadable config must not become a session with no
-   * steering (see the `session_start` note above).
-   */
-  let disabled: string | null = null;
-
-  const build = deps.buildSessionRuntime ?? buildSessionRuntime;
-  const host: EvaluatorHost = { exec: pi.exec, appendEntry: pi.appendEntry };
+  let engine: Awaited<ReturnType<typeof createSteeringEngine>> | null = null;
+  // pi hands each event its own ctx; keep the latest so the host reads
+  // that event's cwd / session entries (the trust decision stays the
+  // session-start one, captured before the build).
+  let currentCtx: ExtensionContext | null = null;
 
   pi.on("agent_start", () => {
     agentLoopIndex += 1;
   });
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-    if (runtime !== null) return; // safety net; fresh instance per session anyway
+    if (engine !== null) return; // safety net; fresh instance per session anyway
     const ui = ctx.ui; // capture BEFORE await (getter asserts active)
-    try {
-      // Capture pi's resolved project-trust decision BEFORE the await
-      // (same D3 pattern as `ui` — the getter must run against the
-      // live session context). `?.() ?? true` keeps the gate inert
-      // when the API is absent (pi < 0.79.1, test mocks): the project
-      // layer then loads exactly as before. The peer floor is
-      // `>=0.79.1` (the release that added `ctx.isProjectTrusted()`);
-      // the breadcrumb makes the inert fallback observable instead of
-      // silent, so an old-pi install doesn't quietly lose the gate.
-      if (typeof ctx.isProjectTrusted !== "function") {
-        console.info(
-          "[pi-steering] ctx.isProjectTrusted() unavailable (pi >=0.79.1 " +
-            "required) — project-layer trust gate inert; project layer loads",
-        );
-      }
-      const projectLayerTrusted = ctx.isProjectTrusted?.() ?? true;
-      runtime = await build(ctx.cwd, host, { projectLayerTrusted });
-    } catch (err) {
-      // EVERY build failure, not only the aggregate diagnostics throw: a
-      // failing import, a throwing plugin, a bad layer — all of them left
-      // the session UNSTEERED and silent before this. `throw err` was the
-      // worst shape of the three: pi caught it outside this file and the
-      // rails simply were not there.
-      const body = err instanceof Error ? err.message : String(err);
-      disabled = body;
-      console.error(withLogMarker(body));
-      ui.notify(
-        "pi-steering FAILED TO LOAD — bash, write and edit are REFUSED, not " +
-          `run unguarded, until the config loads again: ${body}`,
-        "error",
+    currentCtx = ctx;
+    // Capture pi's resolved project-trust decision BEFORE the await
+    // (same D3 pattern as `ui`). `?.() ?? true` keeps the gate inert
+    // when the API is absent (pi < 0.79.1, test mocks): the project
+    // layer then loads exactly as before. The breadcrumb makes the
+    // inert fallback observable instead of silent.
+    if (typeof ctx.isProjectTrusted !== "function") {
+      console.info(
+        "[pi-steering] ctx.isProjectTrusted() unavailable (pi >=0.79.1 " +
+          "required) — project-layer trust gate inert; project layer loads",
       );
     }
+    const projectLayerTrusted = ctx.isProjectTrusted?.() ?? true;
+    const host: SteeringHost = {
+      get cwd() {
+        return currentCtx?.cwd ?? ctx.cwd;
+      },
+      entries: {
+        // Read the per-event ctx's session manager (not a snapshot):
+        // entries appended during the session are visible to later
+        // evaluations.
+        list: () => currentCtx?.sessionManager.getEntries() ?? [],
+        append: (customType, data) => {
+          pi.appendEntry(customType, data);
+        },
+      },
+      isTrusted: projectLayerTrusted,
+      exec: async (cmd, args, opts) => {
+        const result = await pi.exec(cmd, [...args], {
+          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          ...(opts?.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
+        });
+        return {
+          stdout: result.stdout,
+          stderr: result.stderr,
+          exitCode: result.code,
+        };
+      },
+      notify: (level, message) => {
+        if (level === "error") {
+          console.error(withLogMarker(message));
+          ui?.notify(
+            "pi-steering FAILED TO LOAD — bash, write and edit are REFUSED, not " +
+              `run unguarded, until the config loads again: ${message}`,
+            "error",
+          );
+          return;
+        }
+        if (level === "warning") {
+          console.warn(message);
+          return;
+        }
+        console.info(message);
+      },
+    };
+    engine = await createSteeringEngine(host, {
+      ...(deps.buildSessionRuntime !== undefined
+        ? { build: deps.buildSessionRuntime }
+        : {}),
+    });
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (runtime !== null) {
-      return runtime.evaluator.evaluate(event, ctx, agentLoopIndex);
-    }
-    if (disabled !== null && MUTATING_TOOLS.has(event.toolName)) {
-      return { block: true, reason: disabledReason(disabled) };
-    }
-    return undefined;
+    currentCtx = ctx;
+    if (engine === null) return undefined;
+    return engine.evaluate(event, agentLoopIndex);
   });
 
-  pi.on("tool_result", (event, ctx) =>
-    runtime
-      ? runtime.dispatcher.dispatch(event, ctx, agentLoopIndex)
-      : undefined,
-  );
+  pi.on("tool_result", (event, ctx) => {
+    currentCtx = ctx;
+    if (engine === null) return undefined;
+    return engine.dispatch(event, agentLoopIndex);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +222,14 @@ export {
 export { CORE_CLI_DESCRIPTORS } from "./arity.ts";
 // JSON compat — convert v1 JSON configs to v2 TS configs.
 export { FromJSONError, fromJSON } from "./compat.ts";
+export type { SteeringEngine, SteeringEngineOptions } from "./core.ts";
+// Host-free core + host contract — adapters (CLI, pc-agentd, Roam)
+// import these; the CLI adapter above is the reference one.
+export {
+  createSteeringEngine,
+  engineFailureReason,
+  MUTATING_TOOLS,
+} from "./core.ts";
 export type { DefineConfigInput } from "./define-config.ts";
 // Config helper (preferred entry point).
 export { defineConfig } from "./define-config.ts";
@@ -294,8 +273,25 @@ export {
 // `if (ctx.walkerState?.cwd === "unknown") return "unknown";`,
 // then the engine projects via `onUnknown:` policy).
 export { walkerUnknownCwdReason } from "./helpers/walker-unknown-cwd-reason.ts";
+export type {
+  SteeringEntries,
+  SteeringEntry,
+  SteeringExecOptions,
+  SteeringExecResult,
+  SteeringHost,
+  SteeringNotifyLevel,
+  SteeringToolCallEvent,
+  SteeringToolCallResult,
+  SteeringToolResultEvent,
+} from "./host.ts";
+export type { ProjectLayerMode } from "./loader.ts";
 // Loader — two-layer config discovery + merge.
-export { buildConfig, loadConfigs, loadSteeringConfig } from "./loader.ts";
+export {
+  buildConfig,
+  loadConfigs,
+  loadSteeringConfig,
+  resolveRuleLayers,
+} from "./loader.ts";
 // Schema types — the public authoring surface.
 export type {
   AnyPredicateHandler,

@@ -45,16 +45,14 @@
  */
 
 import type { Tracker } from "@cad0p/unbash-walker";
-import type {
-  ExtensionContext,
-  ToolResultEvent as PiToolResultEvent,
-} from "@earendil-works/pi-coding-agent";
 import {
   createAppendEntry,
   createFindEntries,
   createSessionEntryCache,
+  type EvaluatorContext,
   type EvaluatorHost,
 } from "./evaluator-internals/context.ts";
+import type { SteeringToolResultEvent } from "./host.ts";
 import { mergeObserversUserFirst } from "./internal/merge-observers.ts";
 import { buildWalkRegistry } from "./internal/walk-registry.ts";
 import {
@@ -93,8 +91,8 @@ export interface ObserverDispatcher {
    * subsequent observers from running.
    */
   dispatch(
-    event: PiToolResultEvent,
-    ctx: ExtensionContext,
+    event: SteeringToolResultEvent,
+    ctx: EvaluatorContext,
     agentLoopIndex: number,
   ): Promise<void>;
 }
@@ -158,8 +156,8 @@ export function buildObserverDispatcher(
 // ---------------------------------------------------------------------------
 
 async function dispatchEvent(
-  event: PiToolResultEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolResultEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   observers: readonly Observer[],
   host: EvaluatorHost,
@@ -189,8 +187,8 @@ async function dispatchEvent(
 }
 
 async function dispatchEventInner(
-  event: PiToolResultEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolResultEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   observers: readonly Observer[],
   host: EvaluatorHost,
@@ -275,7 +273,7 @@ async function dispatchEventInner(
  * meaningful numeric code; we return `undefined` and let the watch
  * filter's `exitCode` check decide.
  */
-function extractExitCode(event: PiToolResultEvent): number | undefined {
+function extractExitCode(event: SteeringToolResultEvent): number | undefined {
   if (event.toolName !== "bash") return undefined;
   const details = event.details as { exitCode?: number } | undefined;
   if (!details || typeof details.exitCode !== "number") return undefined;
@@ -298,7 +296,7 @@ function extractExitCode(event: PiToolResultEvent): number | undefined {
  *                               events only, others leave it `undefined`.
  */
 function toSchemaEvent(
-  event: PiToolResultEvent,
+  event: SteeringToolResultEvent,
   exitCode: number | undefined,
 ): SchemaToolResultEvent {
   const out: SchemaToolResultEvent = {

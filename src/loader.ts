@@ -166,8 +166,63 @@ export function findConfigFile(
  * it adopts the caller's decision (bridge captures `ctx.isProjectTrusted()`
  * pre-await; the CLI mirrors pi's non-UI formula).
  */
+export type ProjectLayerMode = "trust" | "off";
+
 export interface LoadConfigsOptions {
   projectLayerTrusted?: boolean;
+  /**
+   * Directory holding the root layer's `steering/` slot (defaults to
+   * {@link resolveAgentDir}: `$PI_CODING_AGENT_DIR` or
+   * `~/.pi/agent`). A slice host points this at the root-owned
+   * release copy instead of the tenant-writable agent dir.
+   */
+  agentDir?: string;
+  /**
+   * How the folder's own `<cwd>/.pi/steering` layer is treated.
+   * `"trust"` (default) loads it only when trusted, as pi does;
+   * `"off"` never reads or probes it (slice v1). One place owns this
+   * decision so the CLI, bb and Roam agree on how cwd changes the rules.
+   * A future `"add-only"` mode (a repo may only ADD rules, never
+   * replace or shadow a root rule) belongs here and nowhere else.
+   */
+  projectLayer?: ProjectLayerMode;
+}
+
+/**
+ * The folder logic: which rule layers exist for a session, given its
+ * working folder and trust decision. This is the ONE function the CLI,
+ * pc-agentd and Pi Roam call to decide how `cwd` changes the rules —
+ * the adapters do not each re-implement a layer policy.
+ *
+ * `globalDir` is the directory whose `steering/` slot is the root
+ * layer (the signed release copy on a slice, the agent dir on the
+ * laptop). `projectDir` is the folder's own slot; `projectLayerEnabled`
+ * is false when the mode is `"off"` or the folder is untrusted, and
+ * `projectLayerOff` distinguishes "mode off" (no probe at all) from
+ * "untrusted" (the loader reports a project layer was skipped).
+ */
+export function resolveRuleLayers(
+  input: { readonly cwd: string; readonly isTrusted?: boolean },
+  opts?: {
+    readonly agentDir?: string;
+    readonly projectLayer?: ProjectLayerMode;
+  },
+): {
+  readonly mode: ProjectLayerMode;
+  readonly globalDir: string;
+  readonly projectDir: string;
+  readonly projectLayerEnabled: boolean;
+  readonly projectLayerOff: boolean;
+} {
+  const mode = opts?.projectLayer ?? "trust";
+  const projectLayerOff = mode === "off";
+  return {
+    mode,
+    globalDir: opts?.agentDir ?? resolveAgentDir(),
+    projectDir: join(input.cwd, ".pi", "steering"),
+    projectLayerEnabled: !projectLayerOff && input.isTrusted !== false,
+    projectLayerOff,
+  };
 }
 
 /**
@@ -351,7 +406,24 @@ export async function loadConfigs(
   // Realpaths of the config files already imported in this call —
   // shared by both layers so the second one cannot double-load a file.
   const loadedConfigFiles = new Set<string>();
-  if (opts?.projectLayerTrusted === false) {
+  const plan = resolveRuleLayers(
+    {
+      cwd,
+      ...(opts?.projectLayerTrusted !== undefined
+        ? { isTrusted: opts.projectLayerTrusted }
+        : {}),
+    },
+    {
+      ...(opts?.agentDir !== undefined ? { agentDir: opts.agentDir } : {}),
+      ...(opts?.projectLayer !== undefined
+        ? { projectLayer: opts.projectLayer }
+        : {}),
+    },
+  );
+  if (plan.projectLayerOff) {
+    // Mode "off": the project layer is never probed, read or diagnosed
+    // (slice v1: the rules come from the root layer only).
+  } else if (!plan.projectLayerEnabled) {
     // Gate: nothing of the project layer is inspected beyond the
     // candidate probe — no stray scan, no coexistence diagnostic,
     // no import. The coexistence diagnostic is intentionally NOT
@@ -375,7 +447,7 @@ export async function loadConfigs(
     );
   }
   await loadLayer(
-    resolveAgentDir(),
+    plan.globalDir,
     "steering",
     layers,
     diagnostics,

@@ -69,6 +69,13 @@ export interface SteeringEngineOptions {
   agentDir?: string;
   /** `"trust"` (default) or `"off"` (slice v1: root layer only). */
   projectLayer?: LoadConfigsOptions["projectLayer"];
+  /**
+   * Which machine the rules are for: `"laptop"` (default) or `"slice"`.
+   * A slice carries only the rules marked `where: "slice"` or
+   * `"both"`; see `RuleTarget`. The filter runs per layer before the
+   * merge, so a dropped rule cannot shadow a kept one.
+   */
+  target?: LoadConfigsOptions["target"];
   /** Test-only seam for injecting a build failure (mirrors the old deps seam). */
   build?: typeof buildSessionRuntime;
 }
@@ -143,6 +150,7 @@ export async function createSteeringEngine(
         ...(opts.projectLayer !== undefined
           ? { projectLayer: opts.projectLayer }
           : {}),
+        ...(opts.target !== undefined ? { target: opts.target } : {}),
       },
       logger,
     );

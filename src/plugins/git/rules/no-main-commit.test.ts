@@ -1037,7 +1037,7 @@ describe("rules: a git call with no subcommand changes nothing", () => {
     }
   });
 
-  it("allows them on a feature branch without reading a branch at all", async () => {
+  it("allows them on a feature branch too", async () => {
     for (const command of PROBES) {
       const { evaluator, host } = buildWithBranch("feat-login");
       const result = await evaluator.evaluate(
@@ -1046,8 +1046,10 @@ describe("rules: a git call with no subcommand changes nothing", () => {
         0,
       );
       assert.equal(result, undefined, command);
-      // Nothing to judge: the call must not even ask git for a branch. A read
-      // that can fail is a read that can turn into a refusal.
+      // These rules never ask for the branch (`subcommand: "commit"` already
+      // fails), so a no-subcommand call costs them no git read. The branch
+      // LEAF still answers its own question when something asks — see
+      // src/plugins/git/no-subcommand-matrix.test.ts.
       assert.deepEqual(host.execCalls, [], `${command} asked git something`);
     }
   });

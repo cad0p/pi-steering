@@ -29,6 +29,7 @@
 import type { PositionPolicy, SubcommandRun, Word } from "@cad0p/unbash-walker";
 import {
   DEFAULT_POSITION_POLICIES,
+  isStaticallyResolvable,
   locateSubcommandRun,
 } from "@cad0p/unbash-walker";
 import type { ResolvedArity } from "../arity.ts";
@@ -812,17 +813,120 @@ function projectSubcommandWords(args: readonly PredicateWord[]): Word[] {
   });
 }
 
+/** Spellings no descriptor declares: shared frozen empty set (never per-call). */
+const EMPTY_SPELLINGS: ReadonlySet<string> = new Set<string>();
+
+/** Spellings a descriptor DECLARES, memoised per descriptor object. */
+const declaredSpellingCache = new WeakMap<object, ReadonlySet<string>>();
+
+/**
+ * Every spelling a descriptor tabulates (both aliases of every flag
+ * entry). Used by {@link subcommandSlot} to tell a flag the argv facts
+ * KNOW from a flag nobody declared — the difference between "this word
+ * cannot be an operand" and "this word may be an operand a flag
+ * consumed".
+ */
+function declaredSpellings(
+  descriptor: CLIDescriptor | undefined,
+): ReadonlySet<string> {
+  if (descriptor === undefined) return EMPTY_SPELLINGS;
+  const cached = declaredSpellingCache.get(descriptor);
+  if (cached !== undefined) return cached;
+  const spellings = new Set<string>();
+  // A descriptor whose flags field is not a table is an author bug the arity
+  // resolution already WARNs about: declare nothing here rather than iterate
+  // the characters of a string.
+  const table = descriptor.flags;
+  if (table !== undefined && typeof table === "object") {
+    for (const entry of Object.values(table)) {
+      for (const alias of entry?.aliases ?? []) {
+        if (typeof alias === "string") spellings.add(alias);
+      }
+    }
+  }
+  declaredSpellingCache.set(descriptor, spellings);
+  return spellings;
+}
+
+type SubcommandSlot = "none" | "certain" | "uncertain";
+
+/**
+ * What the words before the subcommand slot say about whether there IS one.
+ *
+ * - `none`      every word is a flag, or a DECLARED flag's value: no operand
+ *                is left, so this call runs NO subcommand (`git --version`,
+ *                `git --help`, bare `git`, `git --exec-path`, `git --no-pager`).
+ * - `certain`   an operand exists and every flag in front of it is DECLARED,
+ *                so the walker's reading of the slot is the truth.
+ * - `uncertain` an operand exists but an UNDECLARED flag sits in front of it: a
+ *                flag nobody tabulated may consume that word as its value
+ *                (`git --attr-source HEAD commit`), so "no subcommand named
+ *                commit" cannot be proven either way.
+ *
+ * `--` ends the flags: what follows is operands, so the slot is the next word.
+ */
+function subcommandSlot(
+  args: readonly PredicateWord[],
+  valueConsuming: ReadonlySet<string>,
+  declared: ReadonlySet<string>,
+): SubcommandSlot {
+  let uncertain = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const text = scanWordText(args[i] as Word);
+    if (text === "--") {
+      if (i + 1 >= args.length) return "none";
+      return uncertain ? "uncertain" : "certain";
+    }
+    if (!text.startsWith("-") || text === "-") {
+      return uncertain ? "uncertain" : "certain";
+    }
+    if (valueConsuming.has(text)) {
+      i += 1;
+      continue;
+    }
+    const base =
+      text.startsWith("--") && text.includes("=")
+        ? text.slice(0, text.indexOf("="))
+        : text;
+    if (declared.has(text) || declared.has(base)) continue;
+    uncertain = true;
+  }
+  return "none";
+}
+
+/**
+ * True when the walker resolved this operand statically — a plain word, a
+ * quoted literal, or an expansion the engine already resolved (an env-prefix
+ * assignment). An unresolved expansion is NOT a subcommand the engine can
+ * name, so a leaf that names one must not decide this call.
+ */
+function wordIsResolved(word: Word | undefined): boolean {
+  if (word === undefined) return false;
+  const w = word as { value?: unknown; text?: unknown; rawText?: unknown };
+  const value = w.value ?? w.text;
+  if (typeof value !== "string") return false;
+  if (isStaticallyResolvable(word)) return true;
+  return (
+    typeof w.rawText === "string" && w.text !== w.rawText && value !== w.rawText
+  );
+}
+
 /**
  * Built-in `when.subcommand` predicate. Extracts the subcommand run
  * via the walker's `locateSubcommandRun` (args projected through
  * {@link projectSubcommandWords}) over `ctx.input.args` and matches it
  * against the declared pattern(s). Returns a trinary
- * {@link PredicateVerdict}: `true` / `false` for definite
- * match/mismatch, `"unknown"` when extraction yields `null`
- * (all-flags invocation, trailing consuming flag, after-only invalid
- * shape like `go -v build`, assignment-only/nameless, non-bash tools
- * with no `args`) — the caller projects via `onUnknown:` (default
- * `"block"` = fail-CLOSED) exactly like {@link evaluateCwd}.
+ * {@link PredicateVerdict}, and since 2026-12-22 `"unknown"` means ONE
+ * thing: a word in the subcommand slot could not be READ — either an
+ * undeclared flag in front of it may have consumed it as a value (see
+ * {@link subcommandSlot}) or the operand itself is not statically
+ * resolvable (see {@link wordIsResolved}). `false` covers both "the
+ * extracted run does not match" AND "this call has no subcommand at
+ * all": every word is a flag or a declared flag's value (`git --version`,
+ * `git --help`, bare `git`), so a leaf naming a subcommand is decisively
+ * not about this call. The caller projects `"unknown"` via `onUnknown:`
+ * (default `"block"` = fail-CLOSED) exactly like {@link evaluateCwd}; no
+ * fourth public verdict was added (main's ruling).
  *
  * Malformed leaves (empty array, empty `anyOf`, non-`string|RegExp`
  * members, non-sequence `anyOf` members, missing `anyOf`, the deleted
@@ -888,16 +992,30 @@ function evaluateSubcommand(
   // wraps ONLY the `locateSubcommandRun` calls, so a walker `TypeError`
   // must never escape — extraction failure skips + warns (S1).
   const projected = projectSubcommandWords(args);
+  // Two leaf truths before the run is even extracted (2026-12-22): is there
+  // a subcommand slot at all, and if so can its word be read? A call with no
+  // operand left after the flags runs no subcommand, so a leaf naming one is
+  // decisively not about it; an operand an UNDECLARED flag may have eaten
+  // cannot be named, so the leaf declines to decide.
+  const slot = subcommandSlot(
+    args,
+    resolved.valueConsumingFlags,
+    declaredSpellings(descriptors?.[basename ?? ""]),
+  );
+  if (slot === "none") return false;
+  if (slot === "uncertain") return "unknown";
   // OR over members; extraction width is per-member (the walker's
   // `depth` option is the member length — length IS the width,
   // inferred). A member matches iff extraction yields a full run of
   // exactly its width and every position matches (bare strings EXACT
-  // equality, RegExp tested against the word). A `null` extraction on
-  // any member (all-flags invocation, trailing consuming flag,
-  // after-only invalid shape, assignment-only/nameless) with no
-  // member matched surfaces `"unknown"` → the caller's `onUnknown:`
-  // policy (default `"block"` = fail-CLOSED) — the single-member
-  // case reproduces the old null → unknown contract exactly.
+  // equality, RegExp tested against the word).
+  //
+  // `null` with no member matched is `"unknown"`, but only for the shapes
+  // the slot scan above could not decide already: with an operand present and
+  // every flag in front of it declared, a `null` here is the walker's own
+  // position policy refusing the shape (after-only spellings like
+  // `go -v build`), which is still a subcommand nobody can name. The caller's
+  // `onUnknown:` (default `"block"` = fail-CLOSED) projects it.
   let sawNull = false;
   for (const member of members) {
     const width = member.length;
@@ -923,6 +1041,9 @@ function evaluateSubcommand(
       sawNull = true;
       continue;
     }
+    // The extracted word must be one the engine could actually read: an
+    // unresolved expansion is not a subcommand we can name.
+    if (!wordIsResolved(run.words[0])) return "unknown";
     const words = run.words.map(scanWordText);
     // Positional sequence: the walker caps at the width, so require
     // a full run (`aws s3` does NOT match `["s3", "ls"]`).

@@ -226,7 +226,9 @@ function resolvedOperand(word: PredicateWord | undefined): string | null {
  * locateSubcommandRun owns the boundary scan and consumes git's global
  * value-taking flags, so a value such as the path after `--git-dir` cannot
  * hide a later `-C`. Only globals BEFORE the subcommand count: a `-C` after it
- * belongs to the subcommand, not to cwd selection.
+ * belongs to the subcommand, not to cwd selection. A call with NO subcommand
+ * run has no such boundary — every word is a global — so the whole argv is
+ * scanned (2026-12-22, main's ruling).
  */
 function selectionOf(args: readonly PredicateWord[]): GitSelection | null {
   let subcommand: SubcommandRun | null;
@@ -238,17 +240,31 @@ function selectionOf(args: readonly PredicateWord[]): GitSelection | null {
   } catch {
     return null;
   }
-  // NO SUBCOMMAND RUN AT ALL (2026-12-22 review-3, finding 1): an all-flags
-  // call — `git --version`, `git --help`, bare `git`, `git --exec-path`,
-  // `git --no-pager` — carries no operand, so it runs nothing and can change
-  // no branch. It is NOT "a repository I could not read": the base 95af66c
-  // allowed every one of these, and answering "unknown" here (which a
-  // branch-gated rule projects as a block) refused them on every branch.
-  if (subcommand === null) return { kind: "none" };
+  // NO SUBCOMMAND RUN: `git --version`, `git --help`, bare `git`,
+  // `git --exec-path`, `git --no-pager`. The call changes no branch, but
+  // "which branch is this repository on" still has a TRUE answer, so the
+  // branch leaf reads it (cwd, -C, --git-dir) like any other call's. The leaf
+  // that answers "there is no subcommand here" is the SUBCOMMAND leaf, not
+  // this one: a "nothing to judge" state here would be a fourth verdict no
+  // author could negate (main's ruling, 2026-12-22).
+  return scanSelectors(
+    args,
+    subcommand === null ? args.length : subcommand.start,
+  );
+}
 
+/**
+ * The selectors among the words before the subcommand slot — the whole argv
+ * when the call runs no subcommand. `null` when the scan itself failed (a word
+ * whose token cannot be read at all).
+ */
+function scanSelectors(
+  args: readonly PredicateWord[],
+  end: number,
+): GitSelection | null {
   const selectors: GitSelector[] = [];
   let workTree = false;
-  for (let i = 0; i < subcommand.start; ) {
+  for (let i = 0; i < end; ) {
     const word = args[i];
     const token = word?.value ?? word?.text;
     if (typeof token !== "string") return null;
@@ -286,25 +302,14 @@ function selectionOf(args: readonly PredicateWord[]): GitSelection | null {
 
     i += GIT_GLOBAL_VALUE_FLAG_SET.has(token) ? 2 : 1;
   }
-  return { kind: "flags", selectors, workTree };
+  return { selectors, workTree };
 }
 
 /**
- * What the pre-subcommand scan found: the flags that select a repository, no
- * subcommand at all (nothing to judge), or `null` when the scan itself failed.
+ * What the scan found: the flags that select a repository (possibly none), or
+ * `null` when the scan itself failed.
  */
-type GitSelection =
-  | { kind: "none" }
-  | { kind: "flags"; selectors: GitSelector[]; workTree: boolean };
-
-/**
- * The answer for a command that runs no git subcommand: it names no branch.
- *
- * NOT `null` (which means "a repository I could not read"), because the two
- * need opposite verdicts: an unreadable repository is refused, and a call that
- * runs nothing is allowed — on every branch, main included.
- */
-const NO_SUBCOMMAND = "no-subcommand";
+type GitSelection = { selectors: GitSelector[]; workTree: boolean };
 
 /**
  * The selectors a `-C`/`--git-dir` replay may use: an unreadable target makes
@@ -444,13 +449,14 @@ function anchoredCwd(selectors: readonly GitSelector[]): string | null {
  * Wrapper-expanded refs the walker never visited may retain the session cwd;
  * this code does not claim to follow a static `-C` inside a wrapper payload.
  *
- * A command with no subcommand run returns {@link NO_SUBCOMMAND}, which the
- * handler answers with `false` rather than `"unknown"` — see the `branch`
- * JSDoc's step 0.
+ * A command that runs no subcommand has no boundary to scan against, so its
+ * whole argv is read for selectors and answered like any other call's: what
+ * the SUBCOMMAND leaf reports about such a call is that leaf's business (see
+ * the `branch` JSDoc's step 0).
  */
 async function effectiveGitRepository(
   ctx: PredicateContext,
-): Promise<GitRepository | typeof NO_SUBCOMMAND | null> {
+): Promise<GitRepository | null> {
   const args = ctx.input.args;
 
   // A command that is not git carries none of git's flags. It is judged in the
@@ -469,7 +475,6 @@ async function effectiveGitRepository(
 
   const selection = selectionOf(args);
   if (selection === null) return null;
-  if (selection.kind === "none") return NO_SUBCOMMAND;
   const { selectors, workTree } = selection;
 
   if (selectors.length === 0 && !workTree) {
@@ -554,11 +559,12 @@ async function sessionGitDir(ctx: PredicateContext): Promise<string | null> {
  *
  * Resolution order:
  *   0. NO SUBCOMMAND AT ALL (`git --version`, `git --help`, bare `git`,
- *      `git --exec-path`, `git --no-pager`) answers `false`: the call names no
- *      branch, so a branch-gated rule does not fire on it — on every branch,
- *      main included. That is not `"unknown"`, which means "there IS a
- *      subcommand and its repository cannot be read" and BLOCKS (2026-12-22
- *      review-3, finding 1: the PR had them the other way round).
+ *      `git --exec-path`, `git --no-pager`): the call still runs IN a
+ *      repository, so the repository is resolved from cwd, `-C` and
+ *      `--git-dir` exactly as for any other call and the branch is READ. A
+ *      "nothing to judge" answer here would be a verdict of its own that no
+ *      author could negate; the SUBCOMMAND leaf is the one that answers "this
+ *      call names no subcommand" (2026-12-22, main's ruling).
  *   1. `ctx.walkerState.branch` - set by the branch tracker when the current
  *       bash chain contains `git checkout` / `git switch`. It describes the
  *       repository the checkout ran in, which is the SESSION's, so it may be
@@ -578,9 +584,9 @@ async function sessionGitDir(ctx: PredicateContext): Promise<string | null> {
  *
  * A read that cannot answer is `"unknown"`, never a guess: the rule body's
  * default `onUnknown` is `"block"` (fail-closed), so a branch-gated rule still
- * fires when the branch is unknown. The ONE exception is step 0 above, and it
- * is not a guess: an all-flags call runs no git command, so there is nothing
- * for a branch to decide.
+ * fires when the branch is unknown. There is no exception: a call with no
+ * subcommand is read like any other, because which branch its repository is on
+ * is a fact — and only the rule author's `when:` decides whether it matters.
  */
 export const branch: PredicateHandler = async (value, ctx) => {
   const arg = unwrapPatternArg(value);
@@ -591,11 +597,6 @@ export const branch: PredicateHandler = async (value, ctx) => {
   // exemptions / not: clauses from reading an unknown target as a branch.
   const repository = await effectiveGitRepository(ctx);
   if (repository === null) return "unknown";
-  // NO SUBCOMMAND RUNS: the call names no branch, so a branch-gated rule does
-  // not fire on it (`git --version` is allowed on main as it was at the base,
-  // and on a feature branch). Answering `false` — not "unknown" — is the whole
-  // point: the two are opposite verdicts, and the unknown one BLOCKS.
-  if (repository === NO_SUBCOMMAND) return false;
 
   const fromWalker = walkerString(ctx, "branch", NO_CHECKOUT_IN_CHAIN);
 

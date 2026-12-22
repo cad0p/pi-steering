@@ -290,21 +290,26 @@ describe("argv leaves: subcommand extraction parity", () => {
     );
   });
 
-  it("all-flags invocation (git --version) → unknown → fires", async () => {
+  // 2026-12-22 (main's ruling): "no subcommand" is NO MATCH, not unknown. A
+  // call with no operand left runs no subcommand, so a leaf naming one is
+  // decisively not about it. Unknown is reserved for a word the leaf cannot
+  // read — an unreadable operand, or an undeclared flag that may have eaten
+  // it.
+  it("all-flags invocation (git --version) → no subcommand → does NOT fire", async () => {
     assert.equal(
       await fires({ subcommand: "push" }, [w("--version")], {
         descriptors: GIT_DESCRIPTORS,
       }),
-      true,
+      false,
     );
   });
 
-  it("trailing consuming flag (git -C) → unknown → fires", async () => {
+  it("trailing consuming flag (git -C) → no operand left → does NOT fire", async () => {
     assert.equal(
       await fires({ subcommand: "push" }, [w("-C")], {
         descriptors: GIT_DESCRIPTORS,
       }),
-      true,
+      false,
     );
   });
 
@@ -1604,7 +1609,7 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
     await expectAllows(h, { command: "gh -R x/y issue list" });
   });
 
-  it("explicit-strict { mycli: {} } → silent strict default", async () => {
+  it("explicit-strict { mycli: {} }: an UNDECLARED flag before the operand is unknown", async () => {
     const h = loadHarness({
       config: {
         plugins: [{ name: "mycli-facts", cliDescriptors: { mycli: {} } }],
@@ -1619,10 +1624,16 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
         ],
       },
     });
-    // Explicit strict, no table: `-C` consumes nothing, `/x` is the
-    // subcommand → mismatch → allow.
-    await expectAllows(h, { command: "mycli -C /x push" });
+    // Explicit strict, no table: nothing declares `-C`, so it may have
+    // consumed `/x` — which word is the subcommand cannot be PROVEN, and an
+    // unproven slot is unknown (2026-12-22), which the default `onUnknown`
+    // projects as a block.
+    await expectBlocks(h, { command: "mycli -C /x push" }, { rule: "no-sub" });
+    // A flag AFTER a certain operand changes nothing, and a bare operand still
+    // matches.
+    await expectBlocks(h, { command: "mycli push -C /x" }, { rule: "no-sub" });
     await expectBlocks(h, { command: "mycli push" }, { rule: "no-sub" });
+    await expectAllows(h, { command: "mycli --help" });
   });
 
   it("absent descriptor is refused at LOAD for subcommand, condition and not: shapes", async () => {
@@ -1773,8 +1784,11 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
         false,
         bad as never,
       );
-      // `-C` treated as non-consuming → `/x` is the subcommand → mismatch.
-      assert.equal(first, false);
+      // Nothing is declared (-C is not a known value-consuming flag), so the
+      // slot is uncertain → unknown → the "block" default projects it as a
+      // fire. What this case pins is the strict-empty arity plus the one-shot
+      // WARN, not the verdict.
+      assert.equal(first, true);
       assert.equal(warnings.length, 1);
       assert.match(warnings[0]!, /\[invalid-descriptor\]/);
       const second = await evaluateWhen(
@@ -1788,7 +1802,8 @@ describe("argv leaves: CLI descriptor auto-resolution (issue #106)", () => {
         false,
         bad as never,
       );
-      assert.equal(second, false);
+      // Second call: the same unknown, one WARN.
+      assert.equal(second, true);
       assert.equal(warnings.length, 1);
     } finally {
       console.warn = orig;

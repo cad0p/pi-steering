@@ -11,13 +11,18 @@
  * index for plugin authors.
  */
 
-import { isStaticallyResolvable } from "@cad0p/unbash-walker";
-import type { PredicateContext, PredicateHandler } from "../../../schema.ts";
+import { isAbsolute, join } from "node:path";
 import {
-  matchPattern,
-  unknownVerdict,
-  unwrapPatternArg,
-} from "../helpers/pattern-args.ts";
+  isStaticallyResolvable,
+  locateSubcommandRun,
+  type SubcommandRun,
+} from "@cad0p/unbash-walker";
+import type {
+  PredicateContext,
+  PredicateHandler,
+  PredicateWord,
+} from "../../../schema.ts";
+import { matchPattern, unwrapPatternArg } from "../helpers/pattern-args.ts";
 import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
 
 // ---------------------------------------------------------------------------
@@ -137,40 +142,178 @@ async function tryExec(
 // branch
 // ---------------------------------------------------------------------------
 
-/**
- * Whether this git ref names an effective cwd that cannot be resolved.
- *
- * The walker threads a static `git -C <path>` into ctx.cwd, so branch queries
- * naturally follow that repository. Its cwd tracker intentionally keeps the
- * previous cwd when the `-C` operand is dynamic or missing, though. Falling
- * back to that branch would judge the wrong repository and could allow a
- * protected-branch commit on the unknown target. Treat only the pre-subcommand
- * git-global `-C` form as cwd; a later `-C` belongs to the subcommand.
- */
-function hasUnreadableGitCwd(ctx: PredicateContext): boolean {
-  if (ctx.input.basename !== "git") return false;
-  const args = ctx.input.args;
-  if (!Array.isArray(args)) return false;
+/** The git global flags that consume the following word before the subcommand. */
+const GIT_GLOBAL_VALUE_FLAGS = [
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+] as const;
+const GIT_GLOBAL_VALUE_FLAG_SET: ReadonlySet<string> = new Set(
+  GIT_GLOBAL_VALUE_FLAGS,
+);
 
-  for (let i = 0; i < args.length; i++) {
+const GIT_DIRECTORY_FLAGS = new Set(["--git-dir", "--work-tree"]);
+
+/**
+ * The value the evaluator has already resolved for a git cwd operand, or null
+ * when the token is still dynamic. Prefer Word.value (the runtime value) over
+ * the raw AST: an environment-resolved `"$TARGET"` is a real path even though
+ * isStaticallyResolvable sees an expansion. Unresolved expansions remain
+ * unknown.
+ */
+function resolvedGitCwdTarget(word: PredicateWord | undefined): string | null {
+  if (word === undefined) return null;
+  const value = word.value ?? word.text;
+  if (typeof value !== "string") return null;
+  if (isStaticallyResolvable(word)) return value;
+
+  const wasResolved =
+    typeof word.text === "string" &&
+    word.text !== word.rawText &&
+    value !== word.rawText;
+  return wasResolved ? value : null;
+}
+
+interface GitCwdResolution {
+  /** The cwd in which a fresh branch read must run. */
+  cwd: string;
+  /** True when a global -C / git-dir / work-tree selected the repository. */
+  explicit: boolean;
+}
+
+/**
+ * Effective cwd for the branch read, or null if a git global target cannot be
+ * resolved.
+ *
+ * locateSubcommandRun owns the boundary scan and consumes git's global
+ * value-taking flags, so a value such as the path after `--git-dir` cannot
+ * hide a later `-C`. The walker already folds statically-resolved -C and
+ * attached --git-dir/--work-tree values into ctx.cwd. We rebuild cwd when a
+ * dynamic -C is followed by a later absolute -C: the later absolute path
+ * recovers from the unknown prefix, and relative -C / git-directory values
+ * are then replayed from that known cwd.
+ *
+ * Wrapper-expanded refs the walker never visited may retain the session cwd;
+ * this code does not claim to follow a static -C inside a wrapper payload. A
+ * -C after the subcommand is subcommand-owned, not a global cwd change.
+ */
+function effectiveGitCwd(ctx: PredicateContext): GitCwdResolution | null {
+  const args = ctx.input.args;
+  if (ctx.input.basename !== "git" || !Array.isArray(args)) return null;
+
+  let subcommand: SubcommandRun | null;
+  try {
+    subcommand = locateSubcommandRun(args, {
+      positionPolicy: "globals-before-only",
+      depth: 1,
+      valueConsumingFlags: GIT_GLOBAL_VALUE_FLAGS,
+    });
+  } catch {
+    return null;
+  }
+  if (subcommand === null) return null;
+
+  let explicit = false;
+  let unreadableCwd = false;
+  let recoveredCwd: string | undefined;
+  const directoryTargets: Array<string | null> = [];
+  let hasAttachedDirectoryFlag = false;
+  let hasSeparateDirectoryFlag = false;
+
+  for (let i = 0; i < subcommand.start; ) {
     const word = args[i];
-    const token = word?.value ?? word?.text ?? "";
-    if (token === "--") return false;
-    if (!token.startsWith("-")) return false;
+    const token = word?.value ?? word?.text;
+    if (typeof token !== "string") return null;
 
     if (token === "-C") {
-      const target = args[i + 1];
-      if (!isStaticallyResolvable(target)) return true;
+      explicit = true;
+      const target = resolvedGitCwdTarget(args[i + 1]);
+      if (target === null) {
+        unreadableCwd = true;
+        recoveredCwd = undefined;
+      } else if (target !== "") {
+        if (isAbsolute(target)) {
+          // A later absolute -C does not depend on an earlier unresolved cwd.
+          unreadableCwd = false;
+          recoveredCwd = target;
+        } else if (recoveredCwd !== undefined) {
+          recoveredCwd = join(recoveredCwd, target);
+        }
+      }
+      i += 2;
+      continue;
+    }
+
+    if (GIT_DIRECTORY_FLAGS.has(token)) {
+      explicit = true;
+      const target = resolvedGitCwdTarget(args[i + 1]);
+      directoryTargets.push(target);
+      hasSeparateDirectoryFlag = true;
+      i += 2;
+      continue;
+    }
+
+    let attachedDirectoryTarget: string | undefined;
+    if (token.startsWith("--git-dir=")) {
+      attachedDirectoryTarget = token.slice("--git-dir=".length);
+      hasAttachedDirectoryFlag = true;
+    } else if (token.startsWith("--work-tree=")) {
+      attachedDirectoryTarget = token.slice("--work-tree=".length);
+      hasAttachedDirectoryFlag = true;
+    }
+    if (attachedDirectoryTarget !== undefined) {
+      explicit = true;
+      // Use the resolved token, not just its raw suffix; the complete flag
+      // word may carry an env expansion that the walker resolved statically.
+      const resolved = resolvedGitCwdTarget(word);
+      if (resolved === null) {
+        directoryTargets.push(null);
+      } else {
+        const equals = resolved.indexOf("=");
+        directoryTargets.push(equals < 0 ? "" : resolved.slice(equals + 1));
+      }
       i += 1;
       continue;
     }
 
-    // git -c KEY=VALUE is the other pre-subcommand option that consumes a word.
-    if (token === "-c") {
+    if (GIT_GLOBAL_VALUE_FLAG_SET.has(token)) {
+      i += 2;
+    } else {
       i += 1;
     }
   }
-  return false;
+
+  if (unreadableCwd) return null;
+
+  if (recoveredCwd !== undefined) {
+    for (const target of directoryTargets) {
+      if (target === null) return null;
+      if (target === "") continue;
+      recoveredCwd = isAbsolute(target) ? target : join(recoveredCwd, target);
+    }
+    return { cwd: recoveredCwd, explicit };
+  }
+
+  // The walker handles attached git-dir/work-tree values, but not their
+  // separate-value spelling. In that spelling ctx.cwd is the effective -C
+  // cwd; replay the paths there so Git resolves them against that cwd. A mixed
+  // attached/separate spelling is ambiguous after the walk's normalization,
+  // so refuse it rather than guess a repository.
+  if (hasSeparateDirectoryFlag) {
+    if (hasAttachedDirectoryFlag || ctx.cwd === "unknown") return null;
+    let cwd = ctx.cwd;
+    for (const target of directoryTargets) {
+      if (target === null) return null;
+      if (target === "") continue;
+      cwd = isAbsolute(target) ? target : join(cwd, target);
+    }
+    return { cwd, explicit };
+  }
+
+  return { cwd: ctx.cwd, explicit };
 }
 
 /**
@@ -215,25 +358,31 @@ export const branch: PredicateHandler = async (value, ctx) => {
   const arg = unwrapPatternArg(value);
   if (arg === null) return false;
 
-  // The cwd tracker cannot advance an unresolved -C target. Do not query
-  // ctx.cwd (which is only the prior repo) and mistake its branch for the
-  // target's; apply this predicate's onUnknown posture instead.
-  if (hasUnreadableGitCwd(ctx)) return unknownVerdict(arg.onUnknown);
+  // Do not query the session / prefix repository when a final -C or git
+  // directory target is unreadable. Return the evaluator's trinary sentinel;
+  // it projects onUnknown in rule mode and keeps exemptions / not: clauses
+  // from treating an unknown target as a definite branch match.
+  const cwd = effectiveGitCwd(ctx);
+  if (cwd === null) return "unknown";
 
-  // 1. Walker state (tracker-resolved mid-command).
+  // 1. Walker state (tracker-resolved mid-command). It is only for the
+  // session repo; an explicit -C / git directory selects another repo,
+  // whose branch must be read from disk even if an earlier checkout in
+  // the chain updated the session repo's tracker state.
   const fromWalker = walkerString(ctx, "branch", NO_CHECKOUT_IN_CHAIN);
-  if (fromWalker.kind === "value") {
+  if (!cwd.explicit && fromWalker.kind === "value") {
     return arg.patterns.some((p) => matchPattern(p, fromWalker.value));
   }
-  if (fromWalker.kind === "unknown") {
+  if (!cwd.explicit && fromWalker.kind === "unknown") {
     // Dynamic in-chain checkout. Exec would return the PRE-checkout
-    // branch, which is the case the walker exists to catch. Apply
-    // the predicate's `onUnknown` policy instead of falling through.
-    return unknownVerdict(arg.onUnknown);
+    // branch, which is the case the walker exists to catch. Let the
+    // evaluator project this unknown for the surrounding clause.
+    return "unknown";
   }
 
-  // 2. Shell out (tracker saw no in-chain checkout).
-  const out = await tryExec(ctx, "git", ["branch", "--show-current"], ctx.cwd);
-  if (out === null || out.length === 0) return unknownVerdict(arg.onUnknown);
+  // 2. Shell out (tracker saw no in-chain checkout, or this ref explicitly
+  // selected a repository with -C / --git-dir / --work-tree).
+  const out = await tryExec(ctx, "git", ["branch", "--show-current"], cwd.cwd);
+  if (out === null || out.length === 0) return "unknown";
   return arg.patterns.some((p) => matchPattern(p, out));
 };

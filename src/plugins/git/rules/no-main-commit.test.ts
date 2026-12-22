@@ -57,7 +57,10 @@ function bashEvent(command: string): BashToolCallEvent {
  * in `./no-main-commit-github.test.ts` — it parameterizes the origin
  * URL.
  */
-function buildWithBranch(branchName: string) {
+function buildWithBranch(
+  branchName: string,
+  config: Parameters<typeof buildEvaluator>[0] = {},
+) {
   const host = makeTrackedHost({
     exec: async (cmd, args): Promise<PiExecResult> => {
       if (
@@ -75,8 +78,42 @@ function buildWithBranch(branchName: string) {
       return { stdout: "", stderr: "", code: 1, killed: false };
     },
   });
-  const resolved = resolvePlugins([gitPlugin], {});
-  const evaluator = buildEvaluator({}, resolved, host);
+  const resolved = resolvePlugins([gitPlugin], {}, ["cwd"]);
+  const evaluator = buildEvaluator(config, resolved, host);
+  return { evaluator, host };
+}
+
+function buildWithBranches(
+  branchAt: ReadonlyMap<string, string>,
+  config: Parameters<typeof buildEvaluator>[0] = {},
+) {
+  const host = makeTrackedHost({
+    exec: async (cmd, args, cwd): Promise<PiExecResult> => {
+      if (
+        cmd === "git" &&
+        args[0] === "branch" &&
+        args[1] === "--show-current"
+      ) {
+        const branchName = branchAt.get(cwd ?? "");
+        return branchName === undefined
+          ? {
+              stdout: "",
+              stderr: "not a repository",
+              code: 128,
+              killed: false,
+            }
+          : {
+              stdout: branchName === "" ? "" : `${branchName}\n`,
+              stderr: "",
+              code: 0,
+              killed: false,
+            };
+      }
+      return { stdout: "", stderr: "unavailable", code: 1, killed: false };
+    },
+  });
+  const resolved = resolvePlugins([gitPlugin], {}, ["cwd"]);
+  const evaluator = buildEvaluator(config, resolved, host);
   return { evaluator, host };
 }
 
@@ -186,7 +223,11 @@ describe("rules: no-main-commit shape", () => {
         return { stdout: "", stderr: "unavailable", code: 1, killed: false };
       },
     });
-    const evaluator = buildEvaluator({}, resolvePlugins([gitPlugin], {}), host);
+    const evaluator = buildEvaluator(
+      {},
+      resolvePlugins([gitPlugin], {}, ["cwd"]),
+      host,
+    );
     const evaluate = (cwd: string, command: string) =>
       evaluator.evaluate(bashEvent(command), makeCtx(cwd), 0);
 
@@ -235,6 +276,213 @@ describe("rules: no-main-commit shape", () => {
     );
   });
 
+  it("folds repeated -C targets in order; a later absolute target resets the cwd", async () => {
+    const branchAt = new Map([
+      ["/session/main", "main"],
+      ["/session/main/a/b", "feat-login"],
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+      ["/target/feature", "feat-login"],
+    ]);
+    const { evaluator } = buildWithBranches(branchAt);
+    const evaluate = (cwd: string, command: string) =>
+      evaluator.evaluate(bashEvent(command), makeCtx(cwd), 0);
+
+    // Relative targets extend the previous -C target left-to-right.
+    assert.equal(
+      await evaluate("/session/main", "git -C a -C b commit -m 'x'"),
+      undefined,
+    );
+
+    // Relative then absolute: the last absolute target replaces the path.
+    assert.equal(
+      await evaluate(
+        "/session/feature",
+        "git -C nested -C /target/feature commit -m 'x'",
+      ),
+      undefined,
+    );
+
+    // A final absolute -C resets an earlier dynamic target; the final target is
+    // a feature branch, even though the session and the first target are main.
+    assert.equal(
+      await evaluate(
+        "/session/main",
+        "git -C $TARGET -C /target/feature commit -m 'x'",
+      ),
+      undefined,
+    );
+
+    // Two literal absolute targets: the last one decides, not the first.
+    assert.equal(
+      await evaluate(
+        "/session/main",
+        "git -C /target/main -C /target/feature commit -m 'x'",
+      ),
+      undefined,
+    );
+    const protectedFinalTarget = await evaluate(
+      "/session/feature",
+      "git -C /target/feature -C /target/main commit -m 'x'",
+    );
+    assert.ok(protectedFinalTarget && protectedFinalTarget.block === true);
+  });
+
+  it("keeps an absolute -C unknown when a later dynamic -C replaces it", async () => {
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/target/feature", "feat-login"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent("git -C /target/feature -C $TARGET commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(
+      result && result.block === true,
+      "a dynamic final -C is not proven to be a feature repository",
+    );
+    assert.equal(
+      host.execCalls.filter(
+        (call) =>
+          call.cmd === "git" &&
+          call.args[0] === "branch" &&
+          call.args[1] === "--show-current",
+      ).length,
+      0,
+      "do not query either the earlier target or the session repo",
+    );
+  });
+
+  it("reads an explicit -C target instead of a prior checkout's session branch", async () => {
+    const branchAt = new Map([
+      ["/target/feature", "feat-login"],
+      ["/target/main", "main"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+
+    // Checkout updates the session repo's tracker. The following explicit
+    // target is a separate repository and its on-disk branch wins.
+    const featureTarget = await evaluator.evaluate(
+      bashEvent("git checkout main && git -C /target/feature commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(featureTarget, undefined);
+
+    const mainTarget = await evaluator.evaluate(
+      bashEvent("git checkout feature && git -C /target/main commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(mainTarget && mainTarget.block === true);
+
+    const branchQueries = host.execCalls.filter(
+      (call) =>
+        call.cmd === "git" &&
+        call.args[0] === "branch" &&
+        call.args[1] === "--show-current",
+    );
+    assert.deepEqual(
+      branchQueries.map((call) => call.cwd),
+      ["/target/feature", "/target/main"],
+    );
+  });
+
+  it("reads relative --git-dir and --work-tree from the effective -C cwd", async () => {
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/session/feature/a/b/.git", "main"],
+      ["/session/feature/a/tree", "main"],
+      ["/target/main/b/.git", "main"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+    const evaluate = (cwd: string, command: string) =>
+      evaluator.evaluate(bashEvent(command), makeCtx(cwd), 0);
+
+    // Relative directory options are resolved after -C; a read from the final
+    // effective path must inspect that repository, not the session branch.
+    const gitDir = await evaluate(
+      "/session/feature",
+      "git -C a --git-dir=b/.git commit -m 'x'",
+    );
+    assert.ok(gitDir && gitDir.block === true);
+    const workTree = await evaluate(
+      "/session/feature",
+      "git -C a --work-tree=tree commit -m 'x'",
+    );
+    assert.ok(workTree && workTree.block === true);
+
+    // If the walker stopped at an unreadable -C, a later absolute -C recovers
+    // the path; replay the relative git-dir against that recovered cwd.
+    const recovered = await evaluate(
+      "/session/feature",
+      "git -C $TARGET -C /target/main --git-dir=b/.git commit -m 'x'",
+    );
+    assert.ok(recovered && recovered.block === true);
+    const branchQueries = host.execCalls.filter(
+      (call) =>
+        call.cmd === "git" &&
+        call.args[0] === "branch" &&
+        call.args[1] === "--show-current",
+    );
+    assert.deepEqual(
+      branchQueries.map((call) => call.cwd),
+      [
+        "/session/feature/a/b/.git",
+        "/session/feature/a/tree",
+        "/target/main/b/.git",
+      ],
+      "relative git directory options are read from their effective -C target",
+    );
+  });
+
+  it("sees an unreadable -C after a value-taking global such as --git-dir", async () => {
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent("git --git-dir /target/main/.git -C $TARGET commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(
+      result && result.block === true,
+      `unknown -C after --git-dir must block; exec calls: ${JSON.stringify(host.execCalls)}`,
+    );
+    assert.equal(
+      host.execCalls.filter(
+        (call) =>
+          call.cmd === "git" &&
+          call.args[0] === "branch" &&
+          call.args[1] === "--show-current",
+      ).length,
+      0,
+      "do not ask the session repo when the target repo is unknown",
+    );
+  });
+
+  it("uses the value the walker already resolved for a variable -C target", async () => {
+    const branchAt = new Map([
+      ["/session/main", "main"],
+      ["/target/feature", "feat-login"],
+    ]);
+    const { evaluator } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent("TARGET=/target/feature && git -C \"$TARGET\" commit -m 'x'"),
+      makeCtx("/session/main"),
+      0,
+    );
+    assert.equal(
+      result,
+      undefined,
+      "a resolved feature target must not be refused just because its source used an expansion",
+    );
+  });
+
   it("ignores `# steering-override: no-main-commit` comment — rule is strict", async () => {
     // noOverride: true on the rule (issue #79) — an inline override
     // comment no longer suppresses the block. The command still
@@ -271,6 +519,75 @@ describe("rules: no-main-commit shape", () => {
 // dynamic clause is omitted — the static actionable tail still
 // guides the agent to a feature branch.
 // ---------------------------------------------------------------------------
+
+describe("rules: branch unknown projection in composed clauses", () => {
+  it("does not let an unknown -C target trigger a feature-only exemption", async () => {
+    const config = {
+      exemptions: [{ rule: "no-main-commit", when: { branch: /^feat-/ } }],
+    } as Parameters<typeof buildEvaluator>[0];
+    const { evaluator } = buildWithBranch("main", config);
+    const result = await evaluator.evaluate(
+      bashEvent("git -C $TARGET commit -m 'x'"),
+      makeCtx("/session/main"),
+      0,
+    );
+    assert.ok(
+      result && result.block === true,
+      "unknown target is not evidence that the branch is feature/*",
+    );
+  });
+
+  it("projects an unknown branch through not: using the block-level default", async () => {
+    const config = {
+      rules: [
+        {
+          name: "block-merge-unless-feature",
+          tool: "bash",
+          command: "git",
+          when: {
+            subcommand: "merge",
+            not: { branch: /^feat-/ },
+          },
+          reason: "merge target is not known to be a feature branch",
+        },
+      ],
+    } as Parameters<typeof buildEvaluator>[0];
+    const { evaluator } = buildWithBranch("main", config);
+    const result = await evaluator.evaluate(
+      bashEvent("git -C $TARGET merge origin/main"),
+      makeCtx("/session/main"),
+      0,
+    );
+    assert.ok(
+      result && result.block === true,
+      "unknown branch in not: must be projected fail-closed",
+    );
+  });
+
+  it("preserves an explicit onUnknown: allow on a rule branch leaf", async () => {
+    const config = {
+      rules: [
+        {
+          name: "block-known-main-merge",
+          tool: "bash",
+          command: "git",
+          when: {
+            subcommand: "merge",
+            branch: { pattern: /^main$/, onUnknown: "allow" },
+          },
+          reason: "known main branch",
+        },
+      ],
+    } as Parameters<typeof buildEvaluator>[0];
+    const { evaluator } = buildWithBranch("main", config);
+    const result = await evaluator.evaluate(
+      bashEvent("git -C $TARGET merge origin/main"),
+      makeCtx("/session/main"),
+      0,
+    );
+    assert.equal(result, undefined);
+  });
+});
 
 describe("rules: no-main-commit dynamic reason", () => {
   it("`git checkout main && git commit` - reason injects 'You are on main'", async () => {

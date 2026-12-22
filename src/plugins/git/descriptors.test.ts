@@ -63,9 +63,12 @@ function gitCommitHelp(): string | null {
 }
 
 describe("git seed oracles-lite (Fig → --help verdict)", () => {
-  it("seeded table shape: 17 globals + 8 subcommand-scoped (issue #117)", () => {
+  it("seeded table shape: 22 globals + 8 subcommand-scoped (issues #117, #171)", () => {
     const flags = GIT_CLI_DESCRIPTOR.flags as Record<string, unknown>;
-    assert.equal(Object.keys(flags).length, 25);
+    // 17 globals + 8 subcommand-scoped (#117), plus the five value-less globals
+    // #171 declared: --glob-pathspecs, --icase-pathspecs, --literal-pathspecs,
+    // --no-advice, --no-lazy-fetch.
+    assert.equal(Object.keys(flags).length, 30);
   });
 
   it("-C <path> (takesValue:true)", () => {

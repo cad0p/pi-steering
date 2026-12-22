@@ -167,6 +167,16 @@ export const DURABLE_TOOLS: Readonly<Record<string, ToolRow>> = {
   bash: { kind: "mutating", as: "bash", commandFrom: ["command"] },
   write: { kind: "mutating", as: "write" },
   edit: { kind: "mutating", as: "edit" },
+  // The subagents extension's Agent tool (bb-plugin-pc-agentd's step 5;
+  // answered 2026-12-22). It launches an agent that reads and writes, so
+  // it is MUTATING, and it may never be classified "unknown" and skipped
+  // while it is up: that would let a whole subagent run past every rail.
+  // What it hands over is a prompt plus a subagent target, not a command,
+  // so no rule in this engine can read it and v1 gives it no event: it is
+  // listed, logged once as uncovered, and refused while the rules are
+  // down. The CLI's `escalation-gate` rail (a rule over the prompt line) is
+  // a CLI-adapter rule and is not reachable through this adapter.
+  Agent: { kind: "mutating" },
   read: { kind: "read" },
   grep: { kind: "read" },
   find: { kind: "read" },

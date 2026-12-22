@@ -72,6 +72,14 @@ export const GIT_CLI_DESCRIPTOR = {
     paginate: { aliases: ["-p", "--paginate"], takesValue: false },
     noPager: { aliases: ["-P", "--no-pager"], takesValue: false },
     noReplaceObjects: { aliases: ["--no-replace-objects"], takesValue: false },
+    // The pathspec and advice globals (#171): value-less, and undeclared until
+    // 2026-12-22 an undeclared flag made the subcommand slot unreadable, which
+    // refused read-only calls such as `git --icase-pathspecs status`.
+    globPathspecs: { aliases: ["--glob-pathspecs"], takesValue: false },
+    icasePathspecs: { aliases: ["--icase-pathspecs"], takesValue: false },
+    literalPathspecs: { aliases: ["--literal-pathspecs"], takesValue: false },
+    noAdvice: { aliases: ["--no-advice"], takesValue: false },
+    noLazyFetch: { aliases: ["--no-lazy-fetch"], takesValue: false },
     noOptionalLocks: { aliases: ["--no-optional-locks"], takesValue: false },
     bare: { aliases: ["--bare"], takesValue: false },
     gitDir: { aliases: ["--git-dir"], takesValue: true },

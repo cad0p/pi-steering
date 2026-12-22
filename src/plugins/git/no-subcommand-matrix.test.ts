@@ -264,3 +264,71 @@ describe("the subcommand leaf: no subcommand is NO MATCH, uncertainty is unknown
     });
   }
 });
+
+/**
+ * The subcommand slot reads DECLARED spellings (#171). A global the descriptor
+ * knows cannot be the thief of an operand, and a value-taking short in its
+ * GLUED form (`-cuser.name=t`) carries its value inside the token. steer165-final
+ * measured this class on a protected branch at #170's head: `no-main-commit`
+ * refused all seven allow rows below on a READ-ONLY call. An UNDECLARED flag
+ * still makes the slot unreadable — that is the #168 row 6 row at the bottom,
+ * and it is why the table, not a wider rule, is where a missing global goes.
+ */
+describe("the subcommand slot: declared globals never steal the operand", () => {
+  /** "Refuse the subcommand named commit", with the default onUnknown (block). */
+  const COMMIT_ONLY = {
+    rules: [
+      {
+        name: "commit-only",
+        tool: "bash" as const,
+        command: "git" as const,
+        when: { subcommand: "commit" },
+        reason: "test: the subcommand named commit",
+      },
+    ],
+  } as unknown as SteeringConfig;
+
+  const ALLOWED = [
+    // The GLUED form of the DECLARED value-taking short -c.
+    "git -cuser.name=t status",
+    "git -ccore.pager=cat log -1",
+    // git's own value-less globals, undeclared until #171.
+    "git --glob-pathspecs status",
+    "git --literal-pathspecs add -A",
+    "git --icase-pathspecs status",
+    "git --no-advice status",
+    "git --no-lazy-fetch status",
+    // Controls: declared before #171 too, and allowed before it too.
+    "git -c user.name=t status",
+    "git --no-optional-locks status",
+  ];
+
+  for (const command of ALLOWED) {
+    it(`${command} -> allow on both branches`, async () => {
+      for (const branch of ["main", "feat-login"] as const) {
+        assert.equal(
+          await verdict(branch, COMMIT_ONLY, command),
+          "allow",
+          `${command} on ${branch}`,
+        );
+      }
+    });
+  }
+
+  it("keeps an UNDECLARED flag's value unreadable (#168 row 6 stays refused)", async () => {
+    // --attr-source is NOT declared: it may have consumed HEAD, so the slot
+    // cannot be proven and the leaf answers unknown -> block. This row is what
+    // forbids the lazy fix of treating every undeclared flag as boolean.
+    for (const branch of ["main", "feat-login"] as const) {
+      assert.equal(
+        await verdict(
+          branch,
+          COMMIT_ONLY,
+          "git --attr-source HEAD commit -m x",
+        ),
+        "block",
+        branch,
+      );
+    }
+  });
+});

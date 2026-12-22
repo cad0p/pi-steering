@@ -868,6 +868,7 @@ type SubcommandSlot = "none" | "certain" | "uncertain";
 function subcommandSlot(
   args: readonly PredicateWord[],
   valueConsuming: ReadonlySet<string>,
+  gluedShorts: ReadonlySet<string>,
   declared: ReadonlySet<string>,
 ): SubcommandSlot {
   let uncertain = false;
@@ -882,6 +883,16 @@ function subcommandSlot(
     }
     if (valueConsuming.has(text)) {
       i += 1;
+      continue;
+    }
+    // The GLUED form of a DECLARED value-taking short, `-cuser.name=t`: the
+    // value rides in the same token, so nothing is stolen from the slot
+    // (2026-12-22, #171: the arity already carries these in `gluedShorts`).
+    if (
+      text.length > 2 &&
+      !text.startsWith("--") &&
+      gluedShorts.has(text[1] ?? "")
+    ) {
       continue;
     }
     const base =
@@ -1000,6 +1011,7 @@ function evaluateSubcommand(
   const slot = subcommandSlot(
     args,
     resolved.valueConsumingFlags,
+    resolved.gluedShorts,
     declaredSpellings(descriptors?.[basename ?? ""]),
   );
   if (slot === "none") return false;

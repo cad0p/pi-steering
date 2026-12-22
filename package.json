@@ -35,6 +35,10 @@
 		"./testing": {
 			"types": "./dist/testing/index.d.ts",
 			"import": "./dist/testing/index.js"
+		},
+		"./durable": {
+			"types": "./dist/durable.d.ts",
+			"import": "./dist/durable.js"
 		}
 	},
 	"files": [

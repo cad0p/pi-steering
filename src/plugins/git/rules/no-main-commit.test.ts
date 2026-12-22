@@ -153,6 +153,88 @@ describe("rules: no-main-commit shape", () => {
     assert.ok(res && res.block === true);
   });
 
+  it("uses the repository named by git -C, and fails closed when that path is unreadable", async () => {
+    const branchAt = new Map([
+      ["/session/main", "main"],
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+      ["/target/feature", "feat-login"],
+      ["/target/detached", ""],
+    ]);
+    const host = makeTrackedHost({
+      exec: async (cmd, args, cwd): Promise<PiExecResult> => {
+        if (
+          cmd === "git" &&
+          args[0] === "branch" &&
+          args[1] === "--show-current"
+        ) {
+          const branchName = branchAt.get(cwd);
+          return branchName === undefined
+            ? {
+                stdout: "",
+                stderr: "not a repository",
+                code: 128,
+                killed: false,
+              }
+            : {
+                stdout: branchName === "" ? "" : `${branchName}\n`,
+                stderr: "",
+                code: 0,
+                killed: false,
+              };
+        }
+        return { stdout: "", stderr: "unavailable", code: 1, killed: false };
+      },
+    });
+    const evaluator = buildEvaluator({}, resolvePlugins([gitPlugin], {}), host);
+    const evaluate = (cwd: string, command: string) =>
+      evaluator.evaluate(bashEvent(command), makeCtx(cwd), 0);
+
+    // Session cwd is protected, but the explicit target is a feature repo.
+    // The branch query must follow -C, not the session's branch.
+    assert.equal(
+      await evaluate("/session/main", "git -C /target/feature commit -m 'x'"),
+      undefined,
+    );
+
+    // Conversely, a main target is blocked even from a feature-branch session.
+    const mainTarget = await evaluate(
+      "/session/feature",
+      "git -C /target/main commit -m 'x'",
+    );
+    assert.ok(
+      mainTarget && mainTarget.block === true,
+      `main -C target should block; exec calls: ${JSON.stringify(host.execCalls)}`,
+    );
+
+    // A detached target has no branch name to confirm, so it remains fail-closed.
+    const detachedTarget = await evaluate(
+      "/session/feature",
+      "git -C /target/detached commit -m 'x'",
+    );
+    assert.ok(detachedTarget && detachedTarget.block === true);
+
+    // The walker cannot resolve this target. It must not fall back to the
+    // feature branch of the session cwd and allow a commit whose repo is unknown.
+    const unreadableTarget = await evaluate(
+      "/session/feature",
+      "git -C $TARGET commit -m 'x'",
+    );
+    assert.ok(unreadableTarget && unreadableTarget.block === true);
+
+    const branchQueries = host.execCalls.filter(
+      (call) =>
+        call.cmd === "git" &&
+        call.args[0] === "branch" &&
+        call.args[1] === "--show-current",
+    );
+    assert.deepEqual(
+      branchQueries.map((call) => call.cwd),
+      ["/target/feature", "/target/main", "/target/detached"],
+      "static -C targets get branch reads in their own repository; the dynamic target is never guessed from the session cwd",
+    );
+  });
+
   it("ignores `# steering-override: no-main-commit` comment — rule is strict", async () => {
     // noOverride: true on the rule (issue #79) — an inline override
     // comment no longer suppresses the block. The command still

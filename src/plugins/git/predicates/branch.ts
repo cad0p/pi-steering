@@ -11,6 +11,7 @@
  * index for plugin authors.
  */
 
+import { isStaticallyResolvable } from "@cad0p/unbash-walker";
 import type { PredicateContext, PredicateHandler } from "../../../schema.ts";
 import {
   matchPattern,
@@ -137,6 +138,42 @@ async function tryExec(
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether this git ref names an effective cwd that cannot be resolved.
+ *
+ * The walker threads a static `git -C <path>` into ctx.cwd, so branch queries
+ * naturally follow that repository. Its cwd tracker intentionally keeps the
+ * previous cwd when the `-C` operand is dynamic or missing, though. Falling
+ * back to that branch would judge the wrong repository and could allow a
+ * protected-branch commit on the unknown target. Treat only the pre-subcommand
+ * git-global `-C` form as cwd; a later `-C` belongs to the subcommand.
+ */
+function hasUnreadableGitCwd(ctx: PredicateContext): boolean {
+  if (ctx.input.basename !== "git") return false;
+  const args = ctx.input.args;
+  if (!Array.isArray(args)) return false;
+
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    const token = word?.value ?? word?.text ?? "";
+    if (token === "--") return false;
+    if (!token.startsWith("-")) return false;
+
+    if (token === "-C") {
+      const target = args[i + 1];
+      if (!isStaticallyResolvable(target)) return true;
+      i += 1;
+      continue;
+    }
+
+    // git -c KEY=VALUE is the other pre-subcommand option that consumes a word.
+    if (token === "-c") {
+      i += 1;
+    }
+  }
+  return false;
+}
+
+/**
  * `when.branch` - match the current git branch.
  *
  * Accepted arg shapes:
@@ -177,6 +214,11 @@ async function tryExec(
 export const branch: PredicateHandler = async (value, ctx) => {
   const arg = unwrapPatternArg(value);
   if (arg === null) return false;
+
+  // The cwd tracker cannot advance an unresolved -C target. Do not query
+  // ctx.cwd (which is only the prior repo) and mistake its branch for the
+  // target's; apply this predicate's onUnknown posture instead.
+  if (hasUnreadableGitCwd(ctx)) return unknownVerdict(arg.onUnknown);
 
   // 1. Walker state (tracker-resolved mid-command).
   const fromWalker = walkerString(ctx, "branch", NO_CHECKOUT_IN_CHAIN);

@@ -114,10 +114,12 @@ knows about the current `tool_call` chain:
    `git checkout main && git commit` evaluate against `main`, not
    the pre-chain branch.
 2. **unknown** — the tracker observed a checkout but couldn't
-   resolve the target (e.g. `git checkout $VAR`). Apply `onUnknown`
-   policy WITHOUT shelling out: `git branch --show-current` here
-   would return the PRE-checkout branch and silently defeat the
-   walker — exactly the case the tracker exists to catch.
+   resolve the target (e.g. `git checkout $VAR`), or this ref carries
+   an unresolvable pre-subcommand `git -C <path>` target. Apply
+   `onUnknown` policy WITHOUT shelling out: `git branch --show-current`
+   here would return the PRE-checkout branch or the session cwd's
+   branch, not the branch the command can reach. Falling back would
+   judge the wrong repository, so rules fail closed on either shape.
 3. **missing** — no branch-changing command fired in the current
    chain. Shell out via `git branch --show-current` in `ctx.cwd`;
    the shell's current state is the answer the predicate wants.

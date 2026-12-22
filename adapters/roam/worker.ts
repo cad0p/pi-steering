@@ -93,6 +93,10 @@ export default defineFacet((host) => {
 				},
 				agentDir: AGENT_DIR,
 				projectLayer: PROJECT_LAYER,
+				// A slice: only the rules the release ships for slices
+				// (where: "slice" or "both"); a rule with no where is a laptop
+				// rule and is never loaded here.
+				target: "slice",
 				notify: (level, message) => say(level, message),
 			});
 		}

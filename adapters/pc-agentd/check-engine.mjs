@@ -71,7 +71,8 @@ try {
     projectLayer: PROJECT_LAYER,
     // A build failure is what we are looking for; keep its line in the report.
     notify: (level, message) => {
-      if (level !== "info") console.error("[pc-steering] " + message);
+      // The engine's own lines already carry their marker.
+      if (level !== "info") console.error(message);
     },
   });
   loadError = await steering.loadError({ cwd: CWD });

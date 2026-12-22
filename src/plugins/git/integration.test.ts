@@ -240,40 +240,42 @@ describe("git plugin: -C routing does not bypass no-main-commit", () => {
     assert.equal(res, undefined);
   });
 
-  it("`git --git-dir=/other commit` forwards effective cwd through to the branch predicate", async () => {
-    // This pins the cwd-tracker-extension wire-up end-to-end: the
-    // `--git-dir=/other` flag is parsed by the plugin's cwd extension,
-    // producing walker cwd `/other` for that command ref. The branch
-    // predicate then runs `git branch --show-current` with `cwd:
-    // "/other"`. We assert that cwd on the exec call to pin the
-    // extension reached the evaluator (via the `knownBuiltinTrackers`
-    // hint and `internal/walk-registry.ts`'s `composeBuiltinCwd`
-    // helper, which builds the evaluator + observer dispatcher's
-    // shared walk registry).
+  it("`git --git-dir=/other commit` reads the branch THROUGH --git-dir", async () => {
+    // The repository a `--git-dir` names is resolved by git itself
+    // (`rev-parse --absolute-git-dir`), and the branch is then read
+    // through `--git-dir`, so the flag reaches the predicate with no work
+    // tree involved at all (a `.git` dir has no `git branch` cwd of its own).
     const { evaluator, host } = buildRuntime(
       { plugins: [gitPlugin], rules: [] },
-      branchExec("main"),
+      async (cmd, args) => {
+        if (cmd === "git" && args.at(-1) === "--absolute-git-dir") {
+          return {
+            stdout: "/other/.git\n",
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }
+        return branchExec("main")(cmd, args);
+      },
     );
-    await evaluator.evaluate(
+    const res = await evaluator.evaluate(
       bashEvent("git --git-dir=/other commit -m 'x'"),
       makeCtx("/repo"),
       0,
     );
+    assert.ok(res && res.block === true);
     const branchCall = host.execCalls.find(
       (c) =>
-        c.cmd === "git" &&
-        c.args[0] === "branch" &&
-        c.args[1] === "--show-current",
+        c.cmd === "git" && c.args[0] === "--git-dir" && c.args[2] === "branch",
     );
-    assert.ok(
-      branchCall !== undefined,
-      "expected a `git branch --show-current` call",
-    );
-    assert.equal(
-      branchCall.cwd,
-      "/other",
-      "branch predicate should run in the cwd produced by the --git-dir= extension",
-    );
+    assert.ok(branchCall !== undefined, "expected a --git-dir branch read");
+    assert.deepEqual(branchCall.args, [
+      "--git-dir",
+      "/other/.git",
+      "branch",
+      "--show-current",
+    ]);
   });
 });
 

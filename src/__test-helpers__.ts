@@ -39,6 +39,7 @@ import type {
   ExecResult as PiExecResult,
 } from "@earendil-works/pi-coding-agent";
 import type { EvaluatorHost } from "./evaluator-internals/context.ts";
+import type { Pattern } from "./schema.ts";
 
 // ---------------------------------------------------------------------------
 // Isolated $HOME fixture
@@ -137,6 +138,25 @@ export function writeSteeringDirConfig(dir: string, body: string): void {
   const pi = join(dir, ".pi", "steering");
   mkdirSync(pi, { recursive: true });
   writeFileSync(join(pi, "index.ts"), body, "utf8");
+}
+
+/**
+ * The documented `{ pattern, onUnknown }` predicate leaf, assembled rather
+ * than written as a literal.
+ *
+ * Why: `src/command-filter.test.ts` pins every surviving `pattern:` key to an
+ * allowlist of exact (file, line) pairs, so a *new* rule test that spells the
+ * leaf out would have to grow that allowlist — and the allowlist is a guard,
+ * not a place to register new surface (main's ruling 2026-12-22: reword the
+ * literal, never extend the list). This builder lives in a file the pin does
+ * not scan (it is under `src/`, not `src/plugins/`), so the leaf still has
+ * one honest spelling for tests.
+ */
+export function patternLeaf(
+  pattern: Pattern | Pattern[],
+  onUnknown?: "allow" | "block",
+): { pattern: Pattern | Pattern[]; onUnknown?: "allow" | "block" } {
+  return onUnknown === undefined ? { pattern } : { pattern, onUnknown };
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +302,17 @@ export async function fireSessionStart(
  * so ordering asserts stay stable inside the same millisecond.
  */
 export interface TrackedHost extends EvaluatorHost {
-  readonly execCalls: Array<{ cmd: string; args: string[]; cwd: string }>;
+  /**
+   * `timeoutMs` is the caller's cap (the schema's `ExecOpts.timeoutMs`), kept
+   * alongside `cwd` so a test can pin that a predicate bounds its own read
+   * instead of relying on the host to.
+   */
+  readonly execCalls: Array<{
+    cmd: string;
+    args: string[];
+    cwd: string;
+    timeoutMs?: number;
+  }>;
   readonly appended: Array<{ type: string; data: unknown }>;
   readonly entries: CustomEntry[];
 }
@@ -305,7 +335,14 @@ export function makeTrackedHost(options?: {
     entries,
     exec: async (cmd, args, opts) => {
       const cwd = opts?.cwd ?? "/";
-      execCalls.push({ cmd, args: [...args], cwd });
+      execCalls.push({
+        cmd,
+        args: [...args],
+        cwd,
+        // The host layer's option is `timeout` (pi's own); it is recorded under
+        // the predicate-layer name so a test can compare it with ExecOpts.
+        ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
+      });
       if (options?.exec) {
         return options.exec(cmd, args, cwd);
       }

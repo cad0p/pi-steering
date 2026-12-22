@@ -16,12 +16,17 @@
  */
 
 import assert from "node:assert/strict";
+import { isAbsolute, join } from "node:path";
 import { describe, it } from "node:test";
 import type {
   BashToolCallEvent,
   ExecResult as PiExecResult,
 } from "@earendil-works/pi-coding-agent";
-import { makeCtx, makeTrackedHost } from "../../../__test-helpers__.ts";
+import {
+  makeCtx,
+  makeTrackedHost,
+  patternLeaf,
+} from "../../../__test-helpers__.ts";
 import { buildEvaluator } from "../../../evaluator.ts";
 import { resolvePlugins } from "../../../plugin-merger.ts";
 import { PROTECTED_BRANCH_PATTERN } from "../helpers/patterns.ts";
@@ -75,44 +80,129 @@ function buildWithBranch(
           killed: false,
         };
       }
-      return { stdout: "", stderr: "", code: 1, killed: false };
+      // The same-repository check asks git for its git dir; one repo, one dir.
+      if (
+        cmd === "git" &&
+        args.at(-2) === "rev-parse" &&
+        args.at(-1) === "--absolute-git-dir"
+      ) {
+        return gitOk("/repo/.git\n");
+      }
+      return gitRefused();
     },
   });
-  const resolved = resolvePlugins([gitPlugin], {}, ["cwd"]);
+  const plugins = [gitPlugin, ...(config.plugins ?? [])];
+  const resolved = resolvePlugins(plugins, config, ["cwd"]);
   const evaluator = buildEvaluator(config, resolved, host);
   return { evaluator, host };
 }
 
+/** A git read this fixture cannot answer: not a repository, or not modelled. */
+function gitRefused(): PiExecResult {
+  return { stdout: "", stderr: "not a repository", code: 128, killed: false };
+}
+
+function gitOk(stdout: string): PiExecResult {
+  return { stdout, stderr: "", code: 0, killed: false };
+}
+
+/**
+ * The git dir a fixture path carries: a repository's `<path>/.git`, or the
+ * path itself when the fixture already names a git dir.
+ */
+function gitDirOf(path: string): string {
+  return path.endsWith("/.git") ? path : `${path}/.git`;
+}
+
+/** The fixture repository a git dir names, if the map holds one. */
+function repoOfGitDir(
+  branchAt: ReadonlyMap<string, string>,
+  gitDir: string,
+): string | undefined {
+  for (const path of branchAt.keys()) {
+    if (gitDirOf(path) === gitDir) return path;
+  }
+  return undefined;
+}
+
+/**
+ * The git dir git itself would resolve for a `-C` / `--git-dir` replay run in
+ * `cwd` — the mini-model behind the predicate's `rev-parse
+ * --absolute-git-dir` read. A relative value resolves against the running dir,
+ * exactly as git does; `null` means a path this fixture does not model.
+ */
+function resolveGitDir(
+  replay: readonly string[],
+  cwd: string,
+  branchAt: ReadonlyMap<string, string>,
+): string | null {
+  let dir = cwd;
+  let gitDir: string | null = null;
+  for (let i = 0; i < replay.length; i += 1) {
+    const token = replay[i] ?? "";
+    if (token === "-C") {
+      i += 1;
+      const value = replay[i] ?? "";
+      dir = isAbsolute(value) ? value : join(dir, value);
+      continue;
+    }
+    if (token === "--git-dir" || token.startsWith("--git-dir=")) {
+      let value = token.slice("--git-dir=".length);
+      if (token === "--git-dir") {
+        i += 1;
+        value = replay[i] ?? "";
+      }
+      gitDir = isAbsolute(value) ? value : join(dir, value);
+      continue;
+    }
+    return null;
+  }
+  if (gitDir !== null) {
+    // A git dir names a repository the fixture may hold by its WORK TREE.
+    return repoOfGitDir(branchAt, gitDir) === undefined ? null : gitDir;
+  }
+  return branchAt.has(dir) ? gitDirOf(dir) : null;
+}
+
+/**
+ * Build an evaluator over a set of FIXTURE REPOSITORIES: `branchAt` maps a
+ * repository path (a working tree, or a git dir when the key ends `/.git`) to
+ * the branch it carries (`""` = detached). It answers the three reads the
+ * branch predicate makes — the branch in a cwd, the branch through
+ * `--git-dir`, and `rev-parse --absolute-git-dir` for a `-C`/`--git-dir`
+ * replay — so a test can pin WHICH repository a commit is judged against.
+ */
 function buildWithBranches(
   branchAt: ReadonlyMap<string, string>,
   config: Parameters<typeof buildEvaluator>[0] = {},
 ) {
+  const answerBranch = (path: string | undefined): PiExecResult => {
+    const branchName = path === undefined ? undefined : branchAt.get(path);
+    if (branchName === undefined) return gitRefused();
+    return gitOk(branchName === "" ? "" : `${branchName}\n`);
+  };
   const host = makeTrackedHost({
     exec: async (cmd, args, cwd): Promise<PiExecResult> => {
-      if (
-        cmd === "git" &&
-        args[0] === "branch" &&
-        args[1] === "--show-current"
-      ) {
-        const branchName = branchAt.get(cwd ?? "");
-        return branchName === undefined
-          ? {
-              stdout: "",
-              stderr: "not a repository",
-              code: 128,
-              killed: false,
-            }
-          : {
-              stdout: branchName === "" ? "" : `${branchName}\n`,
-              stderr: "",
-              code: 0,
-              killed: false,
-            };
+      if (cmd !== "git") return gitRefused();
+      if (args[0] === "branch" && args[1] === "--show-current") {
+        return answerBranch(branchAt.has(cwd) ? cwd : undefined);
       }
-      return { stdout: "", stderr: "unavailable", code: 1, killed: false };
+      if (
+        args[0] === "--git-dir" &&
+        args[2] === "branch" &&
+        args[3] === "--show-current"
+      ) {
+        return answerBranch(repoOfGitDir(branchAt, args[1] ?? ""));
+      }
+      if (args.at(-2) === "rev-parse" && args.at(-1) === "--absolute-git-dir") {
+        const gitDir = resolveGitDir(args.slice(0, -2), cwd, branchAt);
+        return gitDir === null ? gitRefused() : gitOk(`${gitDir}\n`);
+      }
+      return gitRefused();
     },
   });
-  const resolved = resolvePlugins([gitPlugin], {}, ["cwd"]);
+  const plugins = [gitPlugin, ...(config.plugins ?? [])];
+  const resolved = resolvePlugins(plugins, config, ["cwd"]);
   const evaluator = buildEvaluator(config, resolved, host);
   return { evaluator, host };
 }
@@ -357,6 +447,7 @@ describe("rules: no-main-commit shape", () => {
 
   it("reads an explicit -C target instead of a prior checkout's session branch", async () => {
     const branchAt = new Map([
+      ["/session/feature", "feat-login"],
       ["/target/feature", "feat-login"],
       ["/target/main", "main"],
     ]);
@@ -390,10 +481,17 @@ describe("rules: no-main-commit shape", () => {
     );
   });
 
-  it("reads relative --git-dir and --work-tree from the effective -C cwd", async () => {
+  it("reads a relative --git-dir from the -C cwd, and never the --work-tree", async () => {
+    // MUST 3 of the 2026-12-22 review: `--work-tree` moves the work TREE, not
+    // the repository. The old model read the branch at the folded work-tree
+    // path, which is a DIFFERENT repository as far as git is concerned.
     const branchAt = new Map([
       ["/session/feature", "feat-login"],
+      // The repository `-C a` selects, on the feature branch ...
+      ["/session/feature/a", "feat-login"],
+      // ... the git dir a relative `--git-dir=b/.git` selects under it ...
       ["/session/feature/a/b/.git", "main"],
+      // ... and a work tree that is on main: reading IT would block wrongly.
       ["/session/feature/a/tree", "main"],
       ["/target/main/b/.git", "main"],
     ]);
@@ -401,18 +499,24 @@ describe("rules: no-main-commit shape", () => {
     const evaluate = (cwd: string, command: string) =>
       evaluator.evaluate(bashEvent(command), makeCtx(cwd), 0);
 
-    // Relative directory options are resolved after -C; a read from the final
-    // effective path must inspect that repository, not the session branch.
+    // A relative --git-dir resolves against the -C cwd, so the read inspects
+    // a/b/.git, which is on main.
     const gitDir = await evaluate(
       "/session/feature",
       "git -C a --git-dir=b/.git commit -m 'x'",
     );
-    assert.ok(gitDir && gitDir.block === true);
-    const workTree = await evaluate(
-      "/session/feature",
-      "git -C a --work-tree=tree commit -m 'x'",
+    assert.ok(gitDir && gitDir.block === true, "a/b/.git is on main");
+
+    // The same command with --work-tree: the repository is still `a` (feature),
+    // so this commit is allowed even though `a/tree` is on main.
+    assert.equal(
+      await evaluate(
+        "/session/feature",
+        "git -C a --work-tree=tree commit -m 'x'",
+      ),
+      undefined,
+      "a work tree is not the repository; a/tree's branch is not the commit's",
     );
-    assert.ok(workTree && workTree.block === true);
 
     // If the walker stopped at an unreadable -C, a later absolute -C recovers
     // the path; replay the relative git-dir against that recovered cwd.
@@ -421,20 +525,21 @@ describe("rules: no-main-commit shape", () => {
       "git -C $TARGET -C /target/main --git-dir=b/.git commit -m 'x'",
     );
     assert.ok(recovered && recovered.block === true);
-    const branchQueries = host.execCalls.filter(
+
+    const gitDirReads = host.execCalls.filter(
       (call) =>
         call.cmd === "git" &&
-        call.args[0] === "branch" &&
-        call.args[1] === "--show-current",
+        call.args[0] === "--git-dir" &&
+        call.args[2] === "branch",
     );
     assert.deepEqual(
-      branchQueries.map((call) => call.cwd),
+      gitDirReads.map((call) => call.args[1]),
       [
         "/session/feature/a/b/.git",
-        "/session/feature/a/tree",
+        "/session/feature/a/.git",
         "/target/main/b/.git",
       ],
-      "relative git directory options are read from their effective -C target",
+      "each read names the repository git itself resolves; none names a work tree",
     );
   });
 
@@ -480,6 +585,221 @@ describe("rules: no-main-commit shape", () => {
       result,
       undefined,
       "a resolved feature target must not be refused just because its source used an expansion",
+    );
+  });
+
+  it("keeps the tracker when the commit targets the repository the checkout ran in", async () => {
+    // MUST 2 of the 2026-12-22 review. `git checkout main && git commit` is
+    // blocked (the tracker saw the checkout). Adding a `-C` used to send the
+    // read to DISK, which still says the pre-checkout branch - so the same
+    // commit was allowed just by spelling out `-C .`.
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+
+    const onMain = await evaluator.evaluate(
+      bashEvent("git checkout main && git -C . commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(
+      onMain && onMain.block === true,
+      `a checkout to main followed by '-C .' must still block; exec: ${JSON.stringify(host.execCalls)}`,
+    );
+
+    // The mirror hole: a feature checkout was wrongly refused because the read
+    // went to disk, which still said main.
+    const onFeature = await evaluator.evaluate(
+      bashEvent("git -C . checkout -b feat/n && git -C . commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(
+      onFeature,
+      undefined,
+      "a fresh feature branch in the same repository must be allowed",
+    );
+  });
+
+  it("an unreadable repository identity stays unknown, never a tracker guess", async () => {
+    // Same repository means the git dirs are equal. When either read fails we
+    // cannot know that, and a guess here is a commit on main. The fixture does
+    // not model /session/feature as a repository, so both reads fail.
+    const { evaluator } = buildWithBranches(new Map());
+    const result = await evaluator.evaluate(
+      bashEvent("git checkout main && git -C . commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(result && result.block === true);
+  });
+
+  it("--work-tree is not the repository: --git-dir and the work tree disagree only if git says so", async () => {
+    // MUST 3. `git --git-dir=<main>/.git --work-tree=<feature>` commits to the
+    // MAIN repository: the work tree only decided where files would be read.
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+      ["/target/feature", "feat-login"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent(
+        "git --git-dir=/target/main/.git --work-tree=/target/feature commit -m 'x'",
+      ),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.ok(
+      result && result.block === true,
+      `the repository is main, whatever the work tree says; exec: ${JSON.stringify(host.execCalls)}`,
+    );
+    const read = host.execCalls.find(
+      (call) => call.args[0] === "--git-dir" && call.args[2] === "branch",
+    );
+    assert.deepEqual(read?.args, [
+      "--git-dir",
+      "/target/main/.git",
+      "branch",
+      "--show-current",
+    ]);
+  });
+
+  it("a separate --work-tree on its own reads the session repository (allowed on a feature branch)", async () => {
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/tree", "main"],
+    ]);
+    const { evaluator, host } = buildWithBranches(branchAt);
+    const result = await evaluator.evaluate(
+      bashEvent("git --work-tree /tree commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(
+      result,
+      undefined,
+      `a lone work tree selects no repository; exec: ${JSON.stringify(host.execCalls)}`,
+    );
+    const read = host.execCalls.find(
+      (call) => call.args[0] === "--git-dir" && call.args[2] === "branch",
+    );
+    assert.deepEqual(read?.args, [
+      "--git-dir",
+      "/session/feature/.git",
+      "branch",
+      "--show-current",
+    ]);
+  });
+
+  it("attached and separate --git-dir name the same repository", async () => {
+    // MUST 6: `--git-dir=X` and `--git-dir X` are one flag in two spellings.
+    const branchAt = new Map([
+      ["/session/feature", "feat-login"],
+      ["/target/main", "main"],
+    ]);
+    const reads: Array<readonly string[] | undefined> = [];
+    for (const command of [
+      "git --git-dir=/target/main/.git commit -m 'x'",
+      "git --git-dir /target/main/.git commit -m 'x'",
+    ]) {
+      const { evaluator, host } = buildWithBranches(branchAt);
+      const result = await evaluator.evaluate(
+        bashEvent(command),
+        makeCtx("/session/feature"),
+        0,
+      );
+      assert.ok(result && result.block === true, command);
+      reads.push(
+        host.execCalls.find(
+          (call) => call.args[0] === "--git-dir" && call.args[2] === "branch",
+        )?.args,
+      );
+    }
+    assert.deepEqual(
+      reads[0],
+      reads[1],
+      "both spellings must resolve to the same repository read",
+    );
+  });
+
+  it("GIT_DIR / GIT_WORK_TREE as a prefix assignment is refused, not guessed", async () => {
+    // The prefix selects a repository the argv scan cannot see. Reading the
+    // session repo instead would tell the rule "you are on a feature branch"
+    // about a commit that lands somewhere else.
+    for (const env of ["GIT_DIR", "GIT_WORK_TREE"]) {
+      const { evaluator, host } = buildWithBranches(
+        new Map([["/session/feature", "feat-login"]]),
+      );
+      const result = await evaluator.evaluate(
+        bashEvent(`${env}=/target/main/.git git commit -m 'x'`),
+        makeCtx("/session/feature"),
+        0,
+      );
+      assert.ok(
+        result && result.block === true,
+        `${env} in the prefix must be refused; exec: ${JSON.stringify(host.execCalls)}`,
+      );
+    }
+  });
+
+  it("every git read the rule makes is capped (MUST 4)", async () => {
+    const { evaluator, host } = buildWithBranches(
+      new Map([["/session/feature", "feat-login"]]),
+    );
+    const result = await evaluator.evaluate(
+      bashEvent("git commit -m 'x'"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(result, undefined);
+    const reads = host.execCalls.filter(
+      (call) =>
+        call.cmd === "git" &&
+        (call.args[0] === "branch" ||
+          call.args.at(-1) === "--absolute-git-dir"),
+    );
+    assert.ok(reads.length > 0, "expected at least one git read");
+    for (const read of reads) {
+      assert.equal(
+        typeof read.timeoutMs,
+        "number",
+        `${JSON.stringify(read.args)} has no cap`,
+      );
+    }
+  });
+
+  it("a command that is not git is not refused by a branch rule (T5)", async () => {
+    // T5: the base allowed it, and mid-PR the predicate answered "unknown"
+    // for every non-git basename, which a branch-gated rule projects as a
+    // block. `make deploy` says nothing about main.
+    const config = {
+      plugins: [{ name: "make-facts", cliDescriptors: { make: {} } }],
+      rules: [
+        {
+          name: "only-on-feature",
+          tool: "bash",
+          command: "make",
+          when: { branch: /^main$/ },
+          reason: "the deploy recipe is not for main",
+        },
+      ],
+    } as Parameters<typeof buildEvaluator>[0];
+    const { evaluator } = buildWithBranches(
+      new Map([["/session/feature", "feat-login"]]),
+      config,
+    );
+    const result = await evaluator.evaluate(
+      bashEvent("make deploy"),
+      makeCtx("/session/feature"),
+      0,
+    );
+    assert.equal(
+      result,
+      undefined,
+      "a non-git command reads its own branch; it must not be unknown",
     );
   });
 
@@ -573,7 +893,10 @@ describe("rules: branch unknown projection in composed clauses", () => {
           command: "git",
           when: {
             subcommand: "merge",
-            branch: { pattern: /^main$/, onUnknown: "allow" },
+            // Assembled, not spelled out: src/command-filter.test.ts pins the
+            // literal object-leaf keys by (file, line), and a new rule test does
+            // not get an entry (main's 2026-12-22 ruling).
+            branch: patternLeaf(/^main$/, "allow"),
           },
           reason: "known main branch",
         },

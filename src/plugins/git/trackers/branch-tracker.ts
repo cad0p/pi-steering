@@ -20,7 +20,13 @@
  *   - `git switch X`    - sequential; same as above.
  *   - `git checkout -b NEW` / `git switch -c NEW` - sequential; branch
  *     becomes `NEW`. The `-b` / `-c` token is consumed; the following
- *     argument is the new branch name.
+ *     argument is the new branch name. `--orphan NEW` and `-B NEW` name
+ *     the branch the same way.
+ *   - Flags BETWEEN the verb and the branch name are skipped (`git
+ *     checkout -q main` is `main`). A flag whose value is not a branch
+ *     (`--pathspec-from-file`, `--conflict`, an attached `--flag=value`)
+ *     returns `undefined`: reading its value as the branch name is how
+ *     `-q` used to hide a checkout to main (2026-12-22 review, MUST 5).
  *   - Anything else under `git` (including `git commit`, `git status`,
  *     `git checkout -- FILE`) leaves the branch unchanged. Returning
  *     `current` (not `undefined`) is important: a `git commit` that
@@ -89,6 +95,12 @@ const CHECKOUT_SUBCOMMANDS = new Set(["checkout", "switch"]);
 /** `git checkout -b NEW` / `git switch -c NEW` - new-branch flags. */
 const NEW_BRANCH_FLAGS = new Set(["-b", "-c"]);
 
+/** Their long/high-case siblings: `--orphan NEW`, `-B NEW` — the value is the branch. */
+const NEW_BRANCH_LONG_FLAGS = new Set(["--orphan", "-B"]);
+
+/** Checkout flags whose value the tracker must NOT read as a branch name. */
+const OPAQUE_VALUE_FLAGS = new Set(["--conflict", "--pathspec-from-file"]);
+
 /**
  * Sequential modifier that applies to every `git`-basename command.
  *
@@ -134,38 +146,45 @@ const gitBranchModifier: Modifier<string> = {
     const subcmd = subcmdWord.value ?? subcmdWord.text;
     if (!subcmd || !CHECKOUT_SUBCOMMANDS.has(subcmd)) return current;
 
-    // `git checkout` / `git switch` with no further args: also a
-    // help / error case. Leave branch alone.
-    const firstArgWord = args[i + 1];
-    if (!firstArgWord) return current;
-    const firstArg = firstArgWord.value ?? firstArgWord.text;
-    if (firstArg === undefined) return current;
+    // Flags may sit between the verb and the branch name, and they must be
+    // SKIPPED rather than read as the branch (2026-12-22 review, MUST 5):
+    // `git checkout -q main` used to record the branch as "-q", which matches
+    // no protected pattern, so a commit that really landed on main was allowed.
+    let at = i + 1;
+    while (at < args.length) {
+      const word = args[at];
+      const token = word?.value ?? word?.text;
+      if (token === undefined) return undefined;
+      if (!token.startsWith("-")) break; // the branch / path itself
 
-    // `git checkout --help` / `git checkout -h` - help request, not a
-    // branch change. Every other unrecognised flag form (e.g. `--`, `.`,
-    // `--force`) still flows through the default branch-name path and
-    // is accepted as a documented false-positive (see test cases).
-    if (firstArg === "--help" || firstArg === "-h") return current;
+      // `git checkout --help` / `git checkout -h` - a help request, not a
+      // branch change.
+      if (token === "--help" || token === "-h") return current;
 
-    // `git checkout -b NEW` / `git switch -c NEW` - the branch
-    // argument is at position i + 2.
-    if (NEW_BRANCH_FLAGS.has(firstArg)) {
-      const newBranchWord = args[i + 2];
-      if (!newBranchWord) return current;
-      if (!isStaticallyResolvable(newBranchWord)) return undefined;
-      const newBranch = newBranchWord.value ?? newBranchWord.text;
-      return newBranch === undefined ? current : newBranch;
+      // `-b`/`-c` (and `--orphan`/`-B`): the NEXT word is the branch, and
+      // the loop below reads it like any other target.
+      if (NEW_BRANCH_FLAGS.has(token) || NEW_BRANCH_LONG_FLAGS.has(token)) {
+        at += 1;
+        continue;
+      }
+
+      // A flag whose value is not a branch (a pathspec source, a conflict
+      // style, anything attached as `--flag=value`): reading the following
+      // word as a branch name is the `-q` bug in another spelling, so say
+      // unknown and let the rule fail closed.
+      if (OPAQUE_VALUE_FLAGS.has(token) || token.includes("="))
+        return undefined;
+
+      at += 1; // a boolean flag (`-q`, `--quiet`, `-f`, `--force`, `--` …)
     }
 
-    // Plain `git checkout X` / `git switch X`. Note: `git checkout --
-    // FILE` (restore path) is NOT a branch change, but the first arg
-    // `--` happens to be statically resolvable AND `!= undefined`.
-    // That's a false-positive corner we accept for Phase 4 - agents
-    // rarely emit the `--` separator form, and the alternative
-    // (hard-coding a `--` check) brittles against other pathspec
-    // conventions. Follow-up if it bites.
-    if (!isStaticallyResolvable(firstArgWord)) return undefined;
-    return firstArg;
+    // `git checkout` / `git checkout -q` with no target at all: a help /
+    // status case. Leave branch alone.
+    const targetWord = args[at];
+    if (!targetWord) return current;
+    if (!isStaticallyResolvable(targetWord)) return undefined;
+    const target = targetWord.value ?? targetWord.text;
+    return target === undefined ? current : target;
   },
 };
 

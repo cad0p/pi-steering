@@ -648,7 +648,6 @@ const EXPECTED_PATTERN_HITS: readonly string[] = [
   "src/plugins/git/helpers/pattern-args.ts :: export function matchPattern(pattern: Pattern, target: string): boolean {",
   'src/plugins/git/integration.test.ts :: * `remote: { pattern: ..., onUnknown: "allow" }`; on the resulting',
   "src/plugins/git/predicates/branch.test.ts :: // Pins the array shorthand and `{ pattern: Pattern[]; onUnknown }` form",
-  "src/plugins/git/predicates/branch.test.ts :: assert.equal(await branch({ pattern: [/^main$/, /^master$/] }, ctx), true);",
   'src/plugins/git/predicates/branch.test.ts :: await branch({ pattern: /^main$/, onUnknown: "allow" }, ctxAllow),',
   'src/plugins/git/predicates/branch.test.ts :: { pattern: /^main$/, onUnknown: "allow" },',
   'src/plugins/git/predicates/branch.test.ts :: { pattern: [/^main$/, /^master$/], onUnknown: "allow" },',

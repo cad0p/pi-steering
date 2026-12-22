@@ -106,28 +106,39 @@ when: { branch: { pattern: /^main$/, onUnknown: "allow" } }
 ```
 
 Resolution is a three-way discrimination on what the branch tracker
-knows about the current `tool_call` chain:
+knows about the current `tool_call` chain, plus one question about the
+repository the command names:
 
 1. **value** — the tracker observed an in-chain `git checkout <X>` /
    `git switch <X>` with a statically-resolvable target. Match the
    pattern against `X`. This is what makes
    `git checkout main && git commit` evaluate against `main`, not
-   the pre-chain branch.
+   the pre-chain branch. The tracker describes the SESSION's
+   repository, so a command that selected that same repository with
+   `-C`/`--git-dir` (the two `rev-parse --absolute-git-dir` reads agree)
+   may use it, while a command that selected another repository is
+   read from that one.
 2. **unknown** — the tracker observed a checkout but couldn't
-   resolve the target (e.g. `git checkout $VAR`), or this ref carries
-   an unresolvable pre-subcommand `git -C <path>` target. Apply
-   `onUnknown` policy WITHOUT shelling out: `git branch --show-current`
-   here would return the PRE-checkout branch or the session cwd's
-   branch, not the branch the command can reach. Falling back would
-   judge the wrong repository, so rules fail closed on either shape.
+   resolve the target (e.g. `git checkout $VAR`), or the command's
+   repository cannot be read (`git -C $VAR`, `git --git-dir=$VAR`, a
+   `GIT_DIR=`/`GIT_WORK_TREE=` prefix). Answer `"unknown"` WITHOUT
+   shelling out: `git branch --show-current` here would return the
+   PRE-checkout branch or the session cwd's branch, not the branch the
+   command can reach.
 3. **missing** — no branch-changing command fired in the current
-   chain. Shell out via `git branch --show-current` in `ctx.cwd`;
-   the shell's current state is the answer the predicate wants.
+   chain. Read `git branch --show-current` in the repository the
+   command selected: `-C` and `--git-dir` select it (attached and
+   separate spellings alike), and a `--work-tree` moves the work TREE
+   without ever selecting the repository.
 
-`onUnknown` defaults to `"block"` (fail-closed) — if the branch
-can't be determined (dynamic checkout, exec failure, detached HEAD
-in the missing case), the predicate reports "match" so the rule
-still fires.
+The predicate answers the engine's TRINARY verdict — `"unknown"`, not a
+boolean — and the EVALUATOR projects `onUnknown`, which defaults to
+`"block"` (fail-closed). So a branch-gated rule still fires when the
+branch cannot be determined (dynamic checkout, unreadable repository,
+failed or empty read, detached HEAD), and an unknown stays out of
+exemptions and `not:` clauses instead of passing as a read. Every git
+read is capped by `timeoutMs`: a `.git/HEAD` that is a FIFO fails closed
+rather than parking pi.
 
 ### `upstream`
 

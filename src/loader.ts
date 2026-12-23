@@ -363,23 +363,28 @@ function addOnlyProjectLayer(
   });
 
   if (!changed) return project;
-  // An emptied list is the same policy as an absent one, and the shape a
-  // reader expects: a project layer must not carry `disabledRules: []`
-  // as a trace of the entry this mode just ignored.
-  return {
-    ...project,
-    ...(project.rules !== undefined ? { rules: rules ?? [] } : {}),
-    ...(project.plugins !== undefined ? { plugins: plugins ?? [] } : {}),
-    ...(disabledRules !== undefined && disabledRules.length > 0
-      ? { disabledRules }
-      : {}),
-    ...(disabledPlugins !== undefined && disabledPlugins.length > 0
-      ? { disabledPlugins }
-      : {}),
-    ...(exemptions !== undefined && exemptions.length > 0
-      ? { exemptions }
-      : {}),
+  // The spread cannot be the whole answer: `...project` still carries the
+  // entries this mode just ignored, so each emptied list is deleted from
+  // the copy first. An absent list and an empty one are the same policy,
+  // and absent is the shape a reader expects.
+  const next = { ...project } as {
+    -readonly [K in keyof SteeringConfig]: SteeringConfig[K];
   };
+  delete next.disabledRules;
+  delete next.disabledPlugins;
+  delete next.exemptions;
+  if (project.rules !== undefined) next.rules = rules ?? [];
+  if (project.plugins !== undefined) next.plugins = plugins ?? [];
+  if (disabledRules !== undefined && disabledRules.length > 0) {
+    next.disabledRules = disabledRules;
+  }
+  if (disabledPlugins !== undefined && disabledPlugins.length > 0) {
+    next.disabledPlugins = disabledPlugins;
+  }
+  if (exemptions !== undefined && exemptions.length > 0) {
+    next.exemptions = exemptions;
+  }
+  return next;
 }
 
 export interface LoadConfigsOptions {

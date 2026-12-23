@@ -363,18 +363,21 @@ function addOnlyProjectLayer(
   });
 
   if (!changed) return project;
+  // An emptied list is the same policy as an absent one, and the shape a
+  // reader expects: a project layer must not carry `disabledRules: []`
+  // as a trace of the entry this mode just ignored.
   return {
     ...project,
     ...(project.rules !== undefined ? { rules: rules ?? [] } : {}),
     ...(project.plugins !== undefined ? { plugins: plugins ?? [] } : {}),
-    ...(project.disabledRules !== undefined
-      ? { disabledRules: disabledRules ?? [] }
+    ...(disabledRules !== undefined && disabledRules.length > 0
+      ? { disabledRules }
       : {}),
-    ...(project.disabledPlugins !== undefined
-      ? { disabledPlugins: disabledPlugins ?? [] }
+    ...(disabledPlugins !== undefined && disabledPlugins.length > 0
+      ? { disabledPlugins }
       : {}),
-    ...(project.exemptions !== undefined
-      ? { exemptions: exemptions ?? [] }
+    ...(exemptions !== undefined && exemptions.length > 0
+      ? { exemptions }
       : {}),
   };
 }

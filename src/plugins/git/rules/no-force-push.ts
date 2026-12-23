@@ -19,6 +19,9 @@ import type { Rule } from "../../../schema.ts";
  */
 export const noForcePush = {
   name: "no-force-push",
+  // Rewriting a remote's history destroys work on every machine that
+  // shares it: a repository on a slice is as protected as one here.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` (exact basename — `echo 'git push

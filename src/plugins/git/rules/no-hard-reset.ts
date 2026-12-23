@@ -19,6 +19,8 @@ import { GIT_CLI_DESCRIPTOR } from "../descriptors.ts";
  */
 export const noHardReset = {
   name: "no-hard-reset",
+  // Discarding uncommitted work is the same loss wherever the checkout is.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` + `subcommand: "reset"` (the

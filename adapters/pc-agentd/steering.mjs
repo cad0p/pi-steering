@@ -178,18 +178,28 @@ export default async function steeringExtension(host) {
           target: "slice",
           ...(TARGETS.length > 0 ? { targets: TARGETS } : {}),
           // WHERE a call runs is the daemon's fact, not the model's: the
-          // conversation's execution environment (pi-durable
-          // `HarnessOptions.env`) is `ssh` when the command runs on Pier's
-          // laptop and `local` when it stays in the slice's own zone. The host
-          // answers it; a host that cannot is a host with no second machine,
-          // and then no route is installed at all (every call is the slice's).
+          // conversation's execution environment is `ssh` when the command
+          // runs on Pier's laptop and `local` when it stays in the slice's own
+          // zone. The host answers it through `host.envOf(read, conversationId,
+          // context)` (pc-agentd's src/host.ts), and `read` is the hook api the
+          // call itself arrived with, so it is handed back unchanged. A host
+          // that cannot answer is a host with no second machine, and then no
+          // route is installed at all (every call is the slice's).
+          // A call that leaves this machine is only judged once this host can
+          // run a rule's probe ON that machine (durable.ts, laptopUnprobeableReason).
+          // No host exposes that yet, so every laptop call is refused.
+          remote: typeof host.execOn === "function",
           ...(typeof host.envOf === "function"
             ? {
                 route: async (call, context) => {
-                  const kind = await host.envOf(String(context.conversationId ?? ""));
+                  const answer = await host.envOf(
+                    context.api,
+                    context.conversationId,
+                    context,
+                  );
                   // Unknown is the LAPTOP: the strictest set, and a routing
                   // nobody taught this adapter must not pick the lighter one.
-                  return kind === "local" ? "slice" : "laptop";
+                  return answer === "local" ? "slice" : "laptop";
                 },
               }
             : {}),
@@ -224,6 +234,7 @@ export default async function steeringExtension(host) {
             return await adapter.beforeTool(call, {
               conversationId: String(api.conversationId),
               cwd,
+              api,
             });
           } catch (err) {
             const reason = message(err);

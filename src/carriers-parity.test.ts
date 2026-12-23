@@ -264,8 +264,12 @@ interface DurableHost {
   readonly home: string;
   readonly dataDir: string;
   readonly on: boolean;
-  /** pi-durable's resolved HarnessOptions.env record, as the daemon knows it. */
-  readonly envOf?: (conversationId: string) => string | undefined;
+  /** pc-agentd's routing answer, in its own shape: `envOf(read, conversationId, context)`. */
+  readonly envOf?: (
+    read: unknown,
+    conversationId: unknown,
+    context: unknown,
+  ) => string | undefined;
 }
 
 function makeDurableHost(envKind?: string): { host: DurableHost; lines: string[] } {

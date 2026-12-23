@@ -122,6 +122,9 @@ export default defineFacet((host) => {
 				// rule and is never loaded here.
 				target: "slice",
 				...(TARGETS.length > 0 ? { targets: TARGETS } : {}),
+				// A laptop call is judged only once a rule's probe can run on that
+				// machine; a run's own env is not that capability.
+				remote: false,
 				// WHERE a call runs, when the release asks for the run's own env.
 				// Read from the same per-conversation record the folder comes
 				// from, so the two never disagree. A run is a slice run until its

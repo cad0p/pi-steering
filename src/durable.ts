@@ -105,6 +105,17 @@ export interface DurableCallContext {
   readonly cwd?: string;
   /** The harness's own agent-loop counter, when it has one (`when.missing`). */
   readonly agentLoop?: number;
+  /**
+   * The runtime's own hook api, passed through untouched to {@link
+   * DurableSteeringOptions.route}.
+   *
+   * The reason it exists: pc-agentd's routing answer is
+   * `host.envOf(read, conversationId, context)`, and `read` IS the hook api
+   * (its `snapshot` reads the execution-environment documents). The adapter
+   * may not open those documents itself — it has no idea what a
+   * `pi.exec-env` is — so it carries the handle the host handed it.
+   */
+  readonly api?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +314,57 @@ export function durableFailureReason(reason: string): string {
 }
 
 /**
+ * The sentence for "this host cannot ask the machine the call runs on".
+ *
+ * A handful of the laptop's rules read the machine itself (which checkout the
+ * folder is, which profiles it holds, which script a unit would run). The
+ * adapter's `exec` runs where the adapter runs, so a rule asking from the
+ * slice answers about the slice. Rather than let those rules pass as
+ * satisfied, the call is REFUSED — the strict direction, and the one that
+ * keeps a laptop window honest.
+ */
+export function laptopUnprobeableReason(): string {
+  return (
+    ENGINE_ERROR_PREAMBLE +
+    "\n\n" +
+    "This tool call was not executed: it runs on another machine, and this host " +
+    "cannot ask that machine the questions some of its rules need (which " +
+    "checkout a folder is, which profiles it holds, what a unit would run). A " +
+    "rule asking from here would answer about THIS machine, so the call is " +
+    "refused instead of being judged by an answer that does not belong to it.\n\n" +
+    "Nothing ran. This is not something you did: the rules for that machine are " +
+    "only trusted once they can be evaluated where the command runs, and until " +
+    "then every call that would leave this machine is refused. The read-only " +
+    "tools stay usable, and calls that stay on this machine are unaffected."
+  );
+}
+
+/**
+ * The sentence for "the rules loaded, and there are none".
+ *
+ * This is the quietest way a slice can end up unsteered: a tree that imports
+ * cleanly, an engine that builds, and zero rules in it — every call allowed,
+ * and the run reads exactly like a guarded one. A slice and a Roam session
+ * always ship a rule tree, so zero is a broken install, not a choice.
+ */
+export function emptyRuleSetReason(target: RuleTarget): string {
+  return (
+    ENGINE_ERROR_PREAMBLE +
+    "\n\n" +
+    "The steering rules for the " +
+    target +
+    " loaded and contain NO rules, so no rule could be checked for this call. " +
+    "Nothing ran, and a run with no rules is indistinguishable from a run " +
+    "where every rule passed — which is why it is refused rather than trusted.\n\n" +
+    "This is the install, not something you did: the rule tree for a slice is " +
+    "root-owned and arrives with the release; an empty one means the tree and " +
+    "its target disagree (a release built for another machine, or a layer that " +
+    "filtered itself away). The read-only tools stay usable so this can be " +
+    "looked at, and the next update or a restart after it loads the real set."
+  );
+}
+
+/**
  * The sentence for "this call runs on a machine whose rules this host does
  * not carry".
  *
@@ -471,6 +533,17 @@ export interface DurableSteeringOptions {
     call: DurableToolCall,
     context: DurableCallContext,
   ) => RuleTarget | undefined | Promise<RuleTarget | undefined>;
+  /**
+   * Whether this host can run a rule's `exec` ON the machine a call runs on.
+   *
+   * Some rules ask the machine a question — which checkout is this, which tsh
+   * profile does it hold, is this a script `systemd-run` would run. From the
+   * slice those questions would be answered by the SLICE about a command that
+   * runs on the laptop: a green that means nothing. So a laptop call is
+   * REFUSED here (`laptopUnprobeableReason`) until the host can ask the machine
+   * the call actually runs on. Default `false`: no probe, no laptop call.
+   */
+  readonly remote?: boolean;
   /**
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
@@ -690,6 +763,11 @@ export function createDurableSteering(
       if (!targets.includes(target)) {
         return { block: targetRefusalReason(target, targets) };
       }
+      // A machine we do not run on cannot be asked its own questions; a call
+      // that goes there is refused rather than judged by this machine's answer.
+      if (target !== defaultTarget && options.remote !== true) {
+        return { block: laptopUnprobeableReason() };
+      }
 
       let slot: EngineSlot;
       try {
@@ -701,6 +779,12 @@ export function createDurableSteering(
       }
 
       const failure = slot.engine.loadError;
+      // A tree that loaded and holds nothing is the silent pass (see
+      // emptyRuleSetReason): the run must not continue as if guarded.
+      if (failure === null && slot.engine.ruleCount === 0) {
+        notify("error", "[pi-steering] " + emptyRuleSetReason(target));
+        return { block: emptyRuleSetReason(target) };
+      }
       if (failure !== null) {
         // The engine already told the host (notify "error" at build).
         // Refuse whatever could change something, in the engine's own

@@ -62,6 +62,22 @@ const PROJECT_LAYER =
   process.env.PC_STEERING_PROJECT_LAYER === "trust" ? "trust" : "off";
 
 /**
+ * The machines this release carries rules for: `slice` (every slice) or
+ * `slice,laptop` (Pier's own slice, whose agent may hand a command to his
+ * laptop). Empty or absent is the old behaviour: only `slice`.
+ *
+ * The release owns this, not the tenant: the laptop set names his machine and
+ * his paths, so it ships only where it may. A slice that does NOT carry it and
+ * is handed a laptop call REFUSES it (durable.ts, targetRefusalReason) — the
+ * one thing that must never happen is judging his laptop command by the
+ * slice's shorter set.
+ */
+const TARGETS = (process.env.PC_STEERING_TARGETS ?? "")
+  .split(",")
+  .map((name) => name.trim())
+  .filter((name) => name === "slice" || name === "laptop");
+
+/**
  * The tools that only read, used ONLY on the failure path below (with the
  * engine loaded, its own `DURABLE_TOOLS` table decides). Kept here because a
  * missing engine must refuse changes while still letting a person read the
@@ -160,6 +176,23 @@ export default async function steeringExtension(host) {
           // is a laptop rule and is never loaded here — fail-safe by
           // omission, not by remembering.
           target: "slice",
+          ...(TARGETS.length > 0 ? { targets: TARGETS } : {}),
+          // WHERE a call runs is the daemon's fact, not the model's: the
+          // conversation's execution environment (pi-durable
+          // `HarnessOptions.env`) is `ssh` when the command runs on Pier's
+          // laptop and `local` when it stays in the slice's own zone. The host
+          // answers it; a host that cannot is a host with no second machine,
+          // and then no route is installed at all (every call is the slice's).
+          ...(typeof host.envOf === "function"
+            ? {
+                route: async (call, context) => {
+                  const kind = await host.envOf(String(context.conversationId ?? ""));
+                  // Unknown is the LAPTOP: the strictest set, and a routing
+                  // nobody taught this adapter must not pick the lighter one.
+                  return kind === "local" ? "slice" : "laptop";
+                },
+              }
+            : {}),
           notify: (level, text) => say(host, level, text),
         });
       })();

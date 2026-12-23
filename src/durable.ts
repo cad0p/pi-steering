@@ -303,6 +303,42 @@ export function durableFailureReason(reason: string): string {
 }
 
 /**
+ * The sentence for "this call runs on a machine whose rules this host does
+ * not carry".
+ *
+ * The case it exists for: a slice agent hands a command to Pier's laptop.
+ * The rules that must judge it are the LAPTOP's — they are the strictest,
+ * and a command that runs under his own account must be judged by the set
+ * his CLI enforces, not by the slice's shorter one. A slice that does not
+ * carry them (every slice but his own, by design: they name his machine)
+ * cannot judge the call at all, so it REFUSES it, in the same shape as the
+ * engine's own refusals: what did not happen, why, and what unblocks it.
+ */
+export function targetRefusalReason(
+  target: RuleTarget,
+  carried: readonly RuleTarget[],
+): string {
+  return (
+    ENGINE_ERROR_PREAMBLE +
+    "\n\n" +
+    "This tool call was not executed: it runs on the " +
+    target +
+    ", and this machine does not carry the " +
+    target +
+    "'s steering rules (it carries: " +
+    (carried.length === 0 ? "none" : carried.join(", ")) +
+    "). A call is judged by the rules of the machine it runs on, and judging " +
+    "it by another machine's rules would answer a question nobody asked. " +
+    "Nothing ran, so nothing can be read into a rule that did not fire.\n\n" +
+    "This is the install, not something you did: the " +
+    target +
+    "'s rule set arrives with the release that ships it, and every call that " +
+    "stays on this machine keeps working in the meantime. The read-only tools " +
+    "stay usable so this can be looked at."
+  );
+}
+
+/**
  * The sentence for a refusal whose reason is missing — a bug worth
  * seeing, never a silent pass: `{block: ""}` would read as "allowed"
  * in every harness this adapter runs in.
@@ -392,11 +428,49 @@ export interface DurableSteeringOptions {
   /** How the folder's own layer is treated; `"off"` on a slice. */
   readonly projectLayer?: ProjectLayerMode;
   /**
-   * Which machine the rules are for. pc-agentd and Roam pass
-   * `"slice"` (their rules are the root-owned release copy); omitted,
-   * the core's default applies — `"laptop"`, the fail-safe side.
+   * Which machine THIS HOST's default rules are for. pc-agentd and Roam
+   * pass `"slice"` (their rules are the root-owned release copy);
+   * omitted, the core's default applies — `"laptop"`, the fail-safe
+   * side.
+   *
+   * It is the set a call is judged by only when {@link route} does not
+   * name another; see {@link targets} for the machines a host carries.
    */
   readonly target?: RuleTarget;
+  /**
+   * Every machine whose rules this host actually carries: a slice that
+   * cannot reach another machine names `["slice"]` (the default, once
+   * {@link target} is filled in). Pier's own slice names both, because
+   * a command can be handed to his laptop and the rules that must judge
+   * it are the LAPTOP's (they are the strictest, and they are the set
+   * his CLI enforces today).
+   *
+   * A call routed to a machine absent from this list is REFUSED, never
+   * judged by the other machine's rules: a rule set that does not carry
+   * the machine a call runs on cannot say whether the call is allowed,
+   * and "cannot say" is not "allowed".
+   */
+  readonly targets?: readonly RuleTarget[];
+  /**
+   * Where ONE call runs, decided by the HOST's routing: the tool it is
+   * (`call.name`) and the execution environment the daemon resolved
+   * for the conversation — on a slice, pi-durable's `HarnessOptions.env`
+   * record: kind `ssh` means the command runs on Pier's laptop, kind
+   * `local` means the slice's own zone.
+   *
+   * NEVER from `call.arguments`. A model that writes
+   * `{"target": "slice"}` (or omits it, or invents one) is not
+   * believed: the arguments are the model's word, and the target is the
+   * harness's fact.
+   *
+   * Absent, `undefined`, or a value that is not a known machine is
+   * `"laptop"` — the strictest set, so a routing nobody taught this
+   * adapter cannot quietly pick the lighter one.
+   */
+  readonly route?: (
+    call: DurableToolCall,
+    context: DurableCallContext,
+  ) => RuleTarget | undefined | Promise<RuleTarget | undefined>;
   /**
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
@@ -439,9 +513,10 @@ export interface DurableSteering {
   loadError(context?: DurableCallContext): Promise<string | null>;
 }
 
-/** One built engine, remembered for its (conversation, folder) pair. */
+/** One built engine, remembered for its (conversation, folder, machine) triple. */
 interface EngineSlot {
   readonly cwd: string;
+  readonly target: RuleTarget;
   readonly engine: SteeringEngine;
 }
 
@@ -468,8 +543,34 @@ export function createDurableSteering(
   const uncovered = new Set<string>();
   let entriesNoticeShown = false;
 
+  /** The machine this host's own rules are for: a slice, unless told otherwise. */
+  const defaultTarget: RuleTarget = options.target ?? "laptop";
+
+  /** The machines whose rules this host carries; never empty. */
+  const targets: readonly RuleTarget[] =
+    options.targets === undefined || options.targets.length === 0
+      ? [defaultTarget]
+      : options.targets;
+
   const notify = (level: SteeringNotifyLevel, message: string): void => {
     options.notify?.(level, message);
+  };
+
+  /**
+   * The machine whose rules judge ONE call: the host's routing, never the
+   * call's arguments.
+   *
+   * An answer that is absent, or a machine this version does not know, is
+   * the LAPTOP — the strictest set. Fail-safe by omission: a routing
+   * nobody taught this adapter must not quietly pick the lighter rules.
+   */
+  const targetFor = async (
+    call: DurableToolCall,
+    context: DurableCallContext,
+  ): Promise<RuleTarget> => {
+    if (options.route === undefined) return defaultTarget;
+    const routed = await options.route(call, context);
+    return routed === "slice" ? "slice" : "laptop";
   };
 
   /** The folder for one call: the host's own read when it has one, else ours. */
@@ -502,12 +603,21 @@ export function createDurableSteering(
     return typeof source === "function" ? source(context) : source;
   };
 
-  /** Build (or reuse) the engine for this call's conversation and folder. */
-  const slotFor = async (context: DurableCallContext): Promise<EngineSlot> => {
+  /**
+   * Build (or reuse) the engine for one (conversation, folder, machine).
+   *
+   * The machine is part of the key: a slice that carries both sets loads
+   * the slice's rules for a call that stays here and the laptop's for a
+   * call that goes there, and neither may answer for the other.
+   */
+  const slotFor = async (
+    context: DurableCallContext,
+    target: RuleTarget,
+  ): Promise<EngineSlot> => {
     const cwd = await cwdFor(context);
-    const key = (context.conversationId ?? "") + "\u0000" + cwd;
+    const key = (context.conversationId ?? "") + "\u0000" + cwd + "\u0000" + target;
     const cached = slots.get(key);
-    if (cached !== undefined && cached.cwd === cwd) {
+    if (cached !== undefined && cached.cwd === cwd && cached.target === target) {
       // Re-insert: Map keeps insertion order, so the oldest is first.
       slots.delete(key);
       slots.set(key, cached);
@@ -532,10 +642,10 @@ export function createDurableSteering(
         ...(options.projectLayer !== undefined
           ? { projectLayer: options.projectLayer }
           : {}),
-        ...(options.target !== undefined ? { target: options.target } : {}),
+        target,
         ...(options.build !== undefined ? { build: options.build } : {}),
       });
-      const slot: EngineSlot = { cwd, engine };
+      const slot: EngineSlot = { cwd, target, engine };
       slots.set(key, slot);
       while (slots.size > MAX_SLOTS) {
         const oldest = slots.keys().next().value;
@@ -559,9 +669,31 @@ export function createDurableSteering(
       // person needs while the rules are broken is to read them.
       if (shape.kind === "read") return undefined;
 
+      // WHERE this call runs is the harness's fact, read before any rule.
+      // A host that cannot say is refused: a target nobody resolved is not
+      // a licence to judge the call by the lighter set.
+      let target: RuleTarget;
+      try {
+        target = await targetFor(call, context);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        notify("error", "[pi-steering] " + reason);
+        return {
+          block: durableFailureReason(
+            "the host could not say which machine this call runs on: " + reason,
+          ),
+        };
+      }
+      // A machine this host carries no rules for cannot be judged at all.
+      // Refused before the rules are even loaded, in its own sentence: the
+      // engine's words would name a load failure that did not happen.
+      if (!targets.includes(target)) {
+        return { block: targetRefusalReason(target, targets) };
+      }
+
       let slot: EngineSlot;
       try {
-        slot = await slotFor(context);
+        slot = await slotFor(context, target);
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         notify("error", "[pi-steering] " + reason);
@@ -619,7 +751,7 @@ export function createDurableSteering(
 
     async loadError(context = {}) {
       try {
-        const slot = await slotFor(context);
+        const slot = await slotFor(context, defaultTarget);
         return slot.engine.loadError;
       } catch (err) {
         // The folder never resolved, so nothing could be loaded: the same
@@ -633,7 +765,9 @@ export function createDurableSteering(
       if (shape.event === undefined) return;
       let slot: EngineSlot;
       try {
-        slot = await slotFor(context);
+        const target = await targetFor(call, context);
+        if (!targets.includes(target)) return;
+        slot = await slotFor(context, target);
       } catch {
         // The call already ran; an observer's view is not worth a new
         // failure on the result the model is about to read.

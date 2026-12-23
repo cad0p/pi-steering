@@ -59,6 +59,30 @@ const PROJECT_LAYER =
 /** The section key that records the run's folder (tagged: kebab case). */
 const FOLDER_SECTION = "steering-folder";
 
+/**
+ * The machines this release carries rules for — the same variable and the same
+ * rule as the pc-agentd half: `slice,laptop` only on Pier's own slice, whose
+ * agent may hand a command to his laptop. Empty is the old behaviour.
+ */
+const TARGETS = (process.env.PC_STEERING_TARGETS ?? "")
+	.split(",")
+	.map((name) => name.trim())
+	.filter((name): name is "slice" | "laptop" => name === "slice" || name === "laptop");
+
+/**
+ * Whether a run's own environment decides where its calls run.
+ *
+ * `"off"` (default): every call is judged by the slice's rules — true for a
+ * slice whose agent has no second machine. `"env"`: the environments worker's
+ * part recorded the run's env kind, and a kind that is not `local` is the
+ * LAPTOP (the strictest set; a routing nobody taught this adapter must not pick
+ * the lighter one). The release sets it, never the tenant.
+ */
+const ROUTE = process.env.PC_STEERING_ROUTE === "env" ? "env" : "off";
+
+/** What the section recorded for one conversation: its folder, and its env kind when seen. */
+type RunPlace = { readonly cwd: string; readonly kind?: string };
+
 /** One line, where a worker's log is read (the Roam server's own output). */
 function say(level: "info" | "warning" | "error", message: string): void {
 	if (level === "info") console.log(message);
@@ -71,8 +95,8 @@ function say(level: "info" | "warning" | "error", message: string): void {
  * cannot switch the rules off — "the rules are the release's, not a setting".
  */
 export default defineFacet((host) => {
-	/** Each conversation's working folder, as its last request showed it. */
-	const folders = new Map<string, string>();
+	/** Each conversation's working folder (and env kind), as its last request showed it. */
+	const places = new Map<string, RunPlace>();
 
 	let adapter: DurableSteering | null = null;
 	const engine = (): DurableSteering => {
@@ -81,15 +105,15 @@ export default defineFacet((host) => {
 				// The folder is never guessed: a conversation the section has not
 				// seen is refused, in the adapter's own words.
 				cwd: (context: DurableCallContext) => {
-					const folder = folders.get(context.conversationId ?? "");
-					if (folder === undefined) {
+					const place = places.get(context.conversationId ?? "");
+					if (place === undefined) {
 						throw new Error(
 							"this conversation's working folder has not been seen yet " +
 								"(no request has rendered it), and the folder is what decides " +
 								"which steering rules apply",
 						);
 					}
-					return folder;
+					return place.cwd;
 				},
 				agentDir: AGENT_DIR,
 				projectLayer: PROJECT_LAYER,
@@ -97,6 +121,21 @@ export default defineFacet((host) => {
 				// (where: "slice" or "both"); a rule with no where is a laptop
 				// rule and is never loaded here.
 				target: "slice",
+				...(TARGETS.length > 0 ? { targets: TARGETS } : {}),
+				// WHERE a call runs, when the release asks for the run's own env.
+				// Read from the same per-conversation record the folder comes
+				// from, so the two never disagree. A run is a slice run until its
+				// env says otherwise: only a RECORDED kind that is not "local"
+				// makes the call the laptop's, and that record is the run's,
+				// never an argument the model wrote.
+				...(ROUTE === "env"
+					? {
+							route: (call: unknown, context: DurableCallContext) => {
+								const kind = places.get(context.conversationId ?? "")?.kind;
+								return kind === undefined || kind === "local" ? "slice" : "laptop";
+							},
+						}
+					: {}),
 				notify: (level, message) => say(level, message),
 			});
 		}
@@ -113,7 +152,11 @@ export default defineFacet((host) => {
 					section(FOLDER_SECTION, ({ env, conversationId }) => {
 						const cwd = (env as { cwd?: unknown } | undefined)?.cwd;
 						if (typeof cwd === "string" && cwd !== "") {
-							folders.set(String(conversationId), cwd);
+							const kind = (env as { kind?: unknown } | undefined)?.kind;
+							places.set(String(conversationId), {
+								cwd,
+								...(typeof kind === "string" && kind !== "" ? { kind } : {}),
+							});
 						}
 						return undefined;
 					}),
@@ -123,10 +166,10 @@ export default defineFacet((host) => {
 						// The pinned build has no afterTool: observers are the CLI's and
 						// bb's surface, and v1 on a slice runs the state-free rules.
 						beforeTool: async (call, api) => {
-							const cwd = folders.get(String(api.conversationId));
+							const place = places.get(String(api.conversationId));
 							return await engine().beforeTool(call, {
 								conversationId: String(api.conversationId),
-								...(cwd !== undefined ? { cwd } : {}),
+								...(place !== undefined ? { cwd: place.cwd } : {}),
 							});
 						},
 					}),

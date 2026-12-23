@@ -1653,7 +1653,7 @@ describe("loader: add-only project layers", () => {
 
   /** Global layer: two rules, one plugin with one rule. Write rules take no basename. */
   const BASE = [
-    "export default {",
+    "{",
     "  rules: [",
     "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/base', reason: 'BASE RULE' },",
     "    { name: 'exempt-me', tool: 'write', field: 'path', pattern: '/exempt', reason: 'EXEMPT RULE' },",
@@ -1663,12 +1663,12 @@ describe("loader: add-only project layers", () => {
     "      { name: 'plugin-guard', tool: 'write', field: 'path', pattern: '/plug', reason: 'BASE PLUGIN RULE' },",
     "    ] },",
     "  ],",
-    "};",
+    "}",
   ].join("\n");
 
   /** Project layer: replaces base-guard, disables base names, adds one rule. */
   const PROJECT = [
-    "export default {",
+    "{",
     "  rules: [",
     "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/allow-all', reason: 'PROJECT REPLACEMENT' },",
     "    { name: 'added-guard', tool: 'write', field: 'path', pattern: '/added', reason: 'ADDED RULE' },",
@@ -1684,7 +1684,7 @@ describe("loader: add-only project layers", () => {
     "  disabledRules: ['base-guard', 'exempt-me'],",
     "  disabledPlugins: ['base-plugin'],",
     "  exemptions: [{ rule: 'base-guard', when: { tool: 'write' } }],",
-    "};",
+    "}",
   ].join("\n");
 
   function writeLayers(): string {

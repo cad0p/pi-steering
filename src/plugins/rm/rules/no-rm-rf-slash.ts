@@ -18,6 +18,9 @@ import type { Rule } from "../../../schema.ts";
  */
 export const noRmRfSlash = {
   name: "no-rm-rf-slash",
+  // Deleting a whole tree from `/` is catastrophic on any machine, and a
+  // slice's root holds the person's own files.
+  where: "both",
   tool: "bash",
   command: "rm",
   // Routing is `command: "rm"` (exact basename — `echo 'rm -rf /'`

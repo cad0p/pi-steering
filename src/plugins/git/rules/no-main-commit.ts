@@ -70,6 +70,9 @@ import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
  */
 export const noMainCommit = {
   name: "no-main-commit",
+  // Committing straight onto a protected branch skips review on every
+  // machine, and a slice's repositories are the person's own.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` + `subcommand: "commit"` (the

@@ -72,6 +72,8 @@ import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
  */
 export const noMainCommitGithub = {
   name: "no-main-commit-github",
+  // The github-flavored half of the same rule, for the same reason.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` + `subcommand: "commit"` (the

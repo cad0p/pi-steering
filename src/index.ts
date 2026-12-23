@@ -153,8 +153,14 @@ export default function register(
         console.info(message);
       },
     };
+    const target = ruleTarget();
     engine = await createSteeringEngine(host, {
-      target: ruleTarget(),
+      target,
+      // A slice's project layer may ADD rules, never replace or switch
+      // off one of the release's: the repo is a folder the agent can
+      // write. On the laptop the project layer keeps "trust" (the
+      // documented shadowing path of its own author).
+      ...(target === "slice" ? { projectLayer: "add-only" as const } : {}),
       ...(deps.buildSessionRuntime !== undefined
         ? { build: deps.buildSessionRuntime }
         : {}),

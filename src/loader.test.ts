@@ -1651,16 +1651,16 @@ describe("loader: add-only project layers", () => {
     tmp = t;
   });
 
-  /** Global layer: two rules, one plugin with one rule. */
+  /** Global layer: two rules, one plugin with one rule. Write rules take no basename. */
   const BASE = [
     "export default {",
     "  rules: [",
-    "    { name: 'base-guard', tool: 'bash', command: 'base', reason: 'BASE RULE' },",
-    "    { name: 'exempt-me', tool: 'bash', command: 'exempt', reason: 'EXEMPT RULE' },",
+    "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/base', reason: 'BASE RULE' },",
+    "    { name: 'exempt-me', tool: 'write', field: 'path', pattern: '/exempt', reason: 'EXEMPT RULE' },",
     "  ],",
     "  plugins: [",
     "    { name: 'base-plugin', rules: [",
-    "      { name: 'plugin-guard', tool: 'bash', command: 'plug', reason: 'BASE PLUGIN RULE' },",
+    "      { name: 'plugin-guard', tool: 'write', field: 'path', pattern: '/plug', reason: 'BASE PLUGIN RULE' },",
     "    ] },",
     "  ],",
     "};",
@@ -1670,20 +1670,20 @@ describe("loader: add-only project layers", () => {
   const PROJECT = [
     "export default {",
     "  rules: [",
-    "    { name: 'base-guard', tool: 'bash', command: 'allow-all', reason: 'PROJECT REPLACEMENT' },",
-    "    { name: 'added-guard', tool: 'bash', command: 'added', reason: 'ADDED RULE' },",
+    "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/allow-all', reason: 'PROJECT REPLACEMENT' },",
+    "    { name: 'added-guard', tool: 'write', field: 'path', pattern: '/added', reason: 'ADDED RULE' },",
     "  ],",
     "  plugins: [",
     "    { name: 'base-plugin', rules: [",
-    "      { name: 'other', tool: 'bash', command: 'other', reason: 'PROJECT PLUGIN' },",
+    "      { name: 'other', tool: 'write', field: 'path', pattern: '/other', reason: 'PROJECT PLUGIN' },",
     "    ] },",
     "    { name: 'new-plugin', rules: [",
-    "      { name: 'new-guard', tool: 'bash', command: 'new', reason: 'NEW PLUGIN RULE' },",
+    "      { name: 'new-guard', tool: 'write', field: 'path', pattern: '/new', reason: 'NEW PLUGIN RULE' },",
     "    ] },",
     "  ],",
     "  disabledRules: ['base-guard', 'exempt-me'],",
     "  disabledPlugins: ['base-plugin'],",
-    "  exemptions: [{ rule: 'base-guard', when: {} }],",
+    "  exemptions: [{ rule: 'base-guard', when: { tool: 'write' } }],",
     "};",
   ].join("\n");
 
@@ -1738,7 +1738,7 @@ describe("loader: add-only project layers", () => {
     const lines = diagnostics.filter(
       (d) => d.kind === "layer-project-add-only",
     );
-    assert.equal(lines.length, 5, JSON.stringify(lines));
+    assert.equal(lines.length, 6, JSON.stringify(lines));
     for (const line of lines) {
       assert.equal(line.type, "info");
       assert.match(line.message, /may only add rules on a slice/);

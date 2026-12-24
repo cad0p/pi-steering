@@ -1002,7 +1002,7 @@ It works when `<agentDir>/steering/` is tracked in a git checkout whose branch f
 
 - **Tested first.** The update is built in a private copy (inside the checkout's git directory), with your untracked files and uncommitted edits in it. The rules must load there, and the folder's own `test` script must not fail a test that your current rules pass. If anything goes wrong, or it takes longer than 15 minutes, nothing is replaced and one sentence says so. Rules that are not in the new version any more are named.
 - **The packages move with the rules.** pi itself updates, in that copy, pi-steering and every package your rules import. It uses the sources in your pi settings, so `@next` follows `next` and an exact version stays pinned.
-- **No moment without rules.** Everything that changed is swapped in one go, each folder in one kernel step (Linux and macOS, through `perl`). If the computer dies in the middle, the next run finishes the swap or puts the old files back.
+- **No moment without rules.** Everything that changed is swapped in one go, each folder in one kernel step (Linux and macOS, through `perl`). If the computer dies in the middle, the next run finishes the swap or puts the old files back. The other side of such a swap is kept in the checkout's git directory (the last three), and the message names the folder.
 - **Your files stay yours.** If you and the update changed the same lines, or both have a file of the same name, yours stays and no new rules come in.
 - **Open sessions keep the old rules**, for their subagents and on `/reload` too, until pi is restarted. The last three replaced trees are kept for them.
 

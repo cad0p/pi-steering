@@ -1216,10 +1216,8 @@ function setAside(place: Place, { stage }: Journal): string {
 /** Git put old contents back (a checkout, a stash) into the new files. */
 function wentBack(place: Place, { head, target }: Journal): boolean {
   const differs = new Set(changes(place, [head]).map(([path]) => path));
-  return changes(place, [head, target]).some(
-    ([path, status]) =>
-      !path.startsWith(`${place.prefix}npm/`) &&
-      (status === "A" ? !present(join(place.root, path)) : !differs.has(path)),
+  return changes(place, [head, target]).some(([path, status]) =>
+    status === "A" ? !present(join(place.root, path)) : !differs.has(path),
   );
 }
 
@@ -1294,7 +1292,7 @@ function readMarker(place: Place): {
   }
 }
 
-/** Drop every old tree the live marker no longer names. */
+/** Drop old trees the live marker no longer names, and old set-aside ones. */
 function prune(place: Place): void {
   // An exchange that could not be put back still needs both trees.
   if (existsSync(journalPath(place))) return;
@@ -1305,6 +1303,12 @@ function prune(place: Place): void {
     if (kept.some((tree) => tree === path || tree.startsWith(path + sep)))
       continue;
     rmSync(path, { recursive: true, force: true });
+  }
+  const aside = readdirSync(place.work).filter((name) =>
+    /^cut-off-/.test(name),
+  );
+  for (const name of aside.sort().slice(0, -KEEP_OLD_TREES)) {
+    rmSync(join(place.work, name), { recursive: true, force: true });
   }
 }
 

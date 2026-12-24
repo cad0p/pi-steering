@@ -65,6 +65,8 @@ interface Repo {
   headResolves?: boolean;
   /** `reflog exists HEAD` exits 0; default `false` (no reflog). */
   reflog?: boolean;
+  /** `cat-file --batch-all-objects` stdout; default one blob (git add only). */
+  objectTypes?: string;
   /** `git remote` stdout; default `""` (no remote). */
   remotes?: string;
   /** Answer EVERY read with exit 128: a repository nothing can be said about. */
@@ -93,6 +95,8 @@ function answerFor(repo: Repo, args: readonly string[]): PiExecResult {
       return repo.headResolves === true ? ok("aaaaaaa\n") : exit(1);
     case "reflog exists HEAD":
       return repo.reflog === true ? ok("") : exit(1);
+    case "cat-file --batch-all-objects --batch-check=%(objecttype)":
+      return ok(repo.objectTypes ?? "blob\n");
     case "remote":
       return ok(repo.remotes ?? "");
     default:

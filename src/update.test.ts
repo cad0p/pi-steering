@@ -430,7 +430,8 @@ describe("pi-steering update", () => {
   it("does not believe a perl that says it moved the files", () => {
     const head = git(mine, "rev-parse", "HEAD");
     write(base, { lazy: "" });
-    publish({ [RULES]: NEW });
+    // Two moves: the stand-in takes a single one for the trial.
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
     const { status, message } = update();
     assert.equal(status, "refused", message);
     assert.match(message, /The rules you had before it are back\./);

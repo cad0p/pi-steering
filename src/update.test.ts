@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+// Part of pi-steering.
+
+/**
+ * `pi-steering update` on real git checkouts. The engine, pi and the
+ * package manager in the fixture are small stand-ins: what is under test is
+ * which files are live before, during and after, and what the owner is told.
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { sessionAgentDir } from "./internal/session-agent-dir.ts";
+import { runUpdate } from "./update.ts";
+
+const RULES = "agent/steering/index.ts";
+const OLD = "// rules: one\n";
+const NEW = "// rules: one, two\n";
+
+let base: string;
+let mine: string;
+let theirs: string;
+let agentDir: string;
+const saved = { ...process.env };
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+}
+
+function git(root: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
+}
+
+/** Commit `files` (null deletes) to the owner's repository. */
+function publish(files: Record<string, string | null>): void {
+  for (const [path, text] of Object.entries(files)) {
+    if (text === null) rmSync(join(theirs, path));
+    else write(theirs, { [path]: text });
+  }
+  git(theirs, "add", "-A");
+  git(theirs, "commit", "-qm", "rules");
+  git(theirs, "push", "-q", "origin", "HEAD:main");
+}
+
+function update(): { ok: boolean; message: string } {
+  return runUpdate({ agentDir, say: () => {} });
+}
+
+function live(path: string): string {
+  return readFileSync(join(mine, path), "utf8");
+}
+
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(join(tmpdir(), "pi-steering-update-")));
+  mine = join(base, "mine");
+  theirs = join(base, "theirs");
+  agentDir = join(mine, "agent");
+  for (const who of ["AUTHOR", "COMMITTER"]) {
+    process.env[`GIT_${who}_NAME`] = "t";
+    process.env[`GIT_${who}_EMAIL`] = "t@example.com";
+  }
+  // Stand-ins: "pi update" can fail, "npm run test" runs steering/check.sh.
+  write(base, {
+    "bin/pi": "#!/bin/sh\n[ ! -e $PI_FAILS ]\n",
+    "bin/npm": "#!/bin/sh\nexec sh ./check.sh\n",
+  });
+  execFileSync("chmod", ["+x", join(base, "bin/pi"), join(base, "bin/npm")]);
+  process.env["PI_FAILS"] = join(base, "pi-fails");
+  process.env["PATH"] = `${join(base, "bin")}:${saved["PATH"]}`;
+
+  git(base, "init", "-q", "--bare", "-b", "main", "origin.git");
+  git(base, "clone", "-q", "origin.git", "theirs");
+  git(theirs, "checkout", "-q", "-B", "main");
+  publish({
+    [RULES]: OLD,
+    "agent/steering/helper.ts": "// a\n// b\n// c\n// d\n// e\n",
+    "agent/steering/package.json": `{"scripts":{"test":"-"}}`,
+    "agent/steering/check.sh": "exit 0\n",
+    "agent/settings.json": `{"packages":["npm:@cad0p/pi-steering@next"]}`,
+    "agent/npm/package.json": "{}",
+    ".gitignore": "node_modules\n",
+  });
+  git(base, "clone", "-q", "-b", "main", "origin.git", "mine");
+  const engine =
+    "agent/npm/node_modules/@cad0p/pi-steering/dist/bin/pi-steering.js";
+  write(mine, {
+    [engine]: `
+      const text = require("node:fs").readFileSync(process.env.PI_CODING_AGENT_DIR + "/steering/index.ts", "utf8");
+      if (text.includes("broken")) process.exit(1);
+      console.log(JSON.stringify({ plugins: [], userRules: [text] }));
+    `,
+  });
+});
+
+afterEach(() => {
+  process.env = { ...saved };
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe("pi-steering update", () => {
+  it("brings the new rules in and keeps the owner's file and edit", () => {
+    write(mine, {
+      "agent/steering/own.ts": "// mine\n",
+      "agent/steering/helper.ts": "// a\n// b\n// c\n// d\n// my line\n",
+    });
+    publish({
+      [RULES]: NEW,
+      "agent/steering/helper.ts": "// new line\n// b\n// c\n// d\n// e\n",
+      "agent/lib/fresh.ts": "// fresh\n",
+      "agent/steering/check.sh": "exit 0 #\n",
+    });
+    assert.equal(sessionAgentDir(agentDir), agentDir);
+
+    const { ok, message } = update();
+
+    assert.equal(ok, true, message);
+    assert.match(
+      message,
+      /^New steering rules are in\. .*until you close and reopen them\.$/,
+    );
+    assert.equal(live(RULES), NEW);
+    assert.equal(live("agent/lib/fresh.ts"), "// fresh\n");
+    assert.equal(live("agent/steering/own.ts"), "// mine\n");
+    assert.equal(
+      live("agent/steering/helper.ts"),
+      "// new line\n// b\n// c\n// d\n// my line\n",
+    );
+    assert.equal(
+      git(mine, "rev-parse", "HEAD"),
+      git(theirs, "rev-parse", "HEAD"),
+    );
+    assert.equal(
+      git(mine, "status", "--short"),
+      " M agent/steering/helper.ts\n?? agent/steering/own.ts\n",
+    );
+    // This process loaded the rules before the update: it stays on them.
+    const open = sessionAgentDir(agentDir);
+    assert.notEqual(open, agentDir);
+    assert.equal(readFileSync(join(open, "steering/index.ts"), "utf8"), OLD);
+
+    assert.equal(
+      update().message,
+      "Your steering rules are already the newest.",
+    );
+  });
+
+  it("leaves everything as it was when something new fails", () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    const unchanged = (message: string, why: RegExp) => {
+      assert.match(message, why);
+      assert.match(message, /your old rules stay on, unchanged\./);
+      assert.equal(live(RULES), OLD);
+      assert.equal(git(mine, "rev-parse", "HEAD"), head);
+      assert.equal(git(mine, "status", "--short"), "");
+      assert.equal(sessionAgentDir(agentDir), agentDir);
+    };
+    publish({ [RULES]: "// broken\n" });
+    unchanged(update().message, /did not pass their tests/);
+
+    publish({
+      [RULES]: NEW,
+      "agent/steering/check.sh": "echo '✖ two (1.5ms)'; exit 1\n",
+    });
+    unchanged(update().message, /did not pass their tests/);
+
+    publish({ "agent/steering/check.sh": "exit 0\n" });
+    write(base, { "pi-fails": "" });
+    unchanged(update().message, /could not be downloaded/);
+
+    git(mine, "remote", "set-url", "origin", join(base, "gone.git"));
+    unchanged(update().message, /could not be downloaded/);
+  });
+
+  it("does not hold a test against the new rules that failed before", () => {
+    publish({ "agent/steering/check.sh": "echo '✖ here (1ms)'; exit 1\n" });
+    git(mine, "pull", "-q");
+    publish({ [RULES]: NEW });
+    const { ok, message } = update();
+    assert.equal(ok, true, message);
+    assert.match(message, /some tests already failed on this computer/);
+    assert.equal(live(RULES), NEW);
+  });
+
+  it("never replaces a file of the owner's", () => {
+    write(mine, { "agent/steering/two.ts": "// mine\n" });
+    publish({ [RULES]: NEW, "agent/steering/two.ts": "// theirs\n" });
+    assert.match(
+      update().message,
+      /Yours stays, and no new rules were brought in/,
+    );
+    assert.equal(live("agent/steering/two.ts"), "// mine\n");
+    assert.equal(live(RULES), OLD);
+  });
+
+  it("never leaves a moment without rules", async () => {
+    publish({ [RULES]: NEW });
+    const done = join(base, "done");
+    const watcher = spawn(process.execPath, [
+      "-e",
+      `const fs = require("node:fs"); let reads = 0; const seen = {};
+       console.log("up");
+       while (!fs.existsSync(${JSON.stringify(done)})) {
+         let text; try { text = fs.readFileSync(${JSON.stringify(join(mine, RULES))}, "utf8"); } catch (e) { text = e.code; }
+         seen[text] = true; reads++;
+       }
+       console.log(JSON.stringify({ reads, seen: Object.keys(seen) }));`,
+    ]);
+    let out = "";
+    watcher.stdout.on("data", (chunk) => {
+      out += chunk;
+    });
+    while (!out.includes("up")) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(update().ok, true);
+    writeFileSync(done, "");
+    await new Promise((r) => watcher.on("close", r));
+    const { reads, seen } = JSON.parse(out.split("\n")[1] as string);
+    assert.ok(reads > 100, `only ${reads} reads`);
+    assert.deepEqual(seen, [OLD, NEW]);
+    assert.ok(existsSync(join(mine, RULES)));
+  });
+});

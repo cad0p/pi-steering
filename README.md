@@ -982,6 +982,27 @@ pi-steering list --format=json
 
 No config → "No steering config found." and exit 0.
 
+### `pi-steering update`
+
+Bring in the newest version of your global rules, or leave the ones you have exactly as they are:
+
+```bash
+$ pi-steering update
+Looking for new steering rules...
+Testing the new rules before they replace yours...
+New steering rules are in. They pass their tests. Pi sessions that are open now keep the old rules until you close and reopen them.
+```
+
+It works when `<agentDir>/steering/` is tracked in a git checkout whose branch follows your own repository. The whole checkout moves forward, as with `git pull --ff-only`, because rules import files and packages beside them. What differs from a pull:
+
+- **Tested first.** The update is built in a private copy (inside the checkout's git directory), with your untracked files and uncommitted edits in it. The rules must load there, and the folder's own `test` script must not fail a test that your current rules pass. If anything goes wrong, nothing is replaced and one sentence says so.
+- **The packages move with the rules.** pi itself updates, in that copy, pi-steering and every package your rules import. It uses the sources in your pi settings, so `@next` follows `next` and an exact version stays pinned.
+- **No moment without rules.** `steering/` is swapped in one kernel step (Linux and macOS, through `perl`). `npm/` and any other changed files are swapped just before it, one by one.
+- **Your files stay yours.** If you and the update changed the same lines, or both have a file of the same name, yours stays and no new rules come in.
+- **Open sessions keep the old rules**, for their subagents and on `/reload` too, until pi is restarted. The last three replaced trees are kept for them.
+
+pi has no hook for `pi update`, so nothing calls this by itself. A shell function or launcher that runs `pi-steering update` before `pi update` does; it should skip itself when `PI_STEERING_UPDATING` is set, because the command runs `pi update <package>` inside its copy.
+
 ### `pi-steering import-json`
 
 One-shot conversion from a v1 JSON config to a v0.1.0 TypeScript config:

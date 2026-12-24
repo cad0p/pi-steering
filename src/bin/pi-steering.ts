@@ -3,7 +3,7 @@
 // Part of pi-steering.
 
 /**
- * `@cad0p/pi-steering` CLI. Two subcommands:
+ * `@cad0p/pi-steering` CLI. Three subcommands:
  *
  *   pi-steering import-json <input.json> [-o <output.ts>]
  *     Convert a v1 JSON config to the v2 TS config shape.
@@ -18,6 +18,10 @@
  *     against pi's real trust machinery by a live-oracle fidelity
  *     test + a weekly upstream drift workflow that files `[drift]`
  *     issues on any mismatch (see the mirror section below).
+ *
+ *   pi-steering update
+ *     Bring the newest global rules in, or leave the old ones untouched
+ *     (see src/update.ts).
  *
  * Exit codes:
  *   0 - success
@@ -46,6 +50,7 @@ import type {
   SteeringDiagnostic,
   TopLevelWhenClause,
 } from "../schema.ts";
+import { runUpdate } from "../update.ts";
 
 // `import.meta.main` (Node >=22.18, inside the 22.19.0 engines floor)
 // is typed by @types/node from 22.18.0 on — at or below our `^22.19.0`
@@ -70,6 +75,18 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (subcommand === "list") {
     return runList(rest);
+  }
+  if (subcommand === "update") {
+    if (rest.length > 0) {
+      process.stderr.write("pi-steering: update takes no options\n");
+      return 1;
+    }
+    const result = runUpdate({
+      agentDir: resolveAgentDir(),
+      say: (line) => process.stdout.write(`${line}\n`),
+    });
+    process[result.ok ? "stdout" : "stderr"].write(`${result.message}\n`);
+    return result.ok ? 0 : 1;
   }
 
   process.stderr.write(`pi-steering: unknown subcommand "${subcommand}"\n\n`);
@@ -99,6 +116,13 @@ SUBCOMMANDS
       is trusted per pi's project-trust formula (trust.json entries
       under <agentDir>/trust.json, or no trust-requiring resources
       present); the global layer always loads.
+
+  update
+      Bring in the newest rules for <agentDir>/steering/ from the git
+      branch it follows, with the packages they need. The new rules are
+      tested in a private copy first; if anything fails, the old ones
+      stay on, unchanged. Your own files and edits are kept. Open pi
+      sessions keep the old rules until they are restarted.
 
 OPTIONS
   -h, --help    Show this help.

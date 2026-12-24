@@ -452,9 +452,10 @@ describe("pi-steering update", () => {
       out += chunk;
     });
     while (!out.includes("up")) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(update().status, "done");
-    writeFileSync(done, "");
+    const { status, message } = update();
+    writeFileSync(done, ""); // before any assert: the watcher waits for it
     await new Promise((r) => watcher.on("close", r));
+    assert.equal(status, "done", message);
     const { reads, seen } = JSON.parse(out.split("\n")[1] as string);
     assert.ok(reads > 100, `only ${reads} reads`);
     assert.deepEqual(seen, [OLD, NEW]);

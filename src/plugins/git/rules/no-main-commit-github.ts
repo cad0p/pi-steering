@@ -140,7 +140,10 @@ export const noMainCommitGithub = {
     return (
       `You're on a github clone's protected branch.${onClause} Open ` +
       `a PR for review; \`gh pr merge\` lands the change after ` +
-      `approval. Direct commits to a protected branch bypass review ` +
+      `approval. Seed a NEW project instead of committing here: ` +
+      `\`gh repo create <name> --add-readme\` gives \`main\` its first ` +
+      `commit, and the rest then goes through a branch. Direct commits ` +
+      `to a protected branch bypass review ` +
       `and break PR discipline.` +
       `\n\n` +
       `Safety: NEVER merge a PR or mark it ready-for-review unless ` +

@@ -14,7 +14,7 @@ the core steering engine.
 
 | Surface | Names | Purpose |
 |---|---|---|
-| Predicates | `branch`, `upstream`, `commitsAhead`, `hasStagedChanges`, `isClean`, `remote` | New `when.<key>` slots for rules |
+| Predicates | `branch`, `upstream`, `commitsAhead`, `hasStagedChanges`, `isClean`, `isForcePush`, `isFirstCommit`, `remote` | New `when.<key>` slots for rules |
 | Rules | `no-main-commit`, `no-main-commit-github`, `no-force-push`, `no-hard-reset` | Block direct commits to protected branches (`-github` variant emits PR-flow guidance); block force pushes (sealed, #65) and hard resets |
 | Trackers | `branch` | Walker-threaded branch state (`git checkout X` advances) |
 | Tracker extensions | `cwd.git` | `--git-dir=` / `--work-tree=` flag parsing on top of the built-in cwd tracker |
@@ -206,6 +206,34 @@ when: { remote: /github\.com:org\// }
 when: { remote: { pattern: /production/, onUnknown: "block" } }
 ```
 
+### `isFirstCommit`
+
+Boolean: would this command create its repository's FIRST commit?
+
+```ts
+when: { isFirstCommit: true }   // only in a repository with no history
+when: { isFirstCommit: false }  // only where history already exists
+```
+
+`true` requires EVERY one of: no `--amend` on the command; no
+repository-selecting environment (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_NAMESPACE` — prefix or
+in-chain `export`); the repository `branch` reads is a plain non-bare,
+non-shallow working tree whose git dir IS its common dir (so not a
+linked worktree or another `.git`-file checkout); no commit reachable
+from ANY ref; `HEAD` neither resolving nor carrying a reflog; and no
+remote at all. Anything unreadable is `"unknown"`, which the rule body
+projects as `"block"` — a doubt refuses the exemption, never grants it.
+
+That list is why every "repository with commits that looks empty" shape
+still answers `false`: another `git -C` target, `--git-dir`, an orphan
+branch named `main`, refs deleted with `update-ref -d` (the reflog
+survives them), a bare or shallow clone, a linked worktree.
+
+It exists for ONE consumer: `no-main-commit` carries
+`isFirstCommit: false`, so a project that has no github remote and no
+commit yet can be started on `main` with `git init` + `git commit`.
+
 ## Shipped rules
 
 ### `no-main-commit`
@@ -229,6 +257,12 @@ Strict and non-overridable since issue #79: inline
 the config layer — `disabledRules`, a same-name project-layer
 redeclaration, or a cwd-scoped exemption (see the
 [Cwd-based exemption](#cwd-based-exemption-advanced) section).
+One carve-out, and only one: the FIRST commit of a repository that has
+never had one (`isFirstCommit: false`). A project with no github remote
+has no other way to start — this is `git init` + `git commit`. Every
+later commit is refused as before, and a repository that HAS a remote is
+refused too: `no-main-commit-github` names the seeded flow
+(`gh repo create <name> --add-readme`) instead.
 Still catches `git -C /path commit`, `sh -c 'git
 commit'`, and — thanks to the branch tracker — `git checkout main
 && git commit`.

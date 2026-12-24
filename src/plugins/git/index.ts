@@ -9,7 +9,8 @@
  * Registers (in the terms of `Plugin`):
  *
  *   - `predicates`         - `branch`, `upstream`, `commitsAhead`,
- *                             `hasStagedChanges`, `isClean`, `remote`.
+ *                             `hasStagedChanges`, `isClean`,
+ *                             `isForcePush`, `isFirstCommit`, `remote`.
  *                             See the per-item files under
  *                             `./predicates/` for the arg shapes each
  *                             handler accepts.
@@ -46,6 +47,9 @@
  *   - `getStagedChanges(ctx, cwd?)`     — boolean or `null`
  *   - `getWorkingTreeClean(ctx, cwd?)`  — boolean or `null`
  *   - `getRemoteUrl(ctx, cwd?)`         — origin URL or `null`
+ *   - `isFirstCommit`                   — predicate handler: would this
+ *                                          command create the repository's
+ *                                          first commit?
  *   - `walkerString(value)`             — walker-sentinel narrowing
  *                                          helper for plugin-author
  *                                          predicates
@@ -97,6 +101,7 @@ import type {
 import { GIT_CLI_DESCRIPTOR } from "./descriptors.ts";
 import { branch } from "./predicates/branch.ts";
 import { commitsAhead } from "./predicates/commits-ahead.ts";
+import { isFirstCommit } from "./predicates/first-commit.ts";
 import { hasStagedChanges } from "./predicates/has-staged-changes.ts";
 import { isClean } from "./predicates/is-clean.ts";
 import { isForcePush } from "./predicates/is-force-push.ts";
@@ -204,6 +209,19 @@ declare global {
      * auto-detects to `{ value: boolean }`.
      */
     isForcePush: PredicateShape<boolean>;
+
+    /**
+     * `when.isFirstCommit` — `true` when running this command would
+     * create its repository's FIRST commit: the repository `branch`
+     * reads is a plain, non-bare, non-shallow working tree with no
+     * commit reachable from any ref, no `HEAD` reflog, and no remote,
+     * and the command amends nothing and selects no repository through
+     * the environment. Boolean leaf; spreadBase auto-detects to
+     * `{ value: boolean }`. `"unknown"` whenever a clause cannot be
+     * read — the rule body then blocks. See
+     * `./predicates/first-commit.ts` for the full clause list.
+     */
+    isFirstCommit: PredicateShape<boolean>;
   }
 }
 
@@ -225,6 +243,7 @@ export const predicates: Record<string, AnyPredicateHandler> = {
   hasStagedChanges,
   isClean,
   isForcePush,
+  isFirstCommit,
   remote,
 };
 
@@ -314,6 +333,7 @@ export {
   type CommitsAheadArgs,
   commitsAhead,
 } from "./predicates/commits-ahead.ts";
+export { isFirstCommit } from "./predicates/first-commit.ts";
 export { hasStagedChanges } from "./predicates/has-staged-changes.ts";
 export { isClean } from "./predicates/is-clean.ts";
 export { isForcePush } from "./predicates/is-force-push.ts";

@@ -124,7 +124,7 @@ With this config:
 
 - `git push --force`, `sh -c 'git push --force'`, and `cd /repo && git push --force` all block via your rule.
 - `git push --force-with-lease` is blocked too once you rely on the git plugin's sealed `no-force-push` rule instead of the sketch above — it treats every history-rewrite form as unsafe (bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, `--mirror`; see [Defaults](#defaults) below).
-- `git commit` on `main` / `master` / `mainline` / `trunk` blocks via the git plugin's `no-main-commit` rule (already declared above — see [Defaults](#defaults) below).
+- `git commit` on `main` / `master` / `mainline` / `trunk` blocks via the git plugin's `no-main-commit` rule (already declared above — see [Defaults](#defaults) below). The one exception is the FIRST commit of a repository that has no commit and no remote yet (`isFirstCommit`): a project started with `git init` can be committed to without a branch, and every commit after it is refused as before.
 - `echo 'git push --force'` correctly does not block — routing is exact basename equality on real command refs, not substrings of arguments.
 
 ## Defaults
@@ -145,7 +145,7 @@ export default defineConfig({
 
 What each plugin ships:
 
-- **[git](./src/plugins/git/README.md)** — `no-force-push` and `no-hard-reset` (the destructive-git rails; `no-force-push` is sealed per issue [#65](https://github.com/cad0p/pi-steering/issues/65): it blocks every remote-history-rewrite form — `--force`, `--force-with-lease`, `--force-if-includes`, bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, and `--mirror`), plus the non-overridable `no-main-commit` / `no-main-commit-github` pair (issue #79), the `branch` / `upstream` / `commitsAhead` / `hasStagedChanges` / `isClean` / `remote` predicates, the branch tracker, and the `cwd.git` tracker extension.
+- **[git](./src/plugins/git/README.md)** — `no-force-push` and `no-hard-reset` (the destructive-git rails; `no-force-push` is sealed per issue [#65](https://github.com/cad0p/pi-steering/issues/65): it blocks every remote-history-rewrite form — `--force`, `--force-with-lease`, `--force-if-includes`, bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, and `--mirror`), plus the non-overridable `no-main-commit` / `no-main-commit-github` pair (issue #79), the `branch` / `upstream` / `commitsAhead` / `hasStagedChanges` / `isClean` / `isFirstCommit` / `remote` predicates (the last of the new pair gates the one carve-out on `no-main-commit`: a repository with no commits may make its first one), the branch tracker, and the `cwd.git` tracker extension.
 - **rm** — `no-rm-rf-slash`, the recursive-force-delete-from-root guard. Non-overridable (`noOverride: true`).
 
 The deleted `async` plugin's `no-long-running-commands` availability rail has no honest home yet (its CLI tables were never verified — see the restoration follow-up, issue [#120](https://github.com/cad0p/pi-steering/issues/120)).
@@ -707,7 +707,7 @@ export const branch = definePredicate<BranchArgs>(async (args, ctx) => {
 
 Production plugins in this repo:
 
-- [`src/plugins/git`](./src/plugins/git) — the canonical plugin reference for trackers + tracker extensions. Ships `branch` / `upstream` / `commitsAhead` predicates, a `branchTracker`, a `--git-dir` / `--work-tree` cwd extension, and the `no-force-push` / `no-hard-reset` / `no-main-commit` + `no-main-commit-github` rules.
+- [`src/plugins/git`](./src/plugins/git) — the canonical plugin reference for trackers + tracker extensions. Ships `branch` / `upstream` / `commitsAhead` / `isFirstCommit` predicates, a `branchTracker`, a `--git-dir` / `--work-tree` cwd extension, and the `no-force-push` / `no-hard-reset` / `no-main-commit` + `no-main-commit-github` rules.
 - [`pi-steering-flags`](https://github.com/cad0p/pi-steering-flags) — first official external plugin, establishing the precedent for community plugins. Own repo + package since the monorepo split (2026-08-10). Ships `requiresFlag` / `allowlistedFlagsOnly` policy predicates; the flag MECHANISM lives in core as the context-provided `ctx.command` view (`hasFlag` / `getFlagValue` / `getAllFlagValues` / `hasEnvAssignment` / `isInfoOnly`, #101) — no import needed inside predicates, conditions, or reason functions:
 
 ```ts

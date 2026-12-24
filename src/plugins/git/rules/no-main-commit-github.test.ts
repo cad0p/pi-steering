@@ -134,6 +134,11 @@ describe("rules: no-main-commit-github", () => {
     );
     assert.match(
       res.reason!,
+      /gh repo create <name> --add-readme/,
+      "reason must name the seeded flow, so a bootstrap has an instruction and not only a refusal",
+    );
+    assert.match(
+      res.reason!,
       /NEVER merge a PR or mark it ready-for-review/,
       "reason must include the safety reminder",
     );

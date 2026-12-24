@@ -101,8 +101,9 @@ beforeEach(() => {
     "bin/pi": "#!/bin/sh\n[ ! -e $PI_FAILS ]\n",
     "bin/npm": "#!/bin/sh\nexec sh ./check.sh\n",
     // With a "cut" file: only so many of the moves, then the caller dies.
+    // /usr/bin first: Homebrew's perl on a Mac cannot exchange paths.
     "bin/perl": `#!/bin/bash
-PATH="${saved["PATH"]}"
+PATH="/usr/bin:${saved["PATH"]}"
 [ -e ${base}/cut ] || exec perl "$@"
 cat > ${base}/moves
 [ "$(tr -cd '\\0' < ${base}/moves | wc -c)" -gt 2 ] || exec perl "$@" < ${base}/moves
@@ -414,6 +415,14 @@ describe("pi-steering update", () => {
     publish({ [RULES]: NEW });
     assert.match(update().message, /^Git was told to overlook your changes to/);
     assert.equal(live("agent/steering/helper.ts"), "// hidden\n");
+  });
+
+  it("finds the system's perl behind one that cannot exchange paths", () => {
+    write(base, { "bin/perl": "#!/bin/sh\nexit 255\n" });
+    publish({ [RULES]: NEW });
+    const { status, message } = update();
+    assert.equal(status, "done", message);
+    assert.equal(live(RULES), NEW);
   });
 
   it("tells a setup it cannot update from rules it refused", () => {

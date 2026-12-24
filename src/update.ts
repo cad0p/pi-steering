@@ -98,6 +98,8 @@ interface Place {
   /** Private folder inside the git directory: stages, kept trees, log. */
   readonly work: string;
   readonly log: string;
+  /** The perl that can exchange two paths here. */
+  readonly perl: string;
 }
 
 /** One path to exchange, with the identity of what is on either side. */
@@ -476,7 +478,9 @@ function locate(agentDir: string): Place {
       );
     }
   }
-  if (!canExchange(work)) {
+  // Homebrew's perl, often first on a Mac, is built without "syscall".
+  const perl = ["perl", "/usr/bin/perl"].find((one) => canExchange(work, one));
+  if (perl === undefined) {
     throw new Stay(
       "This computer cannot replace the rules in one step, so nothing was changed.",
     );
@@ -486,6 +490,7 @@ function locate(agentDir: string): Place {
     prefix: prefix === "" ? "" : `${prefix.split(sep).join("/")}/`,
     work,
     log: join(work, "last.log"),
+    perl,
   };
 }
 
@@ -513,7 +518,7 @@ interface Move {
  * microseconds apart and still finish when this process is killed. Stops at
  * the first that fails.
  */
-function movePaths(moves: readonly Move[]): Run {
+function movePaths(perl: string, moves: readonly Move[]): Run {
   const [call, cwd, keep] = RENAME[`${process.platform} ${process.arch}`] ?? [];
   if (call === undefined) return { ok: false, out: "", err: "not supported" };
   const script = `
@@ -523,19 +528,19 @@ function movePaths(moves: readonly Move[]): Run {
     while (my ($flag, $from, $to) = splice(@moves, 0, 3)) {
       syscall(${call}, ${cwd}, $from, ${cwd}, $to, $flag + 0) == 0 or die "$to: $!\\n";
     }`;
-  return run("perl", ["-e", script], {
+  return run(perl, ["-e", script], {
     input: moves
       .flatMap(({ from, to, exchange }) => [exchange ? 2 : keep, from, to])
       .join("\0"),
   });
 }
 
-function canExchange(work: string): boolean {
+function canExchange(work: string, perl: string): boolean {
   const probe = join(work, "probe");
   rmSync(probe, { recursive: true, force: true });
   mkdirSync(join(probe, "a", "was-a"), { recursive: true });
   mkdirSync(join(probe, "b", "was-b"), { recursive: true });
-  const { ok } = movePaths([
+  const { ok } = movePaths(perl, [
     { from: join(probe, "a"), to: join(probe, "b"), exchange: true },
   ]);
   const swapped =
@@ -1119,6 +1124,7 @@ function swap(
   for (const signal of signals) process.on(signal, hold);
   try {
     const done = movePaths(
+      place.perl,
       journal.steps.map((step) =>
         toMove(place, journal, step, step.next === null),
       ),
@@ -1182,7 +1188,9 @@ function rollBack(place: Place, journal: Journal): string {
     const side = sideOf(place, step);
     if (side === "own") own.push(step.path);
     if (side !== "new") continue;
-    const back = movePaths([toMove(place, journal, step, step.next !== null)]);
+    const back = movePaths(place.perl, [
+      toMove(place, journal, step, step.next !== null),
+    ]);
     if (back.ok) continue;
     whole = false;
     appendFileSync(place.log, `back: ${back.err}\n`);

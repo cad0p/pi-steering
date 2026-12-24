@@ -184,7 +184,7 @@ describe("first-commit: the one allowed shape", () => {
     ]);
     assert.equal(
       await blocked(repos, "git -C /new commit -m 'x'", "/session"),
-      false,
+      true,
     );
   });
 });

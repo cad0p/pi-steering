@@ -157,7 +157,9 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   // exactly the shape that can move the commit into a repository this predicate
   // never read. Not direct → the exception does not apply, and the ordinary
   // refusal stands (a wrapped commit is judged as it was before this rule).
-  if (ctx.walkerState?.env?.get("HOME") === undefined) return false;
+  const snapshot = ctx.walkerState?.env;
+  if (snapshot !== undefined && snapshot.get("HOME") === undefined)
+    return false;
   // A DIRECT call only (main's ruling, 2026-12-24): a repository or config
   // selector means the commit targets something this predicate would have
   // to guess at, and guessing is what the carve-out may never do. Wrappers

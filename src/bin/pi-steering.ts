@@ -51,7 +51,12 @@ import type {
   SteeringDiagnostic,
   TopLevelWhenClause,
 } from "../schema.ts";
-import { autoUpdate, runUpdate, setAutoUpdate, undoUpdate } from "../update.ts";
+import {
+  runUpdate,
+  setAutoUpdate,
+  undoUpdate,
+  updateIfAuto,
+} from "../update.ts";
 
 // `import.meta.main` (Node >=22.18, inside the 22.19.0 engines floor)
 // is typed by @types/node from 22.18.0 on — at or below our `^22.19.0`
@@ -109,10 +114,8 @@ function runUpdateCommand(args: string[]): number {
         tell(runUpdate({ agentDir, say }))
       );
     case "--if-auto": {
-      // What a launcher calls on every "pi update": quiet until switched on.
-      const on = autoUpdate(agentDir);
-      if (on) return tell(runUpdate({ agentDir, say }));
-      return on === false ? tell(setAutoUpdate(agentDir)) : 0;
+      const result = updateIfAuto({ agentDir, say });
+      return result === undefined ? 0 : tell(result);
     }
     default:
       process.stderr.write(

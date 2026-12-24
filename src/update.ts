@@ -50,6 +50,9 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { UPDATE_MARKER } from "./internal/session-agent-dir.ts";
 
 const ENGINE = "@cad0p/pi-steering";
+/** Inside the git directory, and in there the journal of an exchange. */
+const WORK = "pi-steering-update";
+const JOURNAL = "swap.json";
 const RECURSIVE = { recursive: true } as const;
 /** Set for every child, so a launcher that calls us on `pi update` stops there. */
 const RUNNING = "PI_STEERING_UPDATING";
@@ -150,7 +153,15 @@ function guarded(
   try {
     unlock = lock(place);
     writeFileSync(place.log, "");
-    recover(place, say);
+    try {
+      recover(place, say);
+    } catch (error) {
+      if (error instanceof Stay) throw error;
+      appendFileSync(place.log, `${why(error)}\n`);
+      throw new Stay(
+        `An earlier rules update was cut off, and it cannot be finished or put back yet: old and new files may be mixed. The next run tries again. What is in the way is in ${place.log}.`,
+      );
+    }
     return { status: "done", message: work(place) };
   } catch (error) {
     const message =
@@ -162,6 +173,24 @@ function guarded(
     unlock?.();
     deadline = Number.POSITIVE_INFINITY;
   }
+}
+
+/**
+ * For a launcher, on every "pi update": update when that is switched on.
+ * An update that was cut off is put right even when it is off. Undefined
+ * when there is nothing to say.
+ */
+export function updateIfAuto(options: UpdateOptions): UpdateResult | undefined {
+  const on = autoUpdate(options.agentDir);
+  if (on) return runUpdate(options);
+  const gitDir = run("git", [
+    ...["-C", options.agentDir, "rev-parse", "--absolute-git-dir"],
+  ]).out.trim();
+  if (gitDir !== "" && existsSync(join(gitDir, WORK, JOURNAL))) {
+    const result = guarded(options, () => "");
+    if (result.status !== "done") return result;
+  }
+  return on === false ? setAutoUpdate(options.agentDir) : undefined;
 }
 
 /**
@@ -247,8 +276,8 @@ function update(place: Place, say: (line: string) => void): string {
     const proof = prove(place, stage, head);
     const packages = movedPackages(place, stage);
     const edited = hasOwnWork(place);
-    unchangedSince(place, before, stage, touched);
     swap(place, stage, {
+      before,
       head,
       target,
       touched,
@@ -308,13 +337,18 @@ function undo(place: Place): string {
         `The rules from before the last update do not load any more, so the ones you have stay on, unchanged. What failed is in ${place.log}.`,
       );
     }
-    unchangedSince(place, before, stage, touched);
     // Off first: if this is cut off, the new rules must not come back.
     const agent = liveAgent(place);
     const wasAuto = autoUpdate(agent) === true;
     if (wasAuto) setAutoUpdate(agent, false);
     try {
-      swap(place, stage, { ...last, head, target: last.from, touched });
+      swap(place, stage, {
+        before,
+        head,
+        target: last.from,
+        touched,
+        packagesMoved: last.packagesMoved,
+      });
     } catch (error) {
       if (wasAuto) setAutoUpdate(agent, true);
       throw error;
@@ -432,7 +466,7 @@ function locate(agentDir: string): Place {
     "rev-parse",
     "--absolute-git-dir",
   ]).out.trim();
-  const work = join(gitDir, "pi-steering-update");
+  const work = join(gitDir, WORK);
   mkdirSync(work, { recursive: true });
   const disk = statSync(work).dev;
   for (const folder of [join(agent, "steering"), join(agent, "npm")]) {
@@ -1012,21 +1046,31 @@ function markerPath(place: Place): string {
 }
 
 function journalPath(place: Place): string {
-  return join(place.work, "swap.json");
+  return join(place.work, JOURNAL);
 }
 
 function swap(
   place: Place,
   stage: string,
   plan: {
+    /** {@link fingerprint} from when the copy was built. */
+    readonly before: string;
     readonly head: string;
     readonly target: string;
-    readonly touched: readonly string[];
+    readonly touched: string[];
     readonly packagesMoved: boolean;
     readonly last?: LastUpdate;
   },
 ): void {
   deadline = Number.POSITIVE_INFINITY;
+  const busy = git(place, [
+    ...["rev-parse", "--path-format=absolute", "--git-path", "index.lock"],
+  ]).trim();
+  if (existsSync(busy)) {
+    throw new Stay(
+      `Git is busy in ${place.root}, or was cut off there, so your rules stay as they are. If no git command is running there, remove ${busy} and run the update again.`,
+    );
+  }
   excludeMarker(place, `/${markerPath(place)}`);
   const previous = [
     join(stage, place.prefix),
@@ -1036,6 +1080,10 @@ function swap(
     join(stage, markerPath(place)),
     JSON.stringify({ previous, last: plan.last }),
   );
+  // After a power cut the journal must not point at files that never got to
+  // the disk. This can take a while, so the last look comes after it.
+  syncDisk(stage);
+  unchangedSince(place, plan.before, stage, plan.touched);
 
   // Files the new rules import come before the rules, dropped ones after.
   const stays = (path: string) => present(join(stage, path));
@@ -1061,10 +1109,6 @@ function swap(
     if (live === null) mkdirSync(dirname(join(place.root, path)), RECURSIVE);
     if (next === null) mkdirSync(dirname(join(stage, path)), RECURSIVE);
   }
-  // After a power cut the journal must not point at files that never got
-  // to the disk, nor be half a journal.
-  if (process.platform === "linux") run("sync", ["-f", stage]);
-  else run("sync", []);
   const draft = `${journalPath(place)}.new`;
   writeFileSync(draft, JSON.stringify(journal), { flush: true });
   renameSync(draft, journalPath(place));
@@ -1080,6 +1124,7 @@ function swap(
       ),
     );
     if (!done.ok) throw new Error(done.err.trim());
+    syncDisk(stage);
     settleHead(place, journal, plan.target);
     if (ruleNames(place, liveAgent(place)) === undefined) {
       throw new Error("the rules did not load once they were in place");
@@ -1087,14 +1132,18 @@ function swap(
     rmSync(journalPath(place));
   } catch (error) {
     appendFileSync(place.log, `${String(error)}\n`);
-    const own = rollBack(place, journal);
-    rmSync(journalPath(place));
+    const back = rollBack(place, journal);
     throw new Stay(
-      `The other rules could not be put in place, so the ones you had are back on${own.length === 0 ? "" : `, except for what was changed in between and stays as it is now: ${own.join(", ")}`}. What happened is in ${place.log}.`,
+      `The other rules could not be put in place. ${back} What happened is in ${place.log}.`,
     );
   } finally {
     for (const signal of signals) process.off(signal, hold);
   }
+}
+
+function syncDisk(folder: string): void {
+  if (process.platform === "linux") run("sync", ["-f", folder]);
+  else run("sync", []);
 }
 
 /** Out of the live tree, or into it, or both at once. */
@@ -1123,10 +1172,10 @@ function sideOf(place: Place, step: Step): "old" | "new" | "own" {
 }
 
 /**
- * Undo the steps that were done, newest first. Returns the paths left as
- * they are, because the owner changed them in between.
+ * Undo the steps that were done, newest first, and say what that means for
+ * the owner. The journal goes last, so this can be cut off too.
  */
-function rollBack(place: Place, journal: Journal): string[] {
+function rollBack(place: Place, journal: Journal): string {
   const own: string[] = [];
   let whole = true;
   for (const step of [...journal.steps].reverse()) {
@@ -1144,32 +1193,52 @@ function rollBack(place: Place, journal: Journal): string[] {
     );
   }
   settleHead(place, journal, journal.head);
-  return own;
+  const aside = setAside(place, journal);
+  return [
+    "The rules you had before it are back.",
+    own.length === 0
+      ? ""
+      : `These changed in between and stay as they are now: ${own.join(", ")}.`,
+    `If you edited something in between and miss it, look in ${aside}.`,
+  ]
+    .filter((line) => line !== "")
+    .join(" ");
+}
+
+/** Keep the other tree: something may have been edited in it meanwhile. */
+function setAside(place: Place, { stage }: Journal): string {
+  const aside = join(place.work, `cut-off-${basename(stage)}`);
+  if (existsSync(stage)) renameSync(stage, aside);
+  rmSync(journalPath(place));
+  return aside;
+}
+
+/** Git put old contents back (a checkout, a stash) into the new files. */
+function wentBack(place: Place, { head, target }: Journal): boolean {
+  const differs = new Set(changes(place, [head]).map(([path]) => path));
+  return changes(place, [head, target]).some(
+    ([path, status]) =>
+      !path.startsWith(`${place.prefix}npm/`) &&
+      (status === "A" ? !present(join(place.root, path)) : !differs.has(path)),
+  );
 }
 
 /**
  * A run that was killed during the exchange left its journal. When every
  * file is in and the rules load, finish it; else put the old files back.
- * The other tree is set aside, not deleted: something may have been edited
- * in between. The journal goes last, so this can be cut off too.
  */
 function recover(place: Place, say: (line: string) => void): void {
   if (!existsSync(journalPath(place))) return;
   const journal = readJson(journalPath(place)) as unknown as Journal;
-  const aside = join(place.work, `cut-off-${basename(journal.stage)}`);
-  const setAside = () => {
-    if (existsSync(journal.stage)) renameSync(journal.stage, aside);
-    rmSync(journalPath(place));
-  };
   const now = git(place, ["rev-parse", "HEAD"]).trim();
   if (now !== journal.head && now !== journal.target) {
-    setAside();
+    const aside = setAside(place, journal);
     throw new Stay(
       `An earlier rules update was cut off halfway, and ${place.root} has other commits since, so its files were left as they are now. Check them with: git -C ${place.root} status. The files from the other side of that update are in ${aside}.`,
     );
   }
   const sides = new Set(journal.steps.map((step) => sideOf(place, step)));
-  if (sides.has("new") && !sides.has("old")) {
+  if (sides.has("new") && !sides.has("old") && !wentBack(place, journal)) {
     settleHead(place, journal, journal.target);
     if (ruleNames(place, liveAgent(place)) !== undefined) {
       rmSync(journalPath(place));
@@ -1179,13 +1248,8 @@ function recover(place: Place, say: (line: string) => void): void {
       return;
     }
   }
-  const own = rollBack(place, journal);
-  setAside();
-  say(
-    own.length === 0
-      ? "An earlier rules update was cut off halfway. The rules you had before it are back, whole."
-      : `An earlier rules update was cut off halfway. The rules you had before it are back, except for what was changed in between and stays as it is now: ${own.join(", ")}.`,
-  );
+  const back = rollBack(place, journal);
+  say(`An earlier rules update was cut off halfway. ${back}`);
 }
 
 /** HEAD and the index, for a checkout whose files are at `to`. */
@@ -1347,10 +1411,13 @@ function split(list: string): string[] {
   return list.split("\0").filter((entry) => entry !== "");
 }
 
-/** Which file or folder a path is, whatever is in it; null for none. */
+/**
+ * Which file or folder a path is, whatever is in it; null for none. Without
+ * the device: its number can be another one after a restart.
+ */
 function fileId(path: string): string | null {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return stat === undefined ? null : `${stat.dev}:${stat.ino}`;
+  return stat === undefined ? null : String(stat.ino);
 }
 
 /** Like existsSync, but a dangling symlink is something too. */

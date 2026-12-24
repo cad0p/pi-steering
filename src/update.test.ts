@@ -28,6 +28,7 @@ import {
   setAutoUpdate,
   type UpdateResult,
   undoUpdate,
+  updateIfAuto,
 } from "./update.ts";
 
 const RULES = "agent/steering/index.ts";
@@ -293,7 +294,7 @@ describe("pi-steering update", () => {
     const said: string[] = [];
     runUpdate({ agentDir, say: (line) => said.push(line) });
 
-    assert.match(said[0] ?? "", /cut off halfway.* are back, whole\./);
+    assert.match(said[0] ?? "", /cut off halfway\. .* are back\./);
     assert.equal(live(RULES), OLD);
     assert.equal(git(mine, "rev-parse", "HEAD"), head);
     assert.equal(git(mine, "status", "--short"), "");
@@ -332,6 +333,36 @@ describe("pi-steering update", () => {
     assert.equal(update().status, "done");
     assert.equal(live(RULES), NEW);
     settled();
+  });
+
+  it("puts the old rules back when the new ones stopped loading", () => {
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(2);
+    write(mine, { [RULES]: "// broken by hand\n" });
+    const said: string[] = [];
+    // Switched off, so nothing new comes in after it.
+    setAutoUpdate(agentDir, false);
+    updateIfAuto({ agentDir, say: (line) => said.push(line) });
+    assert.equal(live(RULES), OLD);
+    assert.equal(git(mine, "status", "--short"), "");
+    const aside = /miss it, look in (.*)\.$/.exec(said[0] ?? "")?.[1] ?? "";
+    assert.equal(
+      readFileSync(join(aside, RULES), "utf8"),
+      "// broken by hand\n",
+    );
+  });
+
+  it("does not call an update finished that git took back", () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(2);
+    assert.equal(live(RULES), NEW);
+    git(mine, "checkout", "-q", ".");
+    updateIfAuto({ agentDir, say: () => {} });
+    assert.equal(git(mine, "rev-parse", "HEAD"), head);
+    assert.equal(git(mine, "status", "--short"), "");
+    assert.equal(update().status, "done");
+    assert.equal(live(RULES), NEW);
   });
 
   it("says so when the owner committed onto a half update", () => {

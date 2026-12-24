@@ -38,6 +38,7 @@ All notable changes to this project will be documented in this file.
 - *(durable)* The subagents Agent tool is a listed mutating row, and ./durable is a specifier (closes #166)
 - *(core)* A slice's project layer may only add, and the shipped guards say which machines they are for (closes #175, closes #178)
 - *(cli)* Pi-steering update brings the newest rules in, tested, or leaves the old ones as they are (closes #50) ([#180](https://github.com/cad0p/pi-steering/pull/180))
+- *(git)* A repository with no commits and no remote may make its FIRST commit on main (closes #182)
 
 ### 🐛 Bug Fixes
 

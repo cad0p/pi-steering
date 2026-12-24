@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -22,7 +22,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { sessionAgentDir } from "./internal/session-agent-dir.ts";
-import { runUpdate } from "./update.ts";
+import {
+  autoUpdate,
+  runUpdate,
+  setAutoUpdate,
+  type UpdateResult,
+  undoUpdate,
+} from "./update.ts";
 
 const RULES = "agent/steering/index.ts";
 const OLD = "// rules: one\n";
@@ -56,8 +62,24 @@ function publish(files: Record<string, string | null>): void {
   git(theirs, "push", "-q", "origin", "HEAD:main");
 }
 
-function update(): { ok: boolean; message: string } {
+function update(): UpdateResult {
   return runUpdate({ agentDir, say: () => {} });
+}
+
+function undo(): UpdateResult {
+  return undoUpdate({ agentDir, say: () => {} });
+}
+
+/** An update in its own process, killed (-9) after that many moves. */
+function killedUpdate(moves: number): void {
+  write(base, { cut: String(moves) });
+  const { signal } = spawnSync(process.execPath, [
+    ...["--input-type=module", "-e"],
+    `import { runUpdate } from ${JSON.stringify(import.meta.resolve("./update.ts"))};
+     runUpdate({ agentDir: ${JSON.stringify(agentDir)}, say() {} });`,
+  ]);
+  assert.equal(signal, "SIGKILL");
+  rmSync(join(base, "cut"));
 }
 
 function live(path: string): string {
@@ -77,8 +99,18 @@ beforeEach(() => {
   write(base, {
     "bin/pi": "#!/bin/sh\n[ ! -e $PI_FAILS ]\n",
     "bin/npm": "#!/bin/sh\nexec sh ./check.sh\n",
+    // With a "cut" file: only so many of the moves, then the caller dies.
+    "bin/perl": `#!/bin/sh
+PATH=${saved["PATH"]}
+[ -e ${base}/cut ] || exec perl "$@"
+cat > ${base}/moves
+[ "$(tr -cd '\\0' < ${base}/moves | wc -c)" -gt 2 ] || exec perl "$@" < ${base}/moves
+perl -0 -ne "print if $. <= 3 * $(cat ${base}/cut)" ${base}/moves | perl "$@"
+kill -9 $PPID
+`,
   });
-  execFileSync("chmod", ["+x", join(base, "bin/pi"), join(base, "bin/npm")]);
+  for (const name of ["pi", "npm", "perl"])
+    execFileSync("chmod", ["+x", join(base, "bin", name)]);
   process.env["PI_FAILS"] = join(base, "pi-fails");
   process.env["PATH"] = `${join(base, "bin")}:${saved["PATH"]}`;
 
@@ -125,13 +157,17 @@ describe("pi-steering update", () => {
     });
     assert.equal(sessionAgentDir(agentDir), agentDir);
 
-    const { ok, message } = update();
+    const { status, message } = update();
 
-    assert.equal(ok, true, message);
-    assert.match(
-      message,
-      /^New steering rules are in\. .*until you close and reopen them\.$/,
-    );
+    assert.equal(status, "done", message);
+    assert.deepEqual(message.split("\n"), [
+      "New steering rules are in.",
+      "They pass their tests.",
+      "Pi sessions that are open now keep the old rules until you close and reopen them.",
+      `The rest of ${mine} came along, as with a git pull: 1 file outside the rules folder.`,
+      "Your own files and edits that are not committed yet are still there.",
+      "To go back to the rules you had: npx -y @cad0p/pi-steering@next update --undo",
+    ]);
     assert.equal(live(RULES), NEW);
     assert.equal(live("agent/lib/fresh.ts"), "// fresh\n");
     assert.equal(live("agent/steering/own.ts"), "// mine\n");
@@ -160,7 +196,8 @@ describe("pi-steering update", () => {
 
   it("leaves everything as it was when something new fails", () => {
     const head = git(mine, "rev-parse", "HEAD");
-    const unchanged = (message: string, why: RegExp) => {
+    const unchanged = ({ status, message }: UpdateResult, why: RegExp) => {
+      assert.equal(status, "refused");
       assert.match(message, why);
       assert.match(message, /your old rules stay on, unchanged\./);
       assert.equal(live(RULES), OLD);
@@ -169,28 +206,28 @@ describe("pi-steering update", () => {
       assert.equal(sessionAgentDir(agentDir), agentDir);
     };
     publish({ [RULES]: "// broken\n" });
-    unchanged(update().message, /did not pass their tests/);
+    unchanged(update(), /did not pass their tests/);
 
     publish({
       [RULES]: NEW,
       "agent/steering/check.sh": "echo '✖ two (1.5ms)'; exit 1\n",
     });
-    unchanged(update().message, /did not pass their tests/);
+    unchanged(update(), /did not pass their tests/);
 
     publish({ "agent/steering/check.sh": "exit 0\n" });
     write(base, { "pi-fails": "" });
-    unchanged(update().message, /could not be downloaded/);
+    unchanged(update(), /could not be downloaded/);
 
     git(mine, "remote", "set-url", "origin", join(base, "gone.git"));
-    unchanged(update().message, /could not be downloaded/);
+    unchanged(update(), /could not be downloaded/);
   });
 
   it("does not hold a test against the new rules that failed before", () => {
     publish({ "agent/steering/check.sh": "echo '✖ here (1ms)'; exit 1\n" });
     git(mine, "pull", "-q");
     publish({ [RULES]: NEW });
-    const { ok, message } = update();
-    assert.equal(ok, true, message);
+    const { status, message } = update();
+    assert.equal(status, "done", message);
     assert.match(message, /some tests already failed on this computer/);
     assert.equal(live(RULES), NEW);
   });
@@ -200,10 +237,91 @@ describe("pi-steering update", () => {
     publish({ [RULES]: NEW, "agent/steering/two.ts": "// theirs\n" });
     assert.match(
       update().message,
-      /Yours stays, and no new rules were brought in/,
+      /Yours stays, and the rules were not changed/,
     );
     assert.equal(live("agent/steering/two.ts"), "// mine\n");
     assert.equal(live(RULES), OLD);
+  });
+
+  it("undoes the last update and keeps what the owner did since", () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    assert.match(undo().message, /no rules update to undo/);
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    setAutoUpdate(agentDir, true);
+    assert.equal(update().status, "done");
+    write(mine, {
+      "agent/steering/own.ts": "// mine\n",
+      "agent/steering/helper.ts": "// a\n// b\n// c\n// d\n// my line\n",
+    });
+
+    const { status, message } = undo();
+
+    assert.equal(status, "done", message);
+    assert.match(
+      message,
+      /^The rules from before the last update are back\.$/m,
+    );
+    assert.match(message, /^Automatic rules updates are off now/m);
+    assert.equal(autoUpdate(agentDir), false);
+    assert.equal(live(RULES), OLD);
+    assert.equal(existsSync(join(mine, "agent/lib/fresh.ts")), false);
+    assert.equal(git(mine, "rev-parse", "HEAD"), head);
+    assert.equal(
+      git(mine, "status", "--short"),
+      " M agent/steering/helper.ts\n?? agent/steering/own.ts\n",
+    );
+    assert.match(live("agent/steering/helper.ts"), /my line/);
+    assert.equal(undo().status, "refused");
+
+    assert.equal(update().status, "done");
+    assert.equal(live(RULES), NEW);
+    assert.match(live("agent/steering/helper.ts"), /my line/);
+  });
+
+  it("puts the old rules back after a kill halfway", () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(1);
+    assert.equal(live(RULES), OLD);
+    assert.ok(existsSync(join(mine, "agent/lib/fresh.ts")));
+
+    write(base, { "pi-fails": "" }); // so that nothing new comes in after it
+    const said: string[] = [];
+    runUpdate({ agentDir, say: (line) => said.push(line) });
+
+    assert.match(said[0] ?? "", /cut off halfway.* are back, whole\./);
+    assert.equal(live(RULES), OLD);
+    assert.equal(git(mine, "rev-parse", "HEAD"), head);
+    assert.equal(git(mine, "status", "--short"), "");
+  });
+
+  it("finishes an update that was killed at its last step", () => {
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(2);
+    assert.equal(live(RULES), NEW);
+
+    assert.match(update().message, /already the newest/);
+    assert.equal(git(mine, "status", "--short"), "");
+    assert.equal(undo().status, "done");
+    assert.equal(live(RULES), OLD);
+  });
+
+  it("tells a setup it cannot update from rules it refused", () => {
+    rmSync(join(mine, ".git"), { recursive: true });
+    const { status, message } = update();
+    assert.equal(status, "unavailable");
+    assert.match(message, /not kept in git.*Nothing was changed\./);
+  });
+
+  it("remembers the automatic switch without a change to commit", () => {
+    assert.equal(autoUpdate(agentDir), undefined);
+    assert.match(setAutoUpdate(agentDir).message, /are off\. .* --auto on$/);
+    assert.match(
+      setAutoUpdate(agentDir, true).message,
+      /are on: .* --auto off$/,
+    );
+    assert.equal(autoUpdate(agentDir), true);
+    assert.equal(git(mine, "status", "--short"), "");
   });
 
   it("never leaves a moment without rules", async () => {
@@ -224,7 +342,7 @@ describe("pi-steering update", () => {
       out += chunk;
     });
     while (!out.includes("up")) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(update().ok, true);
+    assert.equal(update().status, "done");
     writeFileSync(done, "");
     await new Promise((r) => watcher.on("close", r));
     const { reads, seen } = JSON.parse(out.split("\n")[1] as string);

@@ -3,7 +3,7 @@
 // Part of pi-steering.
 
 /**
- * `@cad0p/pi-steering` CLI. Three subcommands:
+ * `@cad0p/pi-steering` CLI. Subcommands:
  *
  *   pi-steering import-json <input.json> [-o <output.ts>]
  *     Convert a v1 JSON config to the v2 TS config shape.
@@ -19,7 +19,7 @@
  *     test + a weekly upstream drift workflow that files `[drift]`
  *     issues on any mismatch (see the mirror section below).
  *
- *   pi-steering update
+ *   pi-steering update [--undo | --auto [on|off] | --if-auto]
  *     Bring the newest global rules in, or leave the old ones untouched
  *     (see src/update.ts).
  *
@@ -28,6 +28,7 @@
  *   1 - invalid arguments / file read / parse error / `list`
  *       surfaced one or more error-class diagnostics (CI-lint signal)
  *   2 - import-json conversion error ({@link FromJSONError})
+ *   3 - `update` refused the new rules; the old ones are still there
  */
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -50,7 +51,7 @@ import type {
   SteeringDiagnostic,
   TopLevelWhenClause,
 } from "../schema.ts";
-import { runUpdate } from "../update.ts";
+import { autoUpdate, runUpdate, setAutoUpdate, undoUpdate } from "../update.ts";
 
 // `import.meta.main` (Node >=22.18, inside the 22.19.0 engines floor)
 // is typed by @types/node from 22.18.0 on — at or below our `^22.19.0`
@@ -77,21 +78,48 @@ export async function main(argv: string[]): Promise<number> {
     return runList(rest);
   }
   if (subcommand === "update") {
-    if (rest.length > 0) {
-      process.stderr.write("pi-steering: update takes no options\n");
-      return 1;
-    }
-    const result = runUpdate({
-      agentDir: resolveAgentDir(),
-      say: (line) => process.stdout.write(`${line}\n`),
-    });
-    process[result.ok ? "stdout" : "stderr"].write(`${result.message}\n`);
-    return result.ok ? 0 : 1;
+    return runUpdateCommand(rest);
   }
 
   process.stderr.write(`pi-steering: unknown subcommand "${subcommand}"\n\n`);
   printHelp();
   return 1;
+}
+
+function runUpdateCommand(args: string[]): number {
+  const agentDir = resolveAgentDir();
+  const say = (line: string) => process.stdout.write(`${line}\n`);
+  const tell = ({ status, message }: ReturnType<typeof runUpdate>) => {
+    process[status === "done" ? "stdout" : "stderr"].write(`${message}\n`);
+    return { done: 0, refused: 3, unavailable: 1 }[status];
+  };
+
+  switch (args.join(" ")) {
+    case "":
+      return tell(runUpdate({ agentDir, say }));
+    case "--undo":
+      return tell(undoUpdate({ agentDir, say }));
+    case "--auto":
+      return tell(setAutoUpdate(agentDir));
+    case "--auto off":
+      return tell(setAutoUpdate(agentDir, false));
+    case "--auto on":
+      return (
+        tell(setAutoUpdate(agentDir, true)) ||
+        tell(runUpdate({ agentDir, say }))
+      );
+    case "--if-auto": {
+      // What a launcher calls on every "pi update": quiet until switched on.
+      const on = autoUpdate(agentDir);
+      if (on) return tell(runUpdate({ agentDir, say }));
+      return on === false ? tell(setAutoUpdate(agentDir)) : 0;
+    }
+    default:
+      process.stderr.write(
+        "pi-steering: update takes --undo, --auto, --auto on, --auto off or --if-auto\n",
+      );
+      return 1;
+  }
 }
 
 function printHelp(): void {
@@ -119,10 +147,19 @@ SUBCOMMANDS
 
   update
       Bring in the newest rules for <agentDir>/steering/ from the git
-      branch it follows, with the packages they need. The new rules are
+      branch it follows, with the packages they need. The whole git
+      checkout moves forward, as with a git pull. The new rules are
       tested in a private copy first; if anything fails, the old ones
       stay on, unchanged. Your own files and edits are kept. Open pi
       sessions keep the old rules until they are restarted.
+
+  update --undo
+      Put back the rules, packages and files from before the last update.
+
+  update --auto [on|off]
+      Say whether "pi update" brings new rules in too, or change it. "on"
+      also updates now. It needs a pi launcher that runs
+      "pi-steering update --if-auto" first; see the README.
 
 OPTIONS
   -h, --help    Show this help.

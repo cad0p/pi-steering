@@ -32,13 +32,13 @@ import gitPlugin from "./index.ts";
 const RULES_AS_RULE: readonly Rule[] = gitPlugin.rules ?? [];
 
 describe("git plugin: ship surface (count lock, issue #72)", () => {
-  it("ships exactly five rules (count lock)", () => {
+  it("ships exactly four rules (count lock)", () => {
     // Two commit-on-main rules + the wrapper rail that keeps their
     // first-commit carve-out honest (2026-12-24) + no-force-push +
     // no-hard-reset (the rails migrated out of the engine's defaults).
     // Locking the count keeps additions/removals deliberate, reviewed
     // edits.
-    assert.equal(gitPlugin.rules?.length, 5);
+    assert.equal(gitPlugin.rules?.length, 4);
   });
 
   it("ships the migrated destructive-command rails by name", () => {
@@ -46,7 +46,6 @@ describe("git plugin: ship surface (count lock, issue #72)", () => {
     for (const expected of [
       "no-main-commit",
       "no-main-commit-github",
-      "no-commit-in-wrapper",
       "no-force-push",
       "no-hard-reset",
     ]) {

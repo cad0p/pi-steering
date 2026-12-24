@@ -83,7 +83,6 @@ import {
  * `ctx.walkerState.env`).
  */
 /** Session-entry type that marks a consumed first-commit allowance. */
-const FIRST_COMMIT_MARKER = "git:first-commit-allowance";
 
 const REPOSITORY_ENV_KEYS = [
   "GIT_DIR",
@@ -152,6 +151,14 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   for (const key of REPOSITORY_ENV_KEYS) {
     if (process.env[key] !== undefined) return "unknown";
   }
+  // A DIRECT, plain call only (main's ruling, 2026-12-24). The walker seeds a
+  // ref's env from pi's own environment; a ref the shell reaches through a
+  // wrapper (`env …`, `sh -c …`, `sudo`, `timeout`, `xargs`) carries an EMPTY
+  // snapshot, because the wrapper owns the child's environment — and that is
+  // exactly the shape that can move the commit into a repository this predicate
+  // never read. Not direct → the exception does not apply, and the ordinary
+  // refusal stands (a wrapped commit is judged as it was before this rule).
+  if (ctx.walkerState?.env?.get("HOME") === undefined) return false;
   // A DIRECT call only (main's ruling, 2026-12-24): a repository or config
   // selector means the commit targets something this predicate would have
   // to guess at, and guessing is what the carve-out may never do. Wrappers
@@ -240,21 +247,6 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
     return false;
   }
 
-  // ONE commit per turn per repository: two `git commit` refs in one tool
-  // call would both read the same empty repository, and the second is not a
-  // first commit. The allowance is consumed here, before the command runs —
-  // if it then fails, the next turn may try again.
-  const used = ctx
-    .findEntries<{ repo: string; loop: number }>(FIRST_COMMIT_MARKER)
-    .some(
-      (entry) =>
-        entry.data?.repo === repoKey && entry.data?.loop === ctx.agentLoopIndex,
-    );
-  if (used) return false;
-  ctx.appendEntry(FIRST_COMMIT_MARKER, {
-    repo: repoKey,
-    loop: ctx.agentLoopIndex,
-  });
 
   return true;
 }

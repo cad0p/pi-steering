@@ -15,7 +15,6 @@ the core steering engine.
 | Surface | Names | Purpose |
 |---|---|---|
 | Predicates | `branch`, `upstream`, `commitsAhead`, `hasStagedChanges`, `isClean`, `isForcePush`, `isFirstCommit`, `remote` | New `when.<key>` slots for rules |
-| Rules | `no-main-commit`, `no-main-commit-github`, `no-commit-in-wrapper`, `no-force-push`, `no-hard-reset` | Block direct commits to protected branches (`-github` variant emits PR-flow guidance); block force pushes (sealed, #65) and hard resets |
 | Trackers | `branch` | Walker-threaded branch state (`git checkout X` advances) |
 | Tracker extensions | `cwd.git` | `--git-dir=` / `--work-tree=` flag parsing on top of the built-in cwd tracker |
 
@@ -264,9 +263,12 @@ later commit is refused as before, and a repository that HAS a remote is
 refused too: `no-main-commit-github` names the seeded flow
 (`gh repo create <name> --add-readme`) instead.
 
+| Rules | `no-main-commit`, `no-main-commit-github`, `no-force-push`, `no-hard-reset` | Block direct commits to protected branches (`-github` variant emits PR-flow guidance); block force pushes (sealed, #65) and hard resets |
+
 The exception is narrow on purpose (2026-12-24 reader findings): ONE plain
-`git commit`, called DIRECTLY (`no-commit-in-wrapper` refuses `env`,
-`sh -c`, `sudo`, `xargs`, `eval`, …), with no `-C`, no `--git-dir`, no
+`git commit`, called DIRECTLY (a commit reached through `env`, `sh -c`,
+`sudo`, `timeout`, `xargs` … gets no exception and is refused as before),
+with no `-C`, no `--git-dir`, no
 `--work-tree`, no `-c`, no selecting `GIT_*` key in the command or in pi's
 environment, in a repository with no refs, no `HEAD` reflog AND no commit
 OBJECT at all (so wiping refs and logs does not open it). One allowance per

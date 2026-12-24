@@ -82,7 +82,6 @@ import {
  * walker's per-ref env snapshot (`export GIT_DIR=x; git commit`,
  * `ctx.walkerState.env`).
  */
-/** Session-entry type that marks a consumed first-commit allowance. */
 
 const REPOSITORY_ENV_KEYS = [
   "GIT_DIR",
@@ -162,7 +161,7 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   // A DIRECT call only (main's ruling, 2026-12-24): a repository or config
   // selector means the commit targets something this predicate would have
   // to guess at, and guessing is what the carve-out may never do. Wrappers
-  // are refused by `no-commit-in-wrapper`, which sees them as their own ref.
+  // through a wrapper get no exception and are refused by the ordinary rule.
   for (const word of ctx.input.args ?? []) {
     const token = word.text ?? "";
     if (
@@ -176,8 +175,6 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   const repository = await effectiveGitRepository(ctx);
   if (repository === null) return "unknown";
   const recipe = readRecipe(repository);
-  const repoKey =
-    "gitDir" in repository.read ? repository.read.gitDir : repository.read.cwd;
   const read = (args: readonly string[]) => readGit(ctx, recipe, args);
 
   const insideWorkTree = await read(["rev-parse", "--is-inside-work-tree"]);
@@ -246,7 +243,6 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   if (objects.stdout.split("\n").some((line) => line.trim() === "commit")) {
     return false;
   }
-
 
   return true;
 }

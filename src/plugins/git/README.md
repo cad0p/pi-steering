@@ -271,8 +271,7 @@ The exception is narrow on purpose (2026-12-24 reader findings): ONE plain
 with no `-C`, no `--git-dir`, no
 `--work-tree`, no `-c`, no selecting `GIT_*` key in the command or in pi's
 environment, in a repository with no refs, no `HEAD` reflog AND no commit
-OBJECT at all (so wiping refs and logs does not open it). One allowance per
-turn per repository: a second `git commit` in the same tool call is refused.
+OBJECT at all (so wiping refs and logs does not open it).
 (`gh repo create <name> --add-readme`) instead.
 Still catches `git -C /path commit`, `sh -c 'git
 commit'`, and — thanks to the branch tracker — `git checkout main

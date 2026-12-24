@@ -64,6 +64,8 @@ let deadline = Number.POSITIVE_INFINITY;
 
 /** The update stops here and the live folder has not changed. */
 class Stay extends Error {}
+/** An earlier exchange was cut off, and this run cannot put it right. */
+class CutOff extends Stay {}
 /** The new commits cannot be used, but the rule packages still can. */
 class SkipCommits extends Error {}
 
@@ -149,7 +151,8 @@ function guarded(
       error instanceof Stay
         ? error.message
         : `The steering rules were not updated, and nothing was changed. (${why(error)})`;
-    return { status: "unavailable", message };
+    const status = error instanceof CutOff ? "refused" : "unavailable";
+    return { status, message };
   }
   let unlock: (() => void) | undefined;
   try {
@@ -481,6 +484,11 @@ function locate(agentDir: string): Place {
   // Homebrew's perl, often first on a Mac, is built without "syscall".
   const perl = ["perl", "/usr/bin/perl"].find((one) => canExchange(work, one));
   if (perl === undefined) {
+    if (existsSync(join(work, JOURNAL))) {
+      throw new CutOff(
+        `An earlier rules update was cut off, and this computer cannot finish it or put it back now, because its perl does not work for that: old and new files may be mixed. The next run tries again. The files from the other side of that update are in ${work}.`,
+      );
+    }
     throw new Stay(
       "This computer cannot replace the rules in one step, so nothing was changed.",
     );
@@ -1130,6 +1138,10 @@ function swap(
       ),
     );
     if (!done.ok) throw new Error(done.err.trim());
+    const left = journal.steps.filter((step) => sideOf(place, step) === "old");
+    if (left.length > 0) {
+      throw new Error(`not moved: ${left.map(({ path }) => path).join(", ")}`);
+    }
     syncDisk(stage);
     settleHead(place, journal, plan.target);
     if (ruleNames(place, liveAgent(place)) === undefined) {

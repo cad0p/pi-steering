@@ -101,12 +101,14 @@ beforeEach(() => {
     "bin/pi": "#!/bin/sh\n[ ! -e $PI_FAILS ]\n",
     "bin/npm": "#!/bin/sh\nexec sh ./check.sh\n",
     // With a "cut" file: only so many of the moves, then the caller dies.
+    // With a "lazy" file: the trial move works, the real ones only claim to.
     // /usr/bin first: Homebrew's perl on a Mac cannot exchange paths.
     "bin/perl": `#!/bin/bash
 PATH="/usr/bin:${saved["PATH"]}"
-[ -e ${base}/cut ] || exec perl "$@"
+[ -e ${base}/cut ] || [ -e ${base}/lazy ] || exec perl "$@"
 cat > ${base}/moves
 [ "$(tr -cd '\\0' < ${base}/moves | wc -c)" -gt 2 ] || exec perl "$@" < ${base}/moves
+[ ! -e ${base}/lazy ] || exit 0
 perl -0 -ne "print if $. <= 3 * $(cat ${base}/cut)" ${base}/moves | perl "$@"
 kill -9 $PPID
 `,
@@ -422,6 +424,38 @@ describe("pi-steering update", () => {
     publish({ [RULES]: NEW });
     const { status, message } = update();
     assert.equal(status, "done", message);
+    assert.equal(live(RULES), NEW);
+  });
+
+  it("does not believe a perl that says it moved the files", () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    write(base, { lazy: "" });
+    publish({ [RULES]: NEW });
+    const { status, message } = update();
+    assert.equal(status, "refused", message);
+    assert.match(message, /The rules you had before it are back\./);
+    assert.equal(live(RULES), OLD);
+    assert.equal(git(mine, "rev-parse", "HEAD"), head);
+    assert.equal(git(mine, "status", "--short"), "");
+    rmSync(join(base, "lazy"));
+    assert.equal(update().status, "done");
+    assert.equal(live(RULES), NEW);
+  });
+
+  it("says that files may be mixed when it cannot finish a cut-off update", () => {
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(1);
+    const arch = process.arch;
+    // No exchange is known for this one, whatever perl there is.
+    Object.defineProperty(process, "arch", { value: "other" });
+    try {
+      const { status, message } = update();
+      assert.equal(status, "refused", message);
+      assert.match(message, /was cut off.*old and new files may be mixed/);
+    } finally {
+      Object.defineProperty(process, "arch", { value: arch });
+    }
+    assert.equal(update().status, "done");
     assert.equal(live(RULES), NEW);
   });
 

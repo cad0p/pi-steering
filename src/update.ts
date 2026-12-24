@@ -212,6 +212,7 @@ function command(agentDir: string): string {
 }
 
 function update(place: Place, say: (line: string) => void): string {
+  refuseHiddenEdits(place);
   const head = git(place, ["rev-parse", "HEAD"]).trim();
   say("Looking for new steering rules...");
   let note = "";
@@ -243,10 +244,10 @@ function update(place: Place, say: (line: string) => void): string {
     }
 
     say("Testing the new rules before they replace yours...");
-    const known = prove(place, stage, head);
+    const proof = prove(place, stage, head);
     const packages = movedPackages(place, stage);
     const edited = hasOwnWork(place);
-    unchangedSince(place, before);
+    unchangedSince(place, before, stage, touched);
     swap(place, stage, {
       head,
       target,
@@ -258,9 +259,10 @@ function update(place: Place, say: (line: string) => void): string {
       target === head
         ? "The newest version of the packages your steering rules use is in."
         : "New steering rules are in.",
-      known === 0
-        ? "They pass their tests."
-        : "Nothing that worked before fails now, but some tests already failed on this computer with your old rules, and still do.",
+      proof.tests,
+      proof.gone.length === 0
+        ? ""
+        : `These rules are not in the new version any more: ${proof.gone.join(", ")}.`,
       "Pi sessions that are open now keep the old rules until you close and reopen them.",
       cameAlong(place, touched.length, "came along, as with a git pull"),
       packages.length === 0 ? "" : `Packages updated: ${packages.join(", ")}.`,
@@ -274,6 +276,7 @@ function update(place: Place, say: (line: string) => void): string {
 }
 
 function undo(place: Place): string {
+  refuseHiddenEdits(place);
   const last = readMarker(place).last;
   if (last === undefined || !existsSync(last.tree)) {
     throw new Stay("There is no rules update to undo. Nothing was changed.");
@@ -300,16 +303,22 @@ function undo(place: Place): string {
       const npm = join(place.prefix, "npm");
       copy(join(last.tree, npm), join(stage, npm));
     }
-    if (!loads(place, join(stage, place.prefix))) {
+    if (ruleNames(place, join(stage, place.prefix)) === undefined) {
       throw new Stay(
         `The rules from before the last update do not load any more, so the ones you have stay on, unchanged. What failed is in ${place.log}.`,
       );
     }
-    unchangedSince(place, before);
-    swap(place, stage, { ...last, head, target: last.from, touched });
+    unchangedSince(place, before, stage, touched);
+    // Off first: if this is cut off, the new rules must not come back.
     const agent = liveAgent(place);
     const wasAuto = autoUpdate(agent) === true;
     if (wasAuto) setAutoUpdate(agent, false);
+    try {
+      swap(place, stage, { ...last, head, target: last.from, touched });
+    } catch (error) {
+      if (wasAuto) setAutoUpdate(agent, true);
+      throw error;
+    }
     return sentences([
       "The rules from before the last update are back.",
       "Pi sessions that are open now keep the rules they started with until you close and reopen them.",
@@ -343,10 +352,35 @@ function hasOwnWork(place: Place): boolean {
   return changes(place, ["HEAD"]).length > 0 || git(place, list) !== "";
 }
 
-function unchangedSince(place: Place, before: string): void {
-  if (fingerprint(place) === before) return;
+/** Nothing of the owner's changed since the copy was built from it. */
+function unchangedSince(
+  place: Place,
+  before: string,
+  stage: string,
+  touched: string[],
+): void {
+  const tracked = new Set(split(git(place, ["ls-files", "-z"])));
+  const clash = touched.some((path) => {
+    const mine = join(place.root, path);
+    return (
+      !tracked.has(path) && present(mine) && !sameFile(mine, join(stage, path))
+    );
+  });
+  if (!clash && fingerprint(place) === before) return;
   throw new Stay(
-    "Something changed in your rules folder while the new rules were being tested, so your old rules stay on, unchanged. Run the update again.",
+    "Something changed beside your rules while the other ones were being tested, so the rules you have stay on, unchanged. Run it again.",
+  );
+}
+
+/** Edits git was told to overlook would be missing from the copy. */
+function refuseHiddenEdits(place: Place): void {
+  const hidden = split(git(place, ["ls-files", "-v", "-z"]))
+    .filter((line) => /^[a-zS]/.test(line))
+    .map((line) => line.slice(2))
+    .filter((path) => present(join(place.root, path)));
+  if (hidden.length === 0) return;
+  throw new Stay(
+    `Git was told to overlook your changes to ${hidden[0]}, so they could get lost. Nothing was changed. To let git see them again: git -C ${place.root} update-index --no-skip-worktree --no-assume-unchanged ${hidden[0]}`,
   );
 }
 
@@ -356,7 +390,12 @@ function inStage(place: Place, work: (stage: string) => string): string {
   try {
     return work(join(place.work, id));
   } finally {
-    prune(place);
+    try {
+      prune(place);
+    } catch (error) {
+      // Only room on the disk: the next run tries again.
+      appendFileSync(place.log, `${String(error)}\n`);
+    }
   }
 }
 
@@ -481,7 +520,9 @@ function lock(place: Place): () => void {
     // Older than any run can take: the number now belongs to another process.
     let alive = Date.now() - statSync(path).mtimeMs < 4 * LIMIT * MINUTE;
     try {
-      process.kill(Number(readFileSync(path, "utf8")), 0);
+      const pid = Number(readFileSync(path, "utf8"));
+      if (pid > 0) process.kill(pid, 0);
+      else alive = false;
     } catch {
       alive = false;
     }
@@ -518,7 +559,8 @@ function newestCommit(place: Place, head: string): string {
   ]).trim();
   if (
     remote !== "." &&
-    tryGit(place, ["fetch", "--quiet", remote]) === undefined
+    tryGit(place, ["fetch", "--quiet", remote], {}, { timeout: 2 * MINUTE }) ===
+      undefined
   ) {
     throw new Stay(
       "The new steering rules could not be downloaded, so your old rules stay on, unchanged. Try again later.",
@@ -633,7 +675,9 @@ function mergeEdit(
   status: string,
 ): void {
   const mine = join(place.root, path);
-  const base = tryGit(place, ["show", `${head}:${path}`]);
+  // Latin-1 keeps every byte of whatever encoding the file is in.
+  const bytes = { encoding: "latin1" } as const;
+  const base = tryGit(place, ["show", `${head}:${path}`], {}, bytes);
   if (
     status !== "M" ||
     base === undefined ||
@@ -644,11 +688,11 @@ function mergeEdit(
     throw ownFile(path);
   }
   const baseFile = `${next}.pi-steering-base`;
-  writeFileSync(baseFile, base);
-  const merged = run("git", ["merge-file", "-p", mine, baseFile, next]);
+  writeFileSync(baseFile, base, bytes);
+  const merged = run("git", ["merge-file", "-p", mine, baseFile, next], bytes);
   rmSync(baseFile);
   if (!merged.ok) throw ownFile(path);
-  writeFileSync(next, merged.out);
+  writeFileSync(next, merged.out, bytes);
 }
 
 /** `[path, status letter]` for a `git diff`, renames as delete plus add. */
@@ -824,17 +868,27 @@ function movedPackages(place: Place, stage: string): string[] {
  * The new rules load, and fail no test that the old ones pass. A folder's
  * tests also meet the machine they run on, so a test can be red here before
  * any update; blocking on those would stop every update, for ever.
- * Returns how many tests were already failing.
+ * Returns what to tell the owner about it, and the rules that went away.
  */
-function prove(place: Place, stage: string, head: string): number {
+function prove(
+  place: Place,
+  stage: string,
+  head: string,
+): { tests: string; gone: string[] } {
   const failed = () =>
     new Stay(
       `The new steering rules did not pass their tests, so your old rules stay on, unchanged. What failed is in ${place.log}.`,
     );
   const agent = join(stage, place.prefix);
-  if (!loads(place, agent)) throw failed();
+  const names = ruleNames(place, agent);
+  if (names === undefined) throw failed();
+  const had = ruleNames(place, liveAgent(place)) ?? new Set();
+  const gone = [...had].filter((name) => !names.has(name));
+  if (testScript(agent) === undefined) {
+    return { tests: "They load. They have no tests of their own.", gone };
+  }
   const now = failingTests(place, agent);
-  if (now === undefined) return 0;
+  if (now === undefined) return { tests: "They pass their tests.", gone };
   if (now.size === 0) throw failed();
 
   const old = `${stage}-old`;
@@ -842,7 +896,13 @@ function prove(place: Place, stage: string, head: string): number {
     build(place, old, head, head);
     const before = failingTests(place, join(old, place.prefix));
     const broken = [...now].filter((name) => !before?.has(name));
-    if (broken.length === 0) return now.size;
+    if (broken.length === 0) {
+      return {
+        tests:
+          "Nothing that worked before fails now, but some tests already failed on this computer with your old rules, and still do.",
+        gone,
+      };
+    }
     appendFileSync(
       place.log,
       `\nThese fail with the new rules and not with the old ones:\n${broken.join("\n")}\n`,
@@ -853,6 +913,13 @@ function prove(place: Place, stage: string, head: string): number {
   }
 }
 
+function testScript(agent: string): string | undefined {
+  const { scripts } = readJson(join(agent, "steering", "package.json"), {}) as {
+    scripts?: { test?: string };
+  };
+  return scripts?.test;
+}
+
 /**
  * Run the folder's own "test" script. Undefined when it passes (or there is
  * none), else the names of the failing tests as node:test and TAP print
@@ -860,10 +927,7 @@ function prove(place: Place, stage: string, head: string): number {
  */
 function failingTests(place: Place, agent: string): Set<string> | undefined {
   const steering = join(agent, "steering");
-  const { scripts } = readJson(join(steering, "package.json"), {}) as {
-    scripts?: { test?: string };
-  };
-  if (scripts?.test === undefined) return undefined;
+  if (testScript(agent) === undefined) return undefined;
   const [file, ...rest] = packageCommand(agent) as [string, ...string[]];
   const args = [...rest, "run", "test"];
   const result = child(place, file, args, steering, agent, 20 * MINUTE);
@@ -878,8 +942,11 @@ function failingTests(place: Place, agent: string): Set<string> | undefined {
   return names;
 }
 
-/** The rules load, through the engine beside them, and there are some. */
-function loads(place: Place, agent: string): boolean {
+/**
+ * The rules that are in force, as the engine beside them loads them, or
+ * undefined when they do not load or there are none.
+ */
+function ruleNames(place: Place, agent: string): Set<string> | undefined {
   const cli = join(
     agent,
     "npm",
@@ -897,12 +964,18 @@ function loads(place: Place, agent: string): boolean {
     agent,
     2 * MINUTE,
   );
-  if (!list.ok) return false;
+  if (!list.ok) return undefined;
   try {
-    const { plugins, userRules } = JSON.parse(list.out);
-    return plugins.length + userRules.length > 0;
+    const { plugins, userRules, disabled } = JSON.parse(list.out);
+    const names = new Set<string>();
+    for (const plugin of [...plugins, { rules: userRules }]) {
+      if (disabled.plugins.includes(plugin.name)) continue;
+      for (const { name } of plugin.rules) names.add(name);
+    }
+    for (const name of disabled.rules) names.delete(name);
+    return names.size > 0 ? names : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -914,17 +987,14 @@ function fingerprint(place: Place): string {
   const own = git(place, [
     "ls-files",
     "--others",
-    "--directory",
     "-z",
     "--",
     `${place.prefix}steering/`,
+    ":(exclude,glob)**/node_modules/**",
   ]);
   for (const entry of split(own)) {
-    const path = join(place.root, entry);
-    const { mtimeMs, size } = lstatSync(path);
-    hash.update(entry);
-    // Tests write caches into untracked folders; a file is the owner's.
-    if (!entry.endsWith("/")) hash.update(`${mtimeMs} ${size}`);
+    const { mtimeMs, ctimeMs, size } = lstatSync(join(place.root, entry));
+    hash.update(`${entry} ${mtimeMs} ${ctimeMs} ${size}\0`);
   }
   return hash.digest("hex");
 }
@@ -991,7 +1061,13 @@ function swap(
     if (live === null) mkdirSync(dirname(join(place.root, path)), RECURSIVE);
     if (next === null) mkdirSync(dirname(join(stage, path)), RECURSIVE);
   }
-  writeFileSync(journalPath(place), JSON.stringify(journal), { flush: true });
+  // After a power cut the journal must not point at files that never got
+  // to the disk, nor be half a journal.
+  if (process.platform === "linux") run("sync", ["-f", stage]);
+  else run("sync", []);
+  const draft = `${journalPath(place)}.new`;
+  writeFileSync(draft, JSON.stringify(journal), { flush: true });
+  renameSync(draft, journalPath(place));
 
   // A Ctrl-C from here on would leave the last steps to the next run.
   const hold = () => {};
@@ -1004,16 +1080,17 @@ function swap(
       ),
     );
     if (!done.ok) throw new Error(done.err.trim());
-    moveHead(place, plan.target, plan.head);
-    if (!loads(place, liveAgent(place))) {
+    settleHead(place, journal, plan.target);
+    if (ruleNames(place, liveAgent(place)) === undefined) {
       throw new Error("the rules did not load once they were in place");
     }
     rmSync(journalPath(place));
   } catch (error) {
     appendFileSync(place.log, `${String(error)}\n`);
-    rollBack(place, journal);
+    const own = rollBack(place, journal);
+    rmSync(journalPath(place));
     throw new Stay(
-      `The other rules could not be put in place, so the ones you had are back on. What happened is in ${place.log}.`,
+      `The other rules could not be put in place, so the ones you had are back on${own.length === 0 ? "" : `, except for what was changed in between and stays as it is now: ${own.join(", ")}`}. What happened is in ${place.log}.`,
     );
   } finally {
     for (const signal of signals) process.off(signal, hold);
@@ -1035,69 +1112,89 @@ function toMove(
   };
 }
 
-/** Whether the live path now is what the journal says would come in. */
-function isDone(place: Place, { path, live, next }: Step): boolean {
-  return live !== next && fileId(join(place.root, path)) === next;
+/**
+ * Which side of the exchange the live path is on. "own" is neither: the
+ * owner (or an editor that saves by replacing the file) put it there since.
+ */
+function sideOf(place: Place, step: Step): "old" | "new" | "own" {
+  const now = fileId(join(place.root, step.path));
+  if (now === step.live) return "old";
+  return now === step.next ? "new" : "own";
 }
 
-/** Undo the steps that were done, newest first. */
-function rollBack(place: Place, journal: Journal): void {
+/**
+ * Undo the steps that were done, newest first. Returns the paths left as
+ * they are, because the owner changed them in between.
+ */
+function rollBack(place: Place, journal: Journal): string[] {
+  const own: string[] = [];
   let whole = true;
   for (const step of [...journal.steps].reverse()) {
-    if (!isDone(place, step)) continue;
+    const side = sideOf(place, step);
+    if (side === "own") own.push(step.path);
+    if (side !== "new") continue;
     const back = movePaths([toMove(place, journal, step, step.next !== null)]);
     if (back.ok) continue;
     whole = false;
     appendFileSync(place.log, `back: ${back.err}\n`);
   }
-  if (git(place, ["rev-parse", "HEAD"]).trim() !== journal.head) {
-    moveHead(place, journal.head, journal.target);
-  }
   if (!whole) {
     throw new Stay(
-      `The rules update stopped halfway and could not be put back. The next run tries again. What happened is in ${place.log}.`,
+      `A rules update stopped halfway and could not be put back. The next run tries again. What happened is in ${place.log}.`,
     );
   }
-  rmSync(journalPath(place));
+  settleHead(place, journal, journal.head);
+  return own;
 }
 
 /**
- * A run that was killed during the exchange left its journal. When only the
- * end was missing, finish it; else put the old files back. The other tree
- * is set aside, not deleted: something may have been edited in between.
+ * A run that was killed during the exchange left its journal. When every
+ * file is in and the rules load, finish it; else put the old files back.
+ * The other tree is set aside, not deleted: something may have been edited
+ * in between. The journal goes last, so this can be cut off too.
  */
 function recover(place: Place, say: (line: string) => void): void {
-  let journal: Journal;
-  try {
-    journal = readJson(journalPath(place)) as unknown as Journal;
-  } catch {
-    rmSync(journalPath(place), { force: true });
-    return;
-  }
-  const { stage, head, target, steps } = journal;
+  if (!existsSync(journalPath(place))) return;
+  const journal = readJson(journalPath(place)) as unknown as Journal;
+  const aside = join(place.work, `cut-off-${basename(journal.stage)}`);
+  const setAside = () => {
+    if (existsSync(journal.stage)) renameSync(journal.stage, aside);
+    rmSync(journalPath(place));
+  };
   const now = git(place, ["rev-parse", "HEAD"]).trim();
-  const done = steps.filter((step) => isDone(place, step));
-  if (done.length === 0 || (now !== head && now !== target)) {
-    // Never started, or the owner has committed since: theirs to keep.
-    rmSync(journalPath(place));
-  } else if (done.length === steps.length) {
-    if (now !== target) moveHead(place, target, head);
-    rmSync(journalPath(place));
-    say(
-      "An earlier rules update was cut off at its last step. It is finished now.",
-    );
-  } else {
-    rollBack(place, journal);
-    renameSync(stage, join(place.work, `cut-off-${basename(stage)}`));
-    say(
-      "An earlier rules update was cut off halfway. The rules you had before it are back, whole.",
+  if (now !== journal.head && now !== journal.target) {
+    setAside();
+    throw new Stay(
+      `An earlier rules update was cut off halfway, and ${place.root} has other commits since, so its files were left as they are now. Check them with: git -C ${place.root} status. The files from the other side of that update are in ${aside}.`,
     );
   }
+  const sides = new Set(journal.steps.map((step) => sideOf(place, step)));
+  if (sides.has("new") && !sides.has("old")) {
+    settleHead(place, journal, journal.target);
+    if (ruleNames(place, liveAgent(place)) !== undefined) {
+      rmSync(journalPath(place));
+      say(
+        "An earlier rules update was cut off at its last step. It is finished now.",
+      );
+      return;
+    }
+  }
+  const own = rollBack(place, journal);
+  setAside();
+  say(
+    own.length === 0
+      ? "An earlier rules update was cut off halfway. The rules you had before it are back, whole."
+      : `An earlier rules update was cut off halfway. The rules you had before it are back, except for what was changed in between and stays as it is now: ${own.join(", ")}.`,
+  );
 }
 
-function moveHead(place: Place, to: string, from: string): void {
-  if (to === from) return;
-  git(place, ["update-ref", "-m", "pi-steering update", "HEAD", to, from]);
+/** HEAD and the index, for a checkout whose files are at `to`. */
+function settleHead(place: Place, journal: Journal, to: string): void {
+  if (journal.head === journal.target) return;
+  const now = git(place, ["rev-parse", "HEAD"]).trim();
+  if (now !== to) {
+    git(place, ["update-ref", "-m", "pi-steering update", "HEAD", to, now]);
+  }
   git(place, ["read-tree", to]);
   tryGit(place, ["update-index", "-q", "--refresh"]);
 }
@@ -1160,6 +1257,8 @@ function run(
     readonly timeout?: number;
     readonly log?: string;
     readonly input?: string;
+    readonly encoding?: "utf8" | "latin1";
+    readonly killSignal?: NodeJS.Signals;
   } = {},
 ): Run {
   const left = Math.max(1, deadline - Date.now());
@@ -1173,7 +1272,8 @@ function run(
     cwd: options.cwd,
     env: { ...env, GIT_TERMINAL_PROMPT: "0", ...options.env },
     timeout: Math.min(options.timeout ?? 5 * MINUTE, left),
-    encoding: "utf8",
+    encoding: options.encoding ?? "utf8",
+    killSignal: options.killSignal ?? "SIGTERM",
     maxBuffer: 256 * 1024 * 1024,
     ...(options.input === undefined ? {} : { input: options.input }),
     stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
@@ -1206,6 +1306,7 @@ function child(
   return run(file, args, {
     cwd,
     timeout,
+    killSignal: "SIGKILL",
     log: place.log,
     env: {
       ...env,
@@ -1218,11 +1319,12 @@ function tryGit(
   place: Place,
   args: string[],
   env: Record<string, string> = {},
+  options: { timeout?: number; encoding?: "latin1" } = {},
 ): string | undefined {
   const result = run(
     "git",
     ["-c", "core.hooksPath=/dev/null", "-C", place.root, ...args],
-    { env },
+    { ...options, env },
   );
   if (!result.ok && result.err !== "") {
     appendFileSync(place.log, `$ git ${args.join(" ")}\n${result.err}`);

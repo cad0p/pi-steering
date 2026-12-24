@@ -73,12 +73,12 @@ function undo(): UpdateResult {
 /** An update in its own process, killed (-9) after that many moves. */
 function killedUpdate(moves: number): void {
   write(base, { cut: String(moves) });
-  const { signal } = spawnSync(process.execPath, [
+  const child = spawnSync(process.execPath, [
     ...["--input-type=module", "-e"],
     `import { runUpdate } from ${JSON.stringify(import.meta.resolve("./update.ts"))};
-     runUpdate({ agentDir: ${JSON.stringify(agentDir)}, say() {} });`,
+     console.log(runUpdate({ agentDir: ${JSON.stringify(agentDir)}, say() {} }));`,
   ]);
-  assert.equal(signal, "SIGKILL");
+  assert.equal(child.signal, "SIGKILL", `${child.stdout}${child.stderr}`);
   rmSync(join(base, "cut"));
 }
 
@@ -100,8 +100,8 @@ beforeEach(() => {
     "bin/pi": "#!/bin/sh\n[ ! -e $PI_FAILS ]\n",
     "bin/npm": "#!/bin/sh\nexec sh ./check.sh\n",
     // With a "cut" file: only so many of the moves, then the caller dies.
-    "bin/perl": `#!/bin/sh
-PATH=${saved["PATH"]}
+    "bin/perl": `#!/bin/bash
+PATH="${saved["PATH"]}"
 [ -e ${base}/cut ] || exec perl "$@"
 cat > ${base}/moves
 [ "$(tr -cd '\\0' < ${base}/moves | wc -c)" -gt 2 ] || exec perl "$@" < ${base}/moves
@@ -133,7 +133,8 @@ kill -9 $PPID
     [engine]: `
       const text = require("node:fs").readFileSync(process.env.PI_CODING_AGENT_DIR + "/steering/index.ts", "utf8");
       if (text.includes("broken")) process.exit(1);
-      console.log(JSON.stringify({ plugins: [], userRules: [text] }));
+      const userRules = text.slice(10).trim().split(", ").map((name) => ({ name }));
+      console.log(JSON.stringify({ plugins: [], userRules, disabled: { rules: [], plugins: [] } }));
     `,
   });
 });
@@ -304,6 +305,81 @@ describe("pi-steering update", () => {
     assert.equal(git(mine, "status", "--short"), "");
     assert.equal(undo().status, "done");
     assert.equal(live(RULES), OLD);
+  });
+
+  it("recovers from a second kill, during the recovery itself", () => {
+    const head = git(mine, "rev-parse", "HEAD").trim();
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    const target = git(theirs, "rev-parse", "HEAD").trim();
+    const settled = () => {
+      assert.equal(git(mine, "status", "--short"), "");
+      assert.equal(live(RULES), git(mine, "show", `HEAD:${RULES}`));
+    };
+    // Files back, HEAD not yet.
+    killedUpdate(0);
+    git(mine, "update-ref", "HEAD", target);
+    write(base, { "pi-fails": "" });
+    assert.equal(update().status, "refused");
+    assert.equal(git(mine, "rev-parse", "HEAD").trim(), head);
+    settled();
+    // Files in, HEAD too, the index not yet.
+    rmSync(join(base, "pi-fails"));
+    killedUpdate(2);
+    git(mine, "update-ref", "HEAD", target);
+    assert.equal(update().status, "done");
+    assert.equal(live(RULES), NEW);
+    settled();
+  });
+
+  it("says so when the owner committed onto a half update", () => {
+    publish({ [RULES]: NEW, "agent/lib/fresh.ts": "// fresh\n" });
+    killedUpdate(1);
+    git(mine, "commit", "-q", "--allow-empty", "-m", "mine");
+    const { status, message } = update();
+    assert.equal(status, "refused");
+    const aside = /are in (.*)\.$/.exec(message)?.[1] ?? "";
+    assert.equal(readFileSync(join(aside, RULES), "utf8"), NEW);
+    assert.equal(live(RULES), OLD);
+    assert.match(update().message, /not in your repository yet/);
+  });
+
+  it("keeps a file the owner made while the tests ran", () => {
+    for (const path of ["agent/lib/fresh.ts", "agent/steering/own/x.ts"]) {
+      write(mine, { "agent/steering/own/y.ts": "// mine\n" });
+      const file = join(mine, path);
+      publish({
+        [RULES]: `${NEW}// ${path}\n`,
+        "agent/lib/fresh.ts": "// fresh\n",
+        "agent/steering/check.sh": `mkdir -p '${dirname(file)}'; echo mine > '${file}'\n`,
+      });
+      const { status, message } = update();
+      assert.equal(status, "refused");
+      assert.match(message, /^Something changed beside your rules/);
+      assert.equal(readFileSync(file, "utf8"), "mine\n");
+      assert.equal(live(RULES), OLD);
+      rmSync(file);
+    }
+  });
+
+  it("names the rules that went away, and says when nothing was tested", () => {
+    publish({
+      [RULES]: "// rules: two\n",
+      "agent/steering/package.json": "{}",
+    });
+    const { message } = update();
+    assert.match(message, /^They load\. They have no tests of their own\.$/m);
+    assert.match(
+      message,
+      /^These rules are not in the new version any more: one\.$/m,
+    );
+  });
+
+  it("refuses while git hides an edit from it", () => {
+    write(mine, { "agent/steering/helper.ts": "// hidden\n" });
+    git(mine, "update-index", "--skip-worktree", "agent/steering/helper.ts");
+    publish({ [RULES]: NEW });
+    assert.match(update().message, /^Git was told to overlook your changes to/);
+    assert.equal(live("agent/steering/helper.ts"), "// hidden\n");
   });
 
   it("tells a setup it cannot update from rules it refused", () => {

@@ -107,6 +107,8 @@ import { isClean } from "./predicates/is-clean.ts";
 import { isForcePush } from "./predicates/is-force-push.ts";
 import { remote } from "./predicates/remote.ts";
 import { upstream } from "./predicates/upstream.ts";
+import { carriesWrappedCommit } from "./predicates/wrapped-commit.ts";
+import { noCommitInWrapper } from "./rules/no-commit-in-wrapper.ts";
 import { noForcePush } from "./rules/no-force-push.ts";
 import { noHardReset } from "./rules/no-hard-reset.ts";
 import { noMainCommit } from "./rules/no-main-commit.ts";
@@ -222,6 +224,15 @@ declare global {
      * `./predicates/first-commit.ts` for the full clause list.
      */
     isFirstCommit: PredicateShape<boolean>;
+
+    /**
+     * `when.carriesWrappedCommit` — `true` when this ref is a WRAPPER
+     * (`env`, `sh`, `bash`, `sudo`, `xargs`, `eval`, `command`, …) whose
+     * payload names a `git commit`. Boolean leaf. Reads `ctx.input.args`
+     * only, so it is usable on the match-all arm without declaring a
+     * basename another plugin may already declare.
+     */
+    carriesWrappedCommit: PredicateShape<boolean>;
   }
 }
 
@@ -244,6 +255,7 @@ export const predicates: Record<string, AnyPredicateHandler> = {
   isClean,
   isForcePush,
   isFirstCommit,
+  carriesWrappedCommit,
   remote,
 };
 
@@ -269,6 +281,9 @@ export const predicates: Record<string, AnyPredicateHandler> = {
 export const rules = [
   noMainCommitGithub,
   noMainCommit,
+  // The wrapper rail sits right after the pair it protects: a commit it
+  // refuses is one the pair may never have read the repository for.
+  noCommitInWrapper,
   noForcePush,
   noHardReset,
 ] as const satisfies readonly Rule[];
@@ -339,6 +354,7 @@ export { isClean } from "./predicates/is-clean.ts";
 export { isForcePush } from "./predicates/is-force-push.ts";
 export { remote } from "./predicates/remote.ts";
 export { upstream } from "./predicates/upstream.ts";
+export { carriesWrappedCommit } from "./predicates/wrapped-commit.ts";
 // Named re-exports for consumers that want to pick pieces (e.g. a
 // test harness constructing a minimal config that uses only the
 // `branch` predicate without the shipped rule).
@@ -347,4 +363,10 @@ export {
   NO_CHECKOUT_IN_CHAIN,
 } from "./trackers/branch-tracker.ts";
 export { gitCwdExtensions } from "./trackers/cwd-extensions.ts";
-export { noForcePush, noHardReset, noMainCommit, noMainCommitGithub };
+export {
+  noCommitInWrapper,
+  noForcePush,
+  noHardReset,
+  noMainCommit,
+  noMainCommitGithub,
+};

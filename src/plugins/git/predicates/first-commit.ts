@@ -82,6 +82,9 @@ import {
  * walker's per-ref env snapshot (`export GIT_DIR=x; git commit`,
  * `ctx.walkerState.env`).
  */
+/** Session-entry type that marks a consumed first-commit allowance. */
+const FIRST_COMMIT_MARKER = "git:first-commit-allowance";
+
 const REPOSITORY_ENV_KEYS = [
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -142,10 +145,32 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
     if (ctx.command.hasEnvAssignment(key)) return "unknown";
     if (ctx.walkerState?.env?.get(key) !== undefined) return "unknown";
   }
+  // The session's own environment: one of the SELECTING GIT_* keys left in
+  // pi's process moves the commit out of the repository every read below would
+  // describe. The other GIT_* names (GIT_PAGER, GIT_ASKPASS, GIT_EDITOR,
+  // GIT_TERMINAL_PROMPT …) select nothing and must not refuse a bootstrap.
+  for (const key of REPOSITORY_ENV_KEYS) {
+    if (process.env[key] !== undefined) return "unknown";
+  }
+  // A DIRECT call only (main's ruling, 2026-12-24): a repository or config
+  // selector means the commit targets something this predicate would have
+  // to guess at, and guessing is what the carve-out may never do. Wrappers
+  // are refused by `no-commit-in-wrapper`, which sees them as their own ref.
+  for (const word of ctx.input.args ?? []) {
+    const token = word.text ?? "";
+    if (
+      /^--(?:git-dir|work-tree|bare|namespace|config-env)(?:=|$)/.test(token)
+    ) {
+      return false;
+    }
+    if (token === "-C" || token === "-c") return false;
+  }
 
   const repository = await effectiveGitRepository(ctx);
   if (repository === null) return "unknown";
   const recipe = readRecipe(repository);
+  const repoKey =
+    "gitDir" in repository.read ? repository.read.gitDir : repository.read.cwd;
   const read = (args: readonly string[]) => readGit(ctx, recipe, args);
 
   const insideWorkTree = await read(["rev-parse", "--is-inside-work-tree"]);
@@ -199,6 +224,37 @@ async function firstCommit(ctx: PredicateContext): Promise<PredicateVerdict> {
   if (remotes === null) return "unknown";
   if (remotes.code !== 0) return "unknown";
   if (remotes.stdout !== "") return false;
+
+  // No commit OBJECT at all. This is what answers the repository whose refs
+  // and reflogs were wiped after it had history (`core.logAllRefUpdates=false`,
+  // `update-ref -d`, an expired reflog): the objects are still there unless git
+  // pruned them, and a pruned repository has no history left to land on.
+  const objects = await read([
+    "cat-file",
+    "--batch-all-objects",
+    "--batch-check=%(objecttype)",
+  ]);
+  if (objects === null) return "unknown";
+  if (objects.code !== 0) return "unknown";
+  if (objects.stdout.split("\n").some((line) => line.trim() === "commit")) {
+    return false;
+  }
+
+  // ONE commit per turn per repository: two `git commit` refs in one tool
+  // call would both read the same empty repository, and the second is not a
+  // first commit. The allowance is consumed here, before the command runs —
+  // if it then fails, the next turn may try again.
+  const used = ctx
+    .findEntries<{ repo: string; loop: number }>(FIRST_COMMIT_MARKER)
+    .some(
+      (entry) =>
+        entry.data?.repo === repoKey && entry.data?.loop === ctx.agentLoopIndex,
+    );
+  if (used) return false;
+  ctx.appendEntry(FIRST_COMMIT_MARKER, {
+    repo: repoKey,
+    loop: ctx.agentLoopIndex,
+  });
 
   return true;
 }

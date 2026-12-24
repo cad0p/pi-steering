@@ -28,6 +28,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { EVALUATOR_BUILTIN_TRACKERS } from "./evaluator.ts";
+import { sessionAgentDir } from "./internal/session-agent-dir.ts";
 import { runMergerPipeline } from "./internal/session-runtime.ts";
 import { formatTrackerNameCollisionMessage } from "./plugin-merger.ts";
 import type {
@@ -688,7 +689,8 @@ export async function loadConfigs(
     );
   }
   await loadLayer(
-    plan.globalDir,
+    // An open process keeps the rules it started with across an update.
+    sessionAgentDir(plan.globalDir),
     "steering",
     layers,
     diagnostics,

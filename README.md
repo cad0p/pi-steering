@@ -982,6 +982,40 @@ pi-steering list --format=json
 
 No config → "No steering config found." and exit 0.
 
+### `pi-steering update`
+
+Bring in the newest version of your global rules, or leave the ones you have exactly as they are:
+
+```bash
+$ pi-steering update
+Looking for new steering rules...
+Testing the new rules before they replace yours...
+New steering rules are in.
+They pass their tests.
+Pi sessions that are open now keep the old rules until you close and reopen them.
+The rest of /home/you/.pi came along, as with a git pull: 3 files outside the rules folder.
+Your own files and edits that are not committed yet are still there.
+To go back to the rules you had: ~/.pi/agent/npm/node_modules/.bin/pi-steering update --undo
+```
+
+It works when `<agentDir>/steering/` is tracked in a git checkout whose branch follows your own repository. The whole checkout moves forward, as with `git pull --ff-only`, because rules import files and packages beside them. What differs from a pull:
+
+- **Tested first.** The update is built in a private copy (inside the checkout's git directory), with your untracked files and uncommitted edits in it. The rules must load there, and the folder's own `test` script must not fail a test that your current rules pass. If anything goes wrong, or it takes longer than 15 minutes, nothing is replaced and one sentence says so. Rules that are not in the new version any more are named.
+- **The packages move with the rules.** pi itself updates, in that copy, pi-steering and every package your rules import. It uses the sources in your pi settings, so `@next` follows `next` and an exact version stays pinned.
+- **No moment without rules.** Everything that changed is swapped in one go, each folder in one kernel step (Linux and macOS, through `perl`). If the computer dies in the middle, the next run finishes the swap or puts the old files back. The other side of such a swap is kept in the checkout's git directory (the last three), and the message names the folder.
+- **Your files stay yours.** If you and the update changed the same lines, or both have a file of the same name, yours stays and no new rules come in.
+- **Open sessions keep the old rules**, for their subagents and on `/reload` too, until pi is restarted. The last three replaced trees are kept for them.
+
+`pi-steering update --undo` puts back the rules, packages and files from before the last update, and keeps what you edited since. It works without a network, until you commit or pull something else into the checkout.
+
+#### Together with `pi update`
+
+pi has no hook for `pi update`, so nothing calls this by itself. If you start pi through a launcher script of your own, let it run `pi-steering update --if-auto` before `pi update`:
+
+- `--if-auto` does nothing until you switch it on with `pi-steering update --auto on` (which also updates now). `--auto off` switches it off, `--auto` says what is set. The setting is per computer, in the checkout's own git config.
+- Exit code 3 means the new rules were refused. Do not update pi's packages then, because your rules run on them. On any other failure go on as usual.
+- Skip it when `PI_STEERING_UPDATING` is set: the command runs `pi update <package>` inside its copy.
+
 ### `pi-steering import-json`
 
 One-shot conversion from a v1 JSON config to a v0.1.0 TypeScript config:

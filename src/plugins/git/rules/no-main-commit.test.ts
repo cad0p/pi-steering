@@ -222,6 +222,15 @@ describe("rules: no-main-commit shape", () => {
     const when = rule.when as Record<string, unknown>;
     assert.equal(when["subcommand"], "commit");
     assert.ok("branch" in when);
+    // The one carve-out, named as a REGISTERED predicate (never an inline
+    // `condition:` closure): a repository with no commits may make its
+    // first one here. `false` is what the rule fires ON, so the exemption
+    // is the value the leaf reports only when every clause holds.
+    assert.equal(when["isFirstCommit"], false);
+    assert.ok(
+      !("condition" in when),
+      "a shipped rule names a registered predicate, not an inline condition:",
+    );
   });
 
   it("fires on `git commit` when branch predicate resolves to main", async () => {

@@ -165,7 +165,7 @@ describe("first-commit: the one allowed shape", () => {
         "git commit -m 'first'",
         "/new",
       ),
-      false,
+      true,
     );
   });
 
@@ -177,7 +177,7 @@ describe("first-commit: the one allowed shape", () => {
     );
   });
 
-  it("reads the repository the command targets: a fresh -C target is allowed", async () => {
+  it("refuses a -C target even when it is fresh (direct calls only, main 2026-12-24)", async () => {
     const repos = new Map([
       ["/session", { branch: "main", gitDir: "/session/.git", commits: 3 }],
       ["/new", freshRepo("/new")],

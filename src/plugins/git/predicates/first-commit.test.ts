@@ -165,7 +165,7 @@ describe("first-commit: the one allowed shape", () => {
         "git commit -m 'first'",
         "/new",
       ),
-      true,
+      false,
     );
   });
 

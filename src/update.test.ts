@@ -140,7 +140,10 @@ kill -9 $PPID
 });
 
 afterEach(() => {
-  process.env = { ...saved };
+  // In place: Node 24 gives a child without an env option the original
+  // process.env, not an object that replaced it.
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, saved);
   rmSync(base, { recursive: true, force: true });
 });
 

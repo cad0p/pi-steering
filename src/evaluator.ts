@@ -180,6 +180,7 @@ export interface EvaluatorRuntime {
     event: SteeringToolCallEvent,
     ctx: EvaluatorContext,
     agentLoopIndex: number,
+    disabledRules?: readonly string[],
   ): Promise<SteeringToolCallResult | void>;
 }
 
@@ -641,7 +642,7 @@ export function buildEvaluator(
   collectExemptions(resolved.exemptions);
 
   return {
-    evaluate: (event, ctx, agentLoopIndex) =>
+    evaluate: (event, ctx, agentLoopIndex, disabledRules) =>
       evaluateEvent(
         event,
         ctx,
@@ -655,6 +656,7 @@ export function buildEvaluator(
         allObservers,
         exemptionMap,
         resolved.cliDescriptors,
+        disabledRules,
       ),
   };
 }
@@ -1421,6 +1423,7 @@ async function evaluateEvent(
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
   descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
+  disabledRules: readonly string[] = [],
 ): Promise<SteeringToolCallResult | void> {
   // Top-level fail-closed wrap (S1). If the engine's own scaffolding
   // throws — parse errors, walker bugs, corrupted session JSONL, etc.
@@ -1443,6 +1446,7 @@ async function evaluateEvent(
       allObservers,
       exemptions,
       descriptors,
+      disabledRules,
     );
   } catch (err) {
     // Rule-tagged descriptor block (issue #107): the per-ref binding
@@ -1484,7 +1488,17 @@ async function evaluateEventInner(
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
   descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
+  disabledRules: readonly string[] = [],
 ): Promise<SteeringToolCallResult | void> {
+  // A CALLER'S OWN LOOSENING (cli-repo-steering-b, 2026-12-25): rule
+  // names dropped FOR THIS CALL ONLY, additive to the config's
+  // `disabledRules` and applied at the same point in the walk — a
+  // dropped rule cannot fire, its exemption clauses are not consulted,
+  // and no override audit or onFire runs for it. An unknown name is
+  // inert. This is what lets a host apply a decision made elsewhere
+  // (a folder's own steering config judged in another process) without
+  // building a second engine with a second key.
+  const dropped = disabledRules.length === 0 ? undefined : new Set(disabledRules);
   // Shared per-call closures: exec memoized by (cmd, args, cwd);
   // findEntries reads the current session JSONL on demand; appendEntry
   // auto-tags writes with `_agentLoopIndex` so rules using
@@ -1533,6 +1547,7 @@ async function evaluateEventInner(
 
   for (const rule of rules) {
     if (rule.tool !== event.toolName) continue;
+    if (dropped !== undefined && dropped.has(rule.name)) continue;
 
     if (rule.tool === "bash") {
       if (!bashEvent) continue;

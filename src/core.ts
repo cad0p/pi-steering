@@ -64,6 +64,23 @@ export function engineFailureReason(diagnostics: string): string {
   );
 }
 
+/**
+ * One evaluation's own options (cli-repo-steering-b, 2026-12-25).
+ *
+ * A host that has decided some rule names do not apply to THIS call --
+ * Pi Roam's and pc-agentd's folder-level steering, where a folder's own
+ * config is judged in the dev zone and its verdict comes back as a name
+ * list -- can drop them here instead of building a second engine per
+ * name set. The list is additive to the config's own `disabledRules`
+ * and has the same effect at the same point: a dropped rule never
+ * fires, its exemption clauses are never consulted, and its override
+ * audit and `onFire` never run. A name that matches nothing is inert.
+ */
+export interface SteeringEvaluationOptions {
+  /** Rule names to drop for this call only. Never adds a rule, never changes a load. */
+  readonly disabledRules?: readonly string[];
+}
+
 export interface SteeringEngineOptions {
   /** Directory holding the root layer's `steering/` slot; defaults to the CLI agent dir. */
   agentDir?: string;
@@ -86,6 +103,7 @@ export interface SteeringEngine {
   evaluate(
     event: SteeringToolCallEvent,
     agentLoopIndex?: number,
+    options?: SteeringEvaluationOptions,
   ): Promise<SteeringToolCallResult | void>;
   dispatch(
     event: SteeringToolResultEvent,
@@ -163,7 +181,7 @@ export async function createSteeringEngine(
   const failure = loadError;
   return {
     loadError: failure,
-    evaluate: (event, agentLoopIndex = 0) => {
+    evaluate: (event, agentLoopIndex = 0, options) => {
       if (built === null) {
         if (failure !== null && MUTATING_TOOLS.has(event.toolName)) {
           return Promise.resolve({
@@ -173,7 +191,12 @@ export async function createSteeringEngine(
         }
         return Promise.resolve(undefined);
       }
-      return built.evaluator.evaluate(event, ctxForCall(), agentLoopIndex);
+      return built.evaluator.evaluate(
+        event,
+        ctxForCall(),
+        agentLoopIndex,
+        options?.disabledRules,
+      );
     },
     dispatch: (event, agentLoopIndex = 0) => {
       if (built === null) return Promise.resolve();

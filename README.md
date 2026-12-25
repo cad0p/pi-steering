@@ -837,6 +837,20 @@ Inside `defineConfig`, `exemptions[].rule` is typo-checked against the same rule
 
 `pi-steering list` renders the merged Exemptions section (only when non-empty) and the JSON output carries an additive `exemptions` key; see the [CLI](#cli) section.
 
+### A host's own loosening, for one call
+
+A host that has decided some rule names do not apply to a particular call can say so at evaluation time instead of building a second engine:
+
+```ts
+// core: the options are this call's only
+await engine.evaluate(event, agentLoopIndex, { disabledRules: ["no-rm-rf-home"] });
+
+// durable adapter: the same field on the call's context
+await steering.beforeTool(call, { cwd, conversationId, disabledRules: ["no-rm-rf-home"] });
+```
+
+The list is additive to the config's own `disabledRules` and lands at the same point in the walk: a dropped rule never fires, its exemption clauses are never consulted, and its override audit and `onFire` never run. An unknown name is inert, an absent list changes nothing, and no load is affected — one engine per conversation and folder stays enough. Pi Roam and pc-agentd use it for a repository's own `.pi/steering`: the folder's config is judged where the folder is and comes back as the names it turns off or replaces, so a folder can loosen the release's rules exactly as it does in the CLI.
+
 ## Walker extensibility
 
 Plugin authors who need a new walker state dimension (something beyond `cwd` / `env` / `branch`) register a `Tracker<T>` under `Plugin.trackers`. The engine composes trackers at config load and feeds the merged map into unbash-walker's `walk()`.

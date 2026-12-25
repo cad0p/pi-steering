@@ -1498,7 +1498,8 @@ async function evaluateEventInner(
   // inert. This is what lets a host apply a decision made elsewhere
   // (a folder's own steering config judged in another process) without
   // building a second engine with a second key.
-  const dropped = disabledRules.length === 0 ? undefined : new Set(disabledRules);
+  const dropped =
+    disabledRules.length === 0 ? undefined : new Set(disabledRules);
   // Shared per-call closures: exec memoized by (cmd, args, cwd);
   // findEntries reads the current session JSONL on demand; appendEntry
   // auto-tags writes with `_agentLoopIndex` so rules using

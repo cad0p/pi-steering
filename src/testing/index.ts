@@ -74,6 +74,7 @@ import {
   formatAggregatedDiagnostics,
   runMergerPipeline,
 } from "../internal/session-runtime.ts";
+import { withTimeLimit } from "../internal/time-limit.ts";
 import { WATCH_DEFAULT_WALK } from "../internal/walk-registry.ts";
 import { extractRefTextsForBash } from "../internal/watch-matcher.ts";
 import {
@@ -1302,7 +1303,7 @@ export async function testObserver(
   const watchMatched = matchesWatch(observer.watch, resolvedEvent, getRefTexts);
 
   if (watchMatched) {
-    await Promise.resolve(observer.onResult(resolvedEvent, ctx));
+    await withTimeLimit(() => observer.onResult(resolvedEvent, ctx));
   }
 
   return { entries: getAppendedEntries(ctx), watchMatched };

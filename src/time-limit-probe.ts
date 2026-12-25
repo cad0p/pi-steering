@@ -123,6 +123,60 @@ out.onFire = await answer({
   );
   out.exemption = result?.block === true ? (result.reason ?? "") : "allowed";
 }
+out.otherCopy = await answer({
+  ...base,
+  name: "r",
+  when: {
+    not: {
+      condition: () => {
+        const err = new Error("from another copy of the package");
+        err.name = "RuleTimeLimitError";
+        throw err;
+      },
+      onUnknown: "allow",
+    },
+  },
+});
+{
+  const start = performance.now();
+  out.overrideScan = await answer(
+    { ...base, name: "r" },
+    { command: `node -v ${"# steering-override: x - y ".repeat(30_000)}` },
+  );
+  out.overrideScanMs = Math.round(performance.now() - start);
+}
+{
+  const seen: string[] = [];
+  const harness = loadHarness({
+    config: {
+      plugins,
+      observers: [
+        { name: "stuck", watch: { toolName: "bash" }, onResult: hang },
+        {
+          name: "next",
+          watch: { toolName: "bash" },
+          onResult: () => {
+            seen.push("next");
+          },
+        },
+      ],
+    } as never,
+  });
+  await harness.dispatch(
+    {
+      type: "tool_result",
+      toolCallId: "t",
+      toolName: "bash",
+      input: { command: "node -v" },
+      content: [],
+      isError: false,
+      details: undefined,
+    } as never,
+    { cwd } as never,
+    0,
+  );
+  out.observers = seen;
+}
 out.afterwards = await answer(
   { ...base, name: "r", when: { condition: () => false } },
   { command: "node -v" },

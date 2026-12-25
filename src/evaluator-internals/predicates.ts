@@ -36,7 +36,7 @@ import type { ResolvedArity } from "../arity.ts";
 import { arityOf, EMPTY_ARITY, resolveDescriptor } from "../arity.ts";
 import { flagPresenceScan } from "../helpers/flags.ts";
 import { isPattern } from "../internal/pattern-utils.ts";
-import { RuleTimeLimitError, withTimeLimit } from "../internal/time-limit.ts";
+import { isTimeLimitError, withTimeLimit } from "../internal/time-limit.ts";
 import type {
   CLIDescriptor,
   CLIFlag,
@@ -1564,7 +1564,7 @@ async function evaluateLeafTrinary(
     );
     return "unknown";
   } catch (err) {
-    if (err instanceof RuleTimeLimitError) throw err;
+    if (isTimeLimitError(err)) throw err;
     const msg =
       err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
     console.warn(
@@ -1724,7 +1724,7 @@ async function evaluateNotBlock(
         const result = await withTimeLimit(() => fn(ctx));
         verdicts.push(Boolean(result));
       } catch (err) {
-        if (err instanceof RuleTimeLimitError) throw err;
+        if (isTimeLimitError(err)) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`
@@ -1979,7 +1979,7 @@ export async function evaluateWhen(
       try {
         verdict = Boolean(await withTimeLimit(() => fn(ctx)));
       } catch (err) {
-        if (err instanceof RuleTimeLimitError) throw err;
+        if (isTimeLimitError(err)) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`

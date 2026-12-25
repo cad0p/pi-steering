@@ -42,6 +42,16 @@ export class RuleTimeLimitError extends Error {
   }
 }
 
+/**
+ * Whether `err` is a {@link RuleTimeLimitError}, by name and not by
+ * class: a plugin may resolve its own copy of this package, and an
+ * error of that copy read as "a predicate threw" would be projected
+ * through `onUnknown`, which may allow the call.
+ */
+export function isTimeLimitError(err: unknown): err is RuleTimeLimitError {
+  return err instanceof Error && err.name === "RuleTimeLimitError";
+}
+
 // The script has to find `fn` from the global scope: `timeout` only
 // covers code the script itself calls. One compiled script, reused.
 const SLOT = Symbol.for("@cad0p/pi-steering/time-limit");

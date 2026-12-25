@@ -202,11 +202,11 @@ The invariant:
   held pi for more than an hour. A rule stopped while DECIDING refuses
   the call, naming itself, whatever its `onUnknown` says: "did not
   fire" would let a command past a guard by being slow to read. A
-  stopped exemption does not exempt, a stopped `reason` / `onFire`
-  keeps the block, a stopped observer is logged.
-  **Gap:** what a predicate does after its first `await` resumes from
-  the microtask queue, outside the limit. Match the command before
-  awaiting.
+  stopped exemption does not exempt, a stopped `reason`, `onFire` or
+  override scan keeps the block, a stopped observer is logged.
+  **Gaps:** what a predicate does after its first `await` resumes from
+  the microtask queue, outside the limit, so match the command before
+  awaiting. The command parser and plugin trackers have no limit.
 
 `ctx.readFile` resolves to `null` instead of throwing, so a predicate
 only has to distinguish "content" from "no content"; the rule's

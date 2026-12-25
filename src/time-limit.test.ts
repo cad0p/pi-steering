@@ -48,6 +48,7 @@ describe("a rule that does not finish", () => {
     "unless",
     "asyncPredicate",
     "writePattern",
+    "otherCopy",
   ]) {
     it(`refuses the call and names the rule: ${site}`, () => {
       assert.match(
@@ -65,6 +66,15 @@ describe("a rule that does not finish", () => {
 
   it("does not exempt when the exemption does not finish", () => {
     assert.match(String(out.exemption), /probe reason/);
+  });
+
+  it("stops the override scan, and the rule's block stands", () => {
+    assert.match(String(out.overrideScan), /probe reason/);
+    assert.ok(Number(out.overrideScanMs) < 10_000, String(out.overrideScanMs));
+  });
+
+  it("stops an observer and still runs the next one", () => {
+    assert.deepEqual(out.observers, ["next"]);
   });
 
   it("leaves the process working: next call, timers, pending promises", () => {

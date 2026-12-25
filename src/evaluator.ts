@@ -101,7 +101,7 @@ import {
   resolvePredicateWords,
 } from "./internal/ref-text.ts";
 import {
-  RuleTimeLimitError,
+  isTimeLimitError,
   timeLimitReason,
   withTimeLimit,
 } from "./internal/time-limit.ts";
@@ -1117,10 +1117,7 @@ async function runPredicateChain(
   // the same reason: it never decided, and "did not fire" would let a
   // command past a guard by being slow to read.
   const rethrowIfUndecided = (err: unknown): void => {
-    if (
-      err instanceof MissingDescriptorError ||
-      err instanceof RuleTimeLimitError
-    ) {
+    if (err instanceof MissingDescriptorError || isTimeLimitError(err)) {
       err.ruleName = rule.name;
       err.source = source;
       throw err;
@@ -1249,6 +1246,24 @@ async function runPredicateChain(
 }
 
 /**
+ * The override comment's reason for this rule, or null. The scan reads
+ * the whole command or file and slows down with the square of the
+ * markers in it, so it has the rule time limit too (S4). Stopped, it
+ * counts as "no override": the rule fired and its block stands.
+ */
+function overrideReason(text: string, rule: Rule): string | null {
+  try {
+    return withTimeLimit(() => extractOverride(text, rule.name));
+  } catch (err) {
+    if (!isTimeLimitError(err)) throw err;
+    console.warn(
+      `[pi-steering] override scan for rule "${rule.name}": ${err.message}`,
+    );
+    return null;
+  }
+}
+
+/**
  * Evaluate one candidate against one rule. This is the single pipeline
  * every tool funnels through — differences between bash, write, and
  * edit live entirely in the {@link Candidate} input.
@@ -1310,7 +1325,7 @@ async function evaluateCandidate(
   // blocking.
   const noOverride = effectiveNoOverride(rule, shared.defaultNoOverride);
   if (!noOverride) {
-    const reason = extractOverride(cand.overrideCarrier, rule.name);
+    const reason = overrideReason(cand.overrideCarrier, rule);
     if (reason !== null) {
       // Go through the wrapped `shared.appendEntry` so the
       // `_agentLoopIndex` auto-tag lands on the audit entry. Rules
@@ -1480,7 +1495,7 @@ async function evaluateEvent(
     }
     // A rule that never finished (S4): refuse, and say which rule and
     // what to do instead of the generic engine-error reason.
-    if (err instanceof RuleTimeLimitError && err.ruleName !== undefined) {
+    if (isTimeLimitError(err) && err.ruleName !== undefined) {
       const tag = `[steering:${err.ruleName}@${err.source ?? "user"}]`;
       console.error(`[pi-steering] ${tag} ${err.message}`);
       return {

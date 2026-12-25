@@ -65,6 +65,7 @@ import type {
 } from "./host.ts";
 import type { buildSessionRuntime } from "./internal/session-runtime.ts";
 import type { ProjectLayerMode, RuleTarget } from "./loader.ts";
+import type { SteeringConfig } from "./schema.ts";
 
 // ---------------------------------------------------------------------------
 // The runtime's side of a tool call
@@ -409,6 +410,12 @@ export interface DurableSteeringOptions {
    */
   readonly target?: RuleTarget;
   /**
+   * Layers the host already loaded, in the project layer's place (see
+   * `LoadConfigsOptions.loadedLayers`). They hold for every folder this
+   * adapter serves: a host with more than one makes one adapter each.
+   */
+  readonly loadedLayers?: readonly SteeringConfig[];
+  /**
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
    * and the override audit are inert — said once in the log through
@@ -544,6 +551,9 @@ export function createDurableSteering(
           ? { projectLayer: options.projectLayer }
           : {}),
         ...(options.target !== undefined ? { target: options.target } : {}),
+        ...(options.loadedLayers !== undefined
+          ? { loadedLayers: options.loadedLayers }
+          : {}),
         ...(options.build !== undefined ? { build: options.build } : {}),
       });
       const slot: EngineSlot = { cwd, engine };

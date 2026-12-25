@@ -375,6 +375,9 @@ export type {
   WhenWalkerState,
   WriteRule,
 } from "./schema.ts";
+export type { SealedConfigSource } from "./sealed.ts";
+// Loading a config from texts the host holds, never from the disk.
+export { loadSealedConfig, SealedLoadError } from "./sealed.ts";
 export type {
   BashShorthand,
   CreateRecordingHostOptions,

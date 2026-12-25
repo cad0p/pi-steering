@@ -851,6 +851,29 @@ await steering.beforeTool(call, { cwd, conversationId, disabledRules: ["no-rm-rf
 
 The list is additive to the config's own `disabledRules` and lands at the same point in the walk: a dropped rule never fires, its exemption clauses are never consulted, and its override audit and `onFire` never run. An unknown name is inert, an absent list changes nothing, and no load is affected — one engine per conversation and folder stays enough. Pi Roam and pc-agentd use it for a repository's own `.pi/steering`: the folder's config is judged where the folder is and comes back as the names it turns off or replaces, so a folder can loosen the release's rules exactly as it does in the CLI.
 
+### Loading a config from texts you hold
+
+The loader reads a config from disk at the moment it runs. A host that shows a config to a person first, or checks its hash, and loads it afterwards needs what was looked at to be what runs. `loadSealedConfig` takes the texts and never asks the disk:
+
+```ts
+import { loadSealedConfig, SealedLoadError } from "@cad0p/pi-steering";
+
+const { config } = await loadSealedConfig({
+  entry: "/repo/.pi/steering/index.ts",
+  files: new Map([
+    ["/repo/.pi/steering/index.ts", indexText],
+    ["/repo/.pi/steering/rules.ts", rulesText],
+  ]),
+});
+const engine = await createSteeringEngine(host, { loadedLayers: [config] });
+```
+
+Imports are resolved inside the map, so a file changed, added or turned into a symlink after the look makes no difference. A config can import the files of the map, this package with its `git` and `rm` plugins, Node's built-in modules, and whatever you add as `virtualModules`. `require` serves built-in modules and JSON only. Anything else is refused, and one refusal fails the whole load with a `SealedLoadError`, even if the config caught it; `refused` lists what was asked for, so you can show those files too.
+
+`loadedLayers` (on `createSteeringEngine`, `createDurableSteering` and `loadConfigs`) puts configs you loaded yourself in the project layer's place, inner-first. Nothing under `<cwd>/.pi/steering` is read then, and an empty list means there is no such layer. Trust and `projectLayer` apply to them as they do to the file. When a sealed load fails, refuse the calls it would have judged: an engine built without that layer looks healthy and is missing its rules.
+
+This decides which text runs, not what the text may do: see [Config execution](#config-execution).
+
 ## Walker extensibility
 
 Plugin authors who need a new walker state dimension (something beyond `cwd` / `env` / `branch`) register a `Tracker<T>` under `Plugin.trackers`. The engine composes trackers at config load and feeds the merged map into unbash-walker's `walk()`.

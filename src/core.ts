@@ -93,6 +93,8 @@ export interface SteeringEngineOptions {
    * merge, so a dropped rule cannot shadow a kept one.
    */
   target?: LoadConfigsOptions["target"];
+  /** Layers the host already loaded, in the project layer's place. */
+  loadedLayers?: LoadConfigsOptions["loadedLayers"];
   /** Test-only seam for injecting a build failure (mirrors the old deps seam). */
   build?: typeof buildSessionRuntime;
 }
@@ -169,6 +171,9 @@ export async function createSteeringEngine(
           ? { projectLayer: opts.projectLayer }
           : {}),
         ...(opts.target !== undefined ? { target: opts.target } : {}),
+        ...(opts.loadedLayers !== undefined
+          ? { loadedLayers: opts.loadedLayers }
+          : {}),
       },
       logger,
     );

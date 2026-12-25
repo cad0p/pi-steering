@@ -72,6 +72,31 @@ future "add only" mode belongs in `resolveRuleLayers` and nowhere else.
   rules off. The pinned build has no `afterTool`; observers are the CLI's and
   bb's surface, and v1 runs the state-free rules.
 
+## Which machine a call runs on, and why that is not the model's word
+
+A slice's agent can hand a command to Pier's laptop. The rules that must judge
+that command are the LAPTOP's — they are the strictest, and a command running
+under his own account must be judged by the set his CLI enforces. So the target
+is a fact of the CALL, not of the host:
+
+- `target` is the machine this host's own rules are for (a slice: `"slice"`).
+- `targets` lists every machine whose rules this host carries. `PC_STEERING_TARGETS`
+  sets it: `slice` on every slice, `slice,laptop` only on Pier's own (the laptop
+  set names his machine, so it ships nowhere else).
+- `route` answers where ONE call runs, from the host's routing: pc-agentd asks
+  the daemon for the conversation's execution environment (`HarnessOptions.env`,
+  kind `ssh` for the laptop), Roam reads the env kind its own section recorded
+  when the request rendered. **Never from the call's arguments**: a model that
+  writes `{"target": "slice"}` is not believed.
+- an answer that is absent, or a machine this version does not know, is
+  `"laptop"` — the strictest set. A routing nobody taught the adapter cannot
+  pick the lighter one.
+- a call routed to a machine the host carries no rules for is REFUSED
+  (`targetRefusalReason`), never judged by the other machine's rules.
+
+A runtime with no second machine installs no route at all, and then every call
+is its own: that is the default, and the release is what turns the route on.
+
 ## The converge must go red, not the tenant
 
 A slice whose engine will not load still refuses changes (that is the point),

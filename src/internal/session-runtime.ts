@@ -254,6 +254,12 @@ export async function buildSessionRuntime(
 ): Promise<{
   evaluator: EvaluatorRuntime;
   dispatcher: ObserverDispatcher;
+  /**
+   * How many rules the built set carries. The DURABLE adapter refuses a tree
+   * that loads with zero (core.ts, SteeringEngine.ruleCount); the type has to
+   * say so here, or `built.ruleCount` cannot be read at all.
+   */
+  ruleCount: number;
 }> {
   const aggregated: SteeringDiagnostic[] = [];
 
@@ -334,5 +340,11 @@ export async function buildSessionRuntime(
 
   const evaluator = buildEvaluator(filteredConfig, filteredResolved, host);
   const dispatcher = buildObserverDispatcher(filteredResolved, userKept, host);
-  return { evaluator, dispatcher };
+  // How many rules the built set actually carries. A tree that loads and holds
+  // NONE is the silent pass (see core.ts, SteeringEngine.ruleCount): the count
+  // is taken from exactly the two arrays the evaluator reads, after the merge,
+  // the target filter and the disabled list.
+  const ruleCount =
+    (filteredConfig.rules?.length ?? 0) + (filteredResolved.rules?.length ?? 0);
+  return { evaluator, dispatcher, ruleCount };
 }

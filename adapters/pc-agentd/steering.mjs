@@ -62,6 +62,22 @@ const PROJECT_LAYER =
   process.env.PC_STEERING_PROJECT_LAYER === "trust" ? "trust" : "off";
 
 /**
+ * The machines this release carries rules for: `slice` (every slice) or
+ * `slice,laptop` (Pier's own slice, whose agent may hand a command to his
+ * laptop). Empty or absent is the old behaviour: only `slice`.
+ *
+ * The release owns this, not the tenant: the laptop set names his machine and
+ * his paths, so it ships only where it may. A slice that does NOT carry it and
+ * is handed a laptop call REFUSES it (durable.ts, targetRefusalReason) — the
+ * one thing that must never happen is judging his laptop command by the
+ * slice's shorter set.
+ */
+const TARGETS = (process.env.PC_STEERING_TARGETS ?? "")
+  .split(",")
+  .map((name) => name.trim())
+  .filter((name) => name === "slice" || name === "laptop");
+
+/**
  * The tools that only read, used ONLY on the failure path below (with the
  * engine loaded, its own `DURABLE_TOOLS` table decides). Kept here because a
  * missing engine must refuse changes while still letting a person read the
@@ -160,6 +176,33 @@ export default async function steeringExtension(host) {
           // is a laptop rule and is never loaded here — fail-safe by
           // omission, not by remembering.
           target: "slice",
+          ...(TARGETS.length > 0 ? { targets: TARGETS } : {}),
+          // WHERE a call runs is the daemon's fact, not the model's: the
+          // conversation's execution environment is `ssh` when the command
+          // runs on Pier's laptop and `local` when it stays in the slice's own
+          // zone. The host answers it through `host.envOf(read, conversationId,
+          // context)` (pc-agentd's src/host.ts), and `read` is the hook api the
+          // call itself arrived with, so it is handed back unchanged. A host
+          // that cannot answer is a host with no second machine, and then no
+          // route is installed at all (every call is the slice's).
+          // A call that leaves this machine is only judged once this host can
+          // run a rule's probe ON that machine (durable.ts, laptopUnprobeableReason).
+          // No host exposes that yet, so every laptop call is refused.
+          remote: typeof host.execOn === "function",
+          ...(typeof host.envOf === "function"
+            ? {
+                route: async (call, context) => {
+                  const answer = await host.envOf(
+                    context.api,
+                    context.conversationId,
+                    context,
+                  );
+                  // Unknown is the LAPTOP: the strictest set, and a routing
+                  // nobody taught this adapter must not pick the lighter one.
+                  return answer === "local" ? "slice" : "laptop";
+                },
+              }
+            : {}),
           notify: (level, text) => say(host, level, text),
         });
       })();
@@ -191,6 +234,7 @@ export default async function steeringExtension(host) {
             return await adapter.beforeTool(call, {
               conversationId: String(api.conversationId),
               cwd,
+              api,
             });
           } catch (err) {
             const reason = message(err);

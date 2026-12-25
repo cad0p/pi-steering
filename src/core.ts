@@ -83,6 +83,17 @@ export interface SteeringEngineOptions {
 export interface SteeringEngine {
   /** Why the config did not load, or `null` when the runtime is built. */
   readonly loadError: string | null;
+  /**
+   * How many rules the loaded set actually carries.
+   *
+   * A tree that loads and holds ZERO rules is the silent pass this whole
+   * engine exists to prevent: every call would be allowed and would read
+   * exactly like a clean run. The durable adapter REFUSES on zero (a slice
+   * or a Roam session always ships a rule tree, so zero means the install is
+   * broken); the CLI leaves it alone, because a machine with no steering
+   * config is a choice a person is allowed to make.
+   */
+  readonly ruleCount: number;
   evaluate(
     event: SteeringToolCallEvent,
     agentLoopIndex?: number,
@@ -163,6 +174,7 @@ export async function createSteeringEngine(
   const failure = loadError;
   return {
     loadError: failure,
+    ruleCount: built === null ? 0 : built.ruleCount,
     evaluate: (event, agentLoopIndex = 0) => {
       if (built === null) {
         if (failure !== null && MUTATING_TOOLS.has(event.toolName)) {

@@ -113,7 +113,7 @@ function* filesIn(dir) {
   }
 }
 
-/** The flags a string gets as a pattern: those of the RegExp call it is given to, or none. */
+/** The flags a string is compiled with, those of the RegExp call it is given to, or none. */
 function flagsOf(node) {
   const call = node.parent;
   if (!ts.isNewExpression(call) && !ts.isCallExpression(call)) return "";

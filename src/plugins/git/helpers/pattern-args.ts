@@ -13,6 +13,7 @@
  */
 
 import { isPattern } from "../../../internal/pattern-utils.ts";
+import { withTimeLimit } from "../../../internal/time-limit.ts";
 import type { Pattern, PredicateContext } from "../../../schema.ts";
 
 // ---------------------------------------------------------------------------
@@ -105,8 +106,8 @@ export function unwrapPatternArg(value: unknown): {
 
 /** Test a Pattern against a concrete string. */
 export function matchPattern(pattern: Pattern, target: string): boolean {
-  if (pattern instanceof RegExp) return pattern.test(target);
-  return new RegExp(pattern).test(target);
+  const re = typeof pattern === "string" ? new RegExp(pattern) : pattern;
+  return withTimeLimit(() => re.test(target));
 }
 
 /**

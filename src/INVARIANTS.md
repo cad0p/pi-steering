@@ -194,11 +194,26 @@ The invariant:
   the size at open time, BEFORE the read: a big sync read is itself a
   main-thread block, and pi-memory-budget flags sync fs at 256 KiB.
 
+- **Bounded computing.** Each synchronous run of a rule's code
+  (predicate, `condition:`, `requires` / `unless`, `pattern`, `reason`,
+  `onFire`, observer) goes through `withTimeLimit`
+  (`internal/time-limit.ts`, 1 s). On 2026-12-25 a regex in a user rule
+  that could read a backslash two ways met a command with 44 of them and
+  held pi for more than an hour. A rule stopped while DECIDING refuses
+  the call, naming itself, whatever its `onUnknown` says: "did not
+  fire" would let a command past a guard by being slow to read. A
+  stopped exemption does not exempt, a stopped `reason`, `onFire` or
+  override scan keeps the block, a stopped observer is logged.
+  **Gaps:** what a predicate does after its first `await` resumes from
+  the microtask queue, outside the limit, so match the command before
+  awaiting. The command parser and plugin trackers have no limit.
+
 `ctx.readFile` resolves to `null` instead of throwing, so a predicate
 only has to distinguish "content" from "no content"; the rule's
 `onUnknown` policy then picks the direction (fail-closed by default).
 
-**Pinned by:** `helpers/read-regular-file.test.ts` (regular file,
+**Pinned by:** `time-limit.test.ts` (a regex that cannot finish at every
+site above, in a child process); `helpers/read-regular-file.test.ts` (regular file,
 writer-less FIFO, `/dev/null` character device, directory, missing
 path, `maxBytes`); `readfile-freeze.test.ts`, which evaluates a rule
 whose predicate calls `ctx.readFile` on a writer-less FIFO in a CHILD

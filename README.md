@@ -654,6 +654,8 @@ if (body === null) return false;           // absent or unsafe to read
 
 Rules run on pi's MAIN thread, inside the pi process, so a plain `readFileSync` on `/dev/stdin` (pi's own raw-mode terminal) or on a FIFO with no writer freezes the whole session — TUI and every in-process subagent included, with no timeout and no interrupt. `ctx.readFile` opens non-blocking, `fstat`s the opened handle and reads only a regular file, off the main thread; anything else resolves to `null`, which the rule's `onUnknown` policy projects (fail-closed by default). Tiny wrapper needed? `ctx.readFile` is available on every `PredicateContext` — including `loadHarness` and `mockContext` in `@cad0p/pi-steering/testing` — so plugin tests exercise the same path production does. For sync call sites, import `readRegularFile` / `readRegularFileOrNull` from the package root (`{ maxBytes }`, default 1 MiB).
 
+For the same reason a rule's code has a time limit: a predicate, `condition`, `requires`, `unless` or `pattern` still running after 1 s is stopped, and the call is **refused** with the rule's name, whatever its `onUnknown` says. The usual cause is a regular expression with two ways to read the same character, such as `(?:\\.|[^"])*`, where a backslash fits both branches; write `(?:\\.|[^"\\])*`. The limit covers a predicate up to its first `await`, so match the command before awaiting anything.
+
 ### Canonical file layout (ADR §13)
 
 ```

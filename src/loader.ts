@@ -391,6 +391,16 @@ function addOnlyProjectLayer(
 export interface LoadConfigsOptions {
   projectLayerTrusted?: boolean;
   /**
+   * Configs the host has already loaded (see `loadSealedConfig`),
+   * inner-first. They take the place of the project layer: nothing under
+   * `<cwd>/.pi/steering` is read or probed, and an empty list means "no
+   * such layer". Only the source changes: the trust decision and
+   * {@link LoadConfigsOptions.projectLayer} apply to them as they do to
+   * the file, so an untrusted project or `"off"` leaves them out, and
+   * `"add-only"` holds each of them to adding.
+   */
+  loadedLayers?: readonly SteeringConfig[];
+  /**
    * Directory holding the root layer's `steering/` slot (defaults to
    * {@link resolveAgentDir}: `$PI_CODING_AGENT_DIR` or
    * `~/.pi/agent`). A slice host points this at the root-owned
@@ -553,10 +563,16 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
   const mod = (await jiti.evalModule(source, {
     filename: path,
     async: true,
-  })) as {
-    default?: unknown;
-  } & Record<string, unknown>;
+  })) as object;
+  return configFromModule(mod);
+}
 
+/**
+ * The default export of an evaluated config module, or a throw that says
+ * what is wrong with it. Shared with `sealed.ts`, so a config means the
+ * same thing whichever way it was loaded.
+ */
+export function configFromModule(mod: object): SteeringConfig {
   // Probe the own property descriptor instead of `"default" in mod`
   // or `mod.default`: jiti's interop wrapper (interopDefault: true)
   // is a Proxy whose `get` trap fabricates a non-`undefined` value
@@ -659,7 +675,8 @@ export async function loadConfigs(
     },
   );
   const target = plan.target;
-  let projectIndex = -1;
+  const given = opts?.loadedLayers;
+  let projectLayers = 0;
   if (plan.projectLayerOff) {
     // Mode "off": the project layer is never probed, read or diagnosed
     // (slice v1: the rules come from the root layer only).
@@ -668,7 +685,11 @@ export async function loadConfigs(
     // candidate probe — no stray scan, no coexistence diagnostic,
     // no import. The coexistence diagnostic is intentionally NOT
     // produced when untrusted (accepted, documented).
-    if (findConfigFile(cwd, ".pi/steering").file !== null) {
+    const hasProjectLayer =
+      given !== undefined
+        ? given.length > 0
+        : findConfigFile(cwd, ".pi/steering").file !== null;
+    if (hasProjectLayer) {
       diagnostics.push({
         type: "info",
         kind: "layer-project-untrusted",
@@ -678,15 +699,21 @@ export async function loadConfigs(
       });
     }
   } else {
-    projectIndex = layers.length;
-    await loadLayer(
-      cwd,
-      ".pi/steering",
-      layers,
-      diagnostics,
-      loadedConfigFiles,
-      target,
-    );
+    if (given !== undefined) {
+      for (const config of given) {
+        layers.push(filterConfigToTarget(config, target));
+      }
+    } else {
+      await loadLayer(
+        cwd,
+        ".pi/steering",
+        layers,
+        diagnostics,
+        loadedConfigFiles,
+        target,
+      );
+    }
+    projectLayers = layers.length;
   }
   await loadLayer(
     // An open process keeps the rules it started with across an update.
@@ -701,17 +728,16 @@ export async function loadConfigs(
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
   // rule and plugin stay, and the attempt leaves one plain info line.
-  if (
-    plan.mode === "add-only" &&
-    projectIndex !== -1 &&
-    layers.length > projectIndex + 1
-  ) {
-    layers[projectIndex] = addOnlyProjectLayer(
-      layers[projectIndex] as SteeringConfig,
-      layers[layers.length - 1] as SteeringConfig,
-      diagnostics,
-      join(cwd, ".pi", "steering"),
-    );
+  if (plan.mode === "add-only" && layers.length > projectLayers) {
+    const base = layers[projectLayers] as SteeringConfig;
+    for (let i = 0; i < projectLayers; i++) {
+      layers[i] = addOnlyProjectLayer(
+        layers[i] as SteeringConfig,
+        base,
+        diagnostics,
+        join(cwd, ".pi", "steering"),
+      );
+    }
   }
   return { layers, diagnostics };
 }

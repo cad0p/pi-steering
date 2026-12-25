@@ -245,7 +245,11 @@ export {
 export { CORE_CLI_DESCRIPTORS } from "./arity.ts";
 // JSON compat — convert v1 JSON configs to v2 TS configs.
 export { FromJSONError, fromJSON } from "./compat.ts";
-export type { SteeringEngine, SteeringEngineOptions } from "./core.ts";
+export type {
+  SteeringEngine,
+  SteeringEngineOptions,
+  SteeringEvaluationOptions,
+} from "./core.ts";
 // Host-free core + host contract — adapters (CLI, pc-agentd, Roam)
 // import these; the CLI adapter above is the reference one.
 export {
@@ -371,6 +375,9 @@ export type {
   WhenWalkerState,
   WriteRule,
 } from "./schema.ts";
+export type { SealedConfigSource } from "./sealed.ts";
+// Loading a config from texts the host holds, never from the disk.
+export { loadSealedConfig, SealedLoadError } from "./sealed.ts";
 export type {
   BashShorthand,
   CreateRecordingHostOptions,

@@ -837,6 +837,43 @@ Inside `defineConfig`, `exemptions[].rule` is typo-checked against the same rule
 
 `pi-steering list` renders the merged Exemptions section (only when non-empty) and the JSON output carries an additive `exemptions` key; see the [CLI](#cli) section.
 
+### A host's own loosening, for one call
+
+A host that has decided some rule names do not apply to a particular call can say so at evaluation time instead of building a second engine:
+
+```ts
+// core: the options are this call's only
+await engine.evaluate(event, agentLoopIndex, { disabledRules: ["no-rm-rf-home"] });
+
+// durable adapter: the same field on the call's context
+await steering.beforeTool(call, { cwd, conversationId, disabledRules: ["no-rm-rf-home"] });
+```
+
+The list is additive to the config's own `disabledRules` and lands at the same point in the walk: a dropped rule never fires, its exemption clauses are never consulted, and its override audit and `onFire` never run. An unknown name is inert, an absent list changes nothing, and no load is affected — one engine per conversation and folder stays enough. One use: a host that judges a repository's own `.pi/steering` in another process gets back the names it turns off or replaces, and drops them here, so a folder can loosen the host's rules as it does in the CLI.
+
+### Loading a config from texts you hold
+
+The loader reads a config from disk at the moment it runs. A host that shows a config to a person first, or checks its hash, and loads it afterwards needs what was looked at to be what runs. `loadSealedConfig` takes the texts and never asks the disk:
+
+```ts
+import { loadSealedConfig, SealedLoadError } from "@cad0p/pi-steering";
+
+const { config } = await loadSealedConfig({
+  entry: "/repo/.pi/steering/index.ts",
+  files: new Map([
+    ["/repo/.pi/steering/index.ts", indexText],
+    ["/repo/.pi/steering/rules.ts", rulesText],
+  ]),
+});
+const engine = await createSteeringEngine(host, { loadedLayers: [config] });
+```
+
+Imports are resolved inside the map, so a file changed, added or turned into a symlink after the look makes no difference. A config can import the files of the map, this package with its `git` and `rm` plugins, Node's built-in modules, and whatever you add as `virtualModules`. `require` serves built-in modules and JSON only. Anything else is refused. One refusal, or one given file that doesn't compile or run, fails the whole load with a `SealedLoadError`, even if the config caught it; `refused` lists what was asked for and not given, so you can show those files too. Imports the config doesn't await are waited for as well; a load that isn't over in `timeoutMs` (30 seconds unless you say otherwise) fails. Only what a timer or another outside event adds can come too late. A bare `import("./gone.ts")` that nobody awaits or catches ends the process, as it does when loading from disk, unless the host listens for `unhandledRejection`; then the load fails like any other.
+
+`loadedLayers` (on `createSteeringEngine`, `createDurableSteering` and `loadConfigs`) puts configs you loaded yourself in the project layer's place, inner-first. The project layer under `<cwd>/.pi/steering` isn't read then, and an empty list means there is no such layer. (With `agentDir` set to `<cwd>/.pi`, that same folder is the root layer, and that one is still read.) Trust and `projectLayer` apply to them as they do to the file. When a sealed load fails, refuse the calls it would have judged: an engine built without that layer looks healthy and is missing its rules.
+
+This decides which text runs, not what the text may do: see [Config execution](#config-execution).
+
 ## Walker extensibility
 
 Plugin authors who need a new walker state dimension (something beyond `cwd` / `env` / `branch`) register a `Tracker<T>` under `Plugin.trackers`. The engine composes trackers at config load and feeds the merged map into unbash-walker's `walk()`.

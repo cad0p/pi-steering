@@ -65,6 +65,7 @@ import type {
 } from "./host.ts";
 import type { buildSessionRuntime } from "./internal/session-runtime.ts";
 import type { ProjectLayerMode, RuleTarget } from "./loader.ts";
+import type { SteeringConfig } from "./schema.ts";
 
 // ---------------------------------------------------------------------------
 // The runtime's side of a tool call
@@ -105,6 +106,17 @@ export interface DurableCallContext {
   readonly cwd?: string;
   /** The harness's own agent-loop counter, when it has one (`when.missing`). */
   readonly agentLoop?: number;
+  /**
+   * Rule names this call's host has decided do not apply: a
+   * folder's own steering config, judged in another process, can come back
+   * as a name list, and the host drops those names for the call it asked
+   * about. Additive to the config's `disabledRules` and applied at the
+   * same point (a dropped rule never fires, its exemptions and override audit
+   * are never consulted); an unknown name is inert. It never adds a rule and
+   * never changes a load, so one engine per conversation and folder stays
+   * enough.
+   */
+  readonly disabledRules?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +410,12 @@ export interface DurableSteeringOptions {
    */
   readonly target?: RuleTarget;
   /**
+   * Layers the host already loaded, in the project layer's place (see
+   * `LoadConfigsOptions.loadedLayers`). They hold for every folder this
+   * adapter serves: a host with more than one makes one adapter each.
+   */
+  readonly loadedLayers?: readonly SteeringConfig[];
+  /**
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
    * and the override audit are inert — said once in the log through
@@ -533,6 +551,9 @@ export function createDurableSteering(
           ? { projectLayer: options.projectLayer }
           : {}),
         ...(options.target !== undefined ? { target: options.target } : {}),
+        ...(options.loadedLayers !== undefined
+          ? { loadedLayers: options.loadedLayers }
+          : {}),
         ...(options.build !== undefined ? { build: options.build } : {}),
       });
       const slot: EngineSlot = { cwd, engine };
@@ -602,6 +623,9 @@ export function createDurableSteering(
         verdict = await slot.engine.evaluate(
           shape.event,
           context.agentLoop ?? 0,
+          context.disabledRules !== undefined
+            ? { disabledRules: context.disabledRules }
+            : undefined,
         );
       } catch (err) {
         // The core catches its own failures; this is the one that got

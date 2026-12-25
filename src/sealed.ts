@@ -174,9 +174,10 @@ function wouldWaitFor(target: SealedModule, from: SealedModule): boolean {
  * for. A promise the config leaves rejected with nobody to catch it (a
  * bare `import("./gone.ts")` too) is the process's `unhandledRejection`,
  * which ends Node unless the host listens for it, as when loading from
- * disk. A host that listens gets the `SealedLoadError`. An import that
- * only runs later, inside a predicate, is refused at that moment and fails
- * the predicate.
+ * disk. For a failed import, a host that listens gets the
+ * `SealedLoadError`; any other rejection is the host's to act on, and may
+ * mean rules that were never added. An import that only runs later, inside
+ * a predicate, is refused at that moment and fails the predicate.
  */
 export async function loadSealedConfig(
   source: SealedConfigSource,

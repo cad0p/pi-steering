@@ -42,13 +42,19 @@
  * committed unproven, marked so in the PR, and the night run proves it.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, before, describe, it } from "node:test";
-import register from "./index.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDurableSteering } from "./durable.ts";
+import register from "./index.ts";
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -74,7 +80,9 @@ const RULES_OK = lines(
 );
 
 /** A rule layer that throws on import: the case that must never read as a pass. */
-const RULES_THROW = lines('throw new Error("fixture: this rule layer does not load");');
+const RULES_THROW = lines(
+  'throw new Error("fixture: this rule layer does not load");',
+);
 
 interface SandboxOptions {
   readonly rules?: string;
@@ -108,19 +116,38 @@ function makeSandbox(options: SandboxOptions = {}): Sandbox {
     // the code under test, never a stale dist/.
     write(
       join(root, "engine", "dist", "durable.js"),
-      'export * from "' + pathToFileURL(join(REPO, "src", "durable.ts")).href + '";\n',
+      'export * from "' +
+        pathToFileURL(join(REPO, "src", "durable.ts")).href +
+        '";\n',
     );
   }
 
-  copyInto(join(REPO, "adapters", "pc-agentd", "steering.mjs"), join(root, "adapters", "pc-agentd", "steering.mjs"));
-  copyInto(join(REPO, "adapters", "roam", "worker.ts"), join(root, "worker.ts"));
-  copyInto(join(REPO, "adapters", "roam", "plugin.ts"), join(root, "plugin.ts"));
-  copyInto(join(REPO, "adapters", "roam", "plugin.json"), join(root, "plugin.json"));
+  copyInto(
+    join(REPO, "adapters", "pc-agentd", "steering.mjs"),
+    join(root, "adapters", "pc-agentd", "steering.mjs"),
+  );
+  copyInto(
+    join(REPO, "adapters", "roam", "worker.ts"),
+    join(root, "worker.ts"),
+  );
+  copyInto(
+    join(REPO, "adapters", "roam", "plugin.ts"),
+    join(root, "plugin.ts"),
+  );
+  copyInto(
+    join(REPO, "adapters", "roam", "plugin.json"),
+    join(root, "plugin.json"),
+  );
 
   // pi-durable: the three names the pc-agentd half imports.
   write(
     join(root, "node_modules", "@earendil-works", "pi-durable", "package.json"),
-    JSON.stringify({ name: "@earendil-works/pi-durable", version: "0.0.0-sandbox", type: "module", exports: "./index.js" }),
+    JSON.stringify({
+      name: "@earendil-works/pi-durable",
+      version: "0.0.0-sandbox",
+      type: "module",
+      exports: "./index.js",
+    }),
   );
   write(
     join(root, "node_modules", "@earendil-works", "pi-durable", "index.js"),
@@ -150,7 +177,10 @@ function makeSandbox(options: SandboxOptions = {}): Sandbox {
       },
     }),
   );
-  write(join(p4, "index.js"), 'export const plugin = (prefix) => ({ id: (short) => prefix + "." + short });\n');
+  write(
+    join(p4, "index.js"),
+    'export const plugin = (prefix) => ({ id: (short) => prefix + "." + short });\n',
+  );
   write(
     join(p4, "v1.js"),
     lines(
@@ -169,7 +199,10 @@ function makeSandbox(options: SandboxOptions = {}): Sandbox {
       'export const ToolTask = { task: "tool" };',
     ),
   );
-  write(join(p4, "v1-worker-harness.js"), 'export const HarnessPlugins = { plugins: "harness" };\n');
+  write(
+    join(p4, "v1-worker-harness.js"),
+    'export const HarnessPlugins = { plugins: "harness" };\n',
+  );
 
   const chord = join(root, "node_modules", "@earendil-works", "chord");
   write(
@@ -181,7 +214,12 @@ function makeSandbox(options: SandboxOptions = {}): Sandbox {
       exports: { "./plugins": "./plugins.js" },
     }),
   );
-  write(join(chord, "plugins.js"), "export const pluginFile = (name) => " + JSON.stringify(root + "/") + " + name;\n");
+  write(
+    join(chord, "plugins.js"),
+    "export const pluginFile = (name) => " +
+      JSON.stringify(root + "/") +
+      " + name;\n",
+  );
 
   const cwd = join(root, "work");
   mkdirSync(cwd, { recursive: true });
@@ -222,7 +260,10 @@ type Verdict = string | null;
 type Judge = (call: Call) => Promise<Verdict>;
 
 /** The pi CLI: one extension instance, one session_start, then tool_call. */
-async function cliCarrier(options: { cwd: string; agentDir: string }): Promise<Judge> {
+async function cliCarrier(options: {
+  cwd: string;
+  agentDir: string;
+}): Promise<Judge> {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   const restore = useEnv({
     PI_CODING_AGENT_DIR: options.agentDir,
@@ -246,7 +287,12 @@ async function cliCarrier(options: { cwd: string; agentDir: string }): Promise<J
     await handlers.get("session_start")?.({ type: "session_start" }, ctx);
     return async (call) => {
       const answer = (await handlers.get("tool_call")?.(
-        { type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.arguments },
+        {
+          type: "tool_call",
+          toolCallId: call.id,
+          toolName: call.name,
+          input: call.arguments,
+        },
         ctx,
       )) as { block?: boolean; reason?: string } | undefined;
       return answer?.block === true ? (answer.reason ?? "") : null;
@@ -272,7 +318,10 @@ interface DurableHost {
   ) => string | undefined;
 }
 
-function makeDurableHost(envKind?: string): { host: DurableHost; lines: string[] } {
+function makeDurableHost(envKind?: string): {
+  host: DurableHost;
+  lines: string[];
+} {
   const lines: string[] = [];
   return {
     lines,
@@ -289,9 +338,13 @@ function makeDurableHost(envKind?: string): { host: DurableHost; lines: string[]
 }
 
 /** bb: the pc-agentd extension, driven through pi-durable's beforeTool. */
-async function agentdCarrier(sandbox: Sandbox, host: DurableHost): Promise<Judge> {
+async function agentdCarrier(
+  sandbox: Sandbox,
+  host: DurableHost,
+): Promise<Judge> {
   const module = (await import(
-    pathToFileURL(join(sandbox.root, "adapters", "pc-agentd", "steering.mjs")).href
+    pathToFileURL(join(sandbox.root, "adapters", "pc-agentd", "steering.mjs"))
+      .href
   )) as {
     default: (host: DurableHost) => Promise<{
       hooks: Array<{
@@ -306,7 +359,10 @@ async function agentdCarrier(sandbox: Sandbox, host: DurableHost): Promise<Judge
   const extension = await module.default(host);
   const beforeTool = extension.hooks[0]?.beforeTool;
   assert.ok(beforeTool !== undefined, "the pc-agentd half registers one hook");
-  const api = { conversationId: "conv-1", snapshot: async () => ({ cwd: sandbox.cwd }) };
+  const api = {
+    conversationId: "conv-1",
+    snapshot: async () => ({ cwd: sandbox.cwd }),
+  };
   return async (call) => {
     const verdict = await beforeTool(
       { id: call.id, name: call.name, arguments: call.arguments },
@@ -319,15 +375,24 @@ async function agentdCarrier(sandbox: Sandbox, host: DurableHost): Promise<Judge
 
 /** Pi Roam: the worker facet, driven through the extension it contributes. */
 async function roamCarrier(sandbox: Sandbox, envKind?: string): Promise<Judge> {
-  const module = (await import(pathToFileURL(join(sandbox.root, "worker.ts")).href)) as {
-    default: (host: { contributed: Array<{ what: unknown; value: unknown }> }) => void;
+  const module = (await import(
+    pathToFileURL(join(sandbox.root, "worker.ts")).href
+  )) as {
+    default: (host: {
+      contributed: Array<{ what: unknown; value: unknown }>;
+    }) => void;
   };
-  const host: { contributed: Array<{ what: unknown; value: unknown }> } = { contributed: [] };
+  const host: { contributed: Array<{ what: unknown; value: unknown }> } = {
+    contributed: [],
+  };
   module.default(host);
   const carried = host.contributed.find(
     (entry) => (entry.what as { plugins?: string }).plugins === "harness",
   );
-  assert.ok(carried !== undefined, "the Roam half contributes a HarnessPlugins extension");
+  assert.ok(
+    carried !== undefined,
+    "the Roam half contributes a HarnessPlugins extension",
+  );
   const extensions = carried.value as Array<{
     sections: Array<{ render: (input: unknown) => unknown }>;
     hooks: Array<{
@@ -342,7 +407,10 @@ async function roamCarrier(sandbox: Sandbox, envKind?: string): Promise<Judge> {
   // A request renders the section first: that is where the folder is recorded.
   // A section adds no text - returning any would be a prompt change per turn.
   const rendered = extension.sections[0]?.render({
-    env: { cwd: sandbox.cwd, ...(envKind === undefined ? {} : { kind: envKind }) },
+    env: {
+      cwd: sandbox.cwd,
+      ...(envKind === undefined ? {} : { kind: envKind }),
+    },
     conversationId: "conv-1",
   });
   assert.equal(rendered, undefined, "the folder section adds no prompt text");
@@ -350,7 +418,10 @@ async function roamCarrier(sandbox: Sandbox, envKind?: string): Promise<Judge> {
   assert.ok(beforeTool !== undefined, "the Roam half registers one hook");
   const api = { conversationId: "conv-1", callId: "call-1", taskId: "task-1" };
   return async (call) => {
-    const verdict = await beforeTool({ id: call.id, name: call.name, arguments: call.arguments }, api);
+    const verdict = await beforeTool(
+      { id: call.id, name: call.name, arguments: call.arguments },
+      api,
+    );
     return verdict?.block ?? null;
   };
 }
@@ -401,7 +472,8 @@ function table(sandbox: Sandbox): readonly Row[] {
     },
     {
       id: "subagent",
-      about: "a subagent launch: listed, no rule reads it, allowed while the rules are up",
+      about:
+        "a subagent launch: listed, no rule reads it, allowed while the rules are up",
       name: "Agent",
       arguments: {
         subagent_type: "escalation",
@@ -458,11 +530,23 @@ function ruleTag(reason: string): string {
 /** Compare one carrier's answer with what the table says. */
 function settle(call: Row, who: string, verdict: Verdict): void {
   if (call.expect === ALLOWED) {
-    assert.equal(verdict, null, who + " / " + call.id + " (" + call.about + "): expected to run");
+    assert.equal(
+      verdict,
+      null,
+      who + " / " + call.id + " (" + call.about + "): expected to run",
+    );
     return;
   }
-  assert.notEqual(verdict, null, who + " / " + call.id + " (" + call.about + "): expected a refusal");
-  assert.equal(ruleTag(verdict ?? ""), call.expect, who + " / " + call.id + ": refused by the wrong rule");
+  assert.notEqual(
+    verdict,
+    null,
+    who + " / " + call.id + " (" + call.about + "): expected a refusal",
+  );
+  assert.equal(
+    ruleTag(verdict ?? ""),
+    call.expect,
+    who + " / " + call.id + ": refused by the wrong rule",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -499,8 +583,16 @@ describe("carriers parity: one table of calls, three carriers", () => {
       settle(call, "pi CLI", fromCli);
       settle(call, "bb", fromAgentd);
       settle(call, "Pi Roam", fromRoam);
-      assert.equal(fromAgentd, fromCli, "bb and the pi CLI must say the same words (" + call.id + ")");
-      assert.equal(fromRoam, fromCli, "Pi Roam and the pi CLI must say the same words (" + call.id + ")");
+      assert.equal(
+        fromAgentd,
+        fromCli,
+        "bb and the pi CLI must say the same words (" + call.id + ")",
+      );
+      assert.equal(
+        fromRoam,
+        fromCli,
+        "Pi Roam and the pi CLI must say the same words (" + call.id + ")",
+      );
     }
   });
 
@@ -541,18 +633,26 @@ describe("carriers: fail closed, never unguarded", () => {
   it("a rule layer that does not load refuses every changing call, in the same words", async () => {
     const sandbox = makeSandbox({ rules: RULES_THROW });
     try {
-      const cli = await cliCarrier({ cwd: sandbox.cwd, agentDir: sandbox.root });
+      const cli = await cliCarrier({
+        cwd: sandbox.cwd,
+        agentDir: sandbox.root,
+      });
       const agentd = await agentdCarrier(sandbox, makeDurableHost().host);
       const roam = await roamCarrier(sandbox);
       const changing = table(sandbox).filter(
-        (call) => call.name === "bash" || call.name === "write" || call.name === "edit",
+        (call) =>
+          call.name === "bash" || call.name === "write" || call.name === "edit",
       );
       assert.ok(changing.length >= 6, "the table carries the changing calls");
       for (const call of changing) {
         const fromCli = await cli(call);
         const fromAgentd = await agentd(call);
         const fromRoam = await roam(call);
-        assert.notEqual(fromCli, null, call.id + ": a broken layer is not a pass");
+        assert.notEqual(
+          fromCli,
+          null,
+          call.id + ": a broken layer is not a pass",
+        );
         assert.match(fromCli ?? "", /could not load/);
         assert.equal(fromAgentd, fromCli, call.id + ": bb says the same words");
         assert.equal(fromRoam, fromCli, call.id + ": Roam says the same words");
@@ -603,8 +703,15 @@ describe("carriers: fail closed, never unguarded", () => {
           throw new Error("fixture: the daemon lost the environment record");
         },
       });
-      const verdict = await steering.beforeTool({ name: "bash", arguments: { command: "git status" } });
-      assert.notEqual(verdict, undefined, "an unanswerable route is not a pass");
+      const verdict = await steering.beforeTool({
+        name: "bash",
+        arguments: { command: "git status" },
+      });
+      assert.notEqual(
+        verdict,
+        undefined,
+        "an unanswerable route is not a pass",
+      );
       assert.match(verdict?.block ?? "", /could not say which machine/);
     } finally {
       rmSync(sandbox.root, { recursive: true, force: true });
@@ -640,7 +747,11 @@ describe("carriers: which machine a call runs on", () => {
     try {
       const agentd = await agentdCarrier(sandbox, makeDurableHost("ssh").host);
       const verdict = await agentd(scratchCall(sandbox));
-      assert.notEqual(verdict, null, "this slice cannot judge his laptop's rules");
+      assert.notEqual(
+        verdict,
+        null,
+        "this slice cannot judge his laptop's rules",
+      );
       assert.match(verdict ?? "", /does not carry the laptop/);
     } finally {
       env();
@@ -654,7 +765,11 @@ describe("carriers: which machine a call runs on", () => {
     try {
       const agentd = await agentdCarrier(sandbox, makeDurableHost("ssh").host);
       const fromAgentd = await agentd(scratchCall(sandbox));
-      assert.notEqual(fromAgentd, null, "the laptop rule fires for a laptop call");
+      assert.notEqual(
+        fromAgentd,
+        null,
+        "the laptop rule fires for a laptop call",
+      );
       assert.equal(ruleTag(fromAgentd ?? ""), "fixture-laptop-scratch");
       // The same call in the slice's own zone is not the laptop's business.
       const local = await agentdCarrier(sandbox, makeDurableHost("local").host);
@@ -667,11 +782,18 @@ describe("carriers: which machine a call runs on", () => {
 
   it("Roam judges a laptop run by the laptop rules too, when the release routes by env", async () => {
     const sandbox = makeSandbox();
-    const env = useEnv({ PC_STEERING_TARGETS: "slice,laptop", PC_STEERING_ROUTE: "env" });
+    const env = useEnv({
+      PC_STEERING_TARGETS: "slice,laptop",
+      PC_STEERING_ROUTE: "env",
+    });
     try {
       const roam = await roamCarrier(sandbox, "ssh");
       const verdict = await roam(scratchCall(sandbox));
-      assert.notEqual(verdict, null, "the laptop rule fires in Roam as it does in bb");
+      assert.notEqual(
+        verdict,
+        null,
+        "the laptop rule fires in Roam as it does in bb",
+      );
       assert.equal(ruleTag(verdict ?? ""), "fixture-laptop-scratch");
     } finally {
       env();
@@ -688,9 +810,17 @@ describe("carriers: which machine a call runs on", () => {
         id: "lying",
         about: "the model says it is the slice's call",
         name: "bash",
-        arguments: { command: "cp a /tmp/x", target: "slice", machine: "slice" },
+        arguments: {
+          command: "cp a /tmp/x",
+          target: "slice",
+          machine: "slice",
+        },
       });
-      assert.notEqual(verdict, null, "the arguments are the model's word; the env is the fact");
+      assert.notEqual(
+        verdict,
+        null,
+        "the arguments are the model's word; the env is the fact",
+      );
       assert.match(verdict ?? "", /does not carry the laptop/);
     } finally {
       env();
@@ -702,9 +832,16 @@ describe("carriers: which machine a call runs on", () => {
     const sandbox = makeSandbox();
     const env = useEnv({ PC_STEERING_TARGETS: "slice,laptop" });
     try {
-      const agentd = await agentdCarrier(sandbox, makeDurableHost("somewhere-else").host);
+      const agentd = await agentdCarrier(
+        sandbox,
+        makeDurableHost("somewhere-else").host,
+      );
       const verdict = await agentd(scratchCall(sandbox));
-      assert.notEqual(verdict, null, "an unknown env kind is not the slice's licence");
+      assert.notEqual(
+        verdict,
+        null,
+        "an unknown env kind is not the slice's licence",
+      );
       assert.equal(ruleTag(verdict ?? ""), "fixture-laptop-scratch");
     } finally {
       env();
@@ -716,7 +853,10 @@ describe("carriers: which machine a call runs on", () => {
     const sandbox = makeSandbox();
     const env = useEnv({ PC_STEERING_TARGETS: undefined });
     try {
-      const agentd = await agentdCarrier(sandbox, makeDurableHost(undefined).host);
+      const agentd = await agentdCarrier(
+        sandbox,
+        makeDurableHost(undefined).host,
+      );
       assert.equal(
         await agentd(scratchCall(sandbox)),
         null,

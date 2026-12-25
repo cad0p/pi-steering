@@ -688,9 +688,14 @@ export function createDurableSteering(
     target: RuleTarget,
   ): Promise<EngineSlot> => {
     const cwd = await cwdFor(context);
-    const key = (context.conversationId ?? "") + "\u0000" + cwd + "\u0000" + target;
+    const key =
+      (context.conversationId ?? "") + "\u0000" + cwd + "\u0000" + target;
     const cached = slots.get(key);
-    if (cached !== undefined && cached.cwd === cwd && cached.target === target) {
+    if (
+      cached !== undefined &&
+      cached.cwd === cwd &&
+      cached.target === target
+    ) {
       // Re-insert: Map keeps insertion order, so the oldest is first.
       slots.delete(key);
       slots.set(key, cached);

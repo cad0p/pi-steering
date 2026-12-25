@@ -124,7 +124,7 @@ With this config:
 
 - `git push --force`, `sh -c 'git push --force'`, and `cd /repo && git push --force` all block via your rule.
 - `git push --force-with-lease` is blocked too once you rely on the git plugin's sealed `no-force-push` rule instead of the sketch above — it treats every history-rewrite form as unsafe (bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, `--mirror`; see [Defaults](#defaults) below).
-- `git commit` on `main` / `master` / `mainline` / `trunk` blocks via the git plugin's `no-main-commit` rule (already declared above — see [Defaults](#defaults) below).
+- `git commit` on `main` / `master` / `mainline` / `trunk` blocks via the git plugin's `no-main-commit` rule (already declared above — see [Defaults](#defaults) below). The one exception is the FIRST commit of a repository that has no commit and no remote yet (`isFirstCommit`): a project started with `git init` can be committed to without a branch, and every commit after it is refused as before.
 - `echo 'git push --force'` correctly does not block — routing is exact basename equality on real command refs, not substrings of arguments.
 
 ## Defaults
@@ -145,7 +145,7 @@ export default defineConfig({
 
 What each plugin ships:
 
-- **[git](./src/plugins/git/README.md)** — `no-force-push` and `no-hard-reset` (the destructive-git rails; `no-force-push` is sealed per issue [#65](https://github.com/cad0p/pi-steering/issues/65): it blocks every remote-history-rewrite form — `--force`, `--force-with-lease`, `--force-if-includes`, bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, and `--mirror`), plus the non-overridable `no-main-commit` / `no-main-commit-github` pair (issue #79), the `branch` / `upstream` / `commitsAhead` / `hasStagedChanges` / `isClean` / `remote` predicates, the branch tracker, and the `cwd.git` tracker extension.
+- **[git](./src/plugins/git/README.md)** — `no-force-push` and `no-hard-reset` (the destructive-git rails; `no-force-push` is sealed per issue [#65](https://github.com/cad0p/pi-steering/issues/65): it blocks every remote-history-rewrite form — `--force`, `--force-with-lease`, `--force-if-includes`, bundled shorts like `-uf`, leading-`+` refspecs like `git push origin +main`, and `--mirror`), plus the non-overridable `no-main-commit` / `no-main-commit-github` pair (issue #79), the `branch` / `upstream` / `commitsAhead` / `hasStagedChanges` / `isClean` / `isFirstCommit` / `remote` predicates (the last of the new pair gates the one carve-out on `no-main-commit`: a repository with no commits may make its first one), the branch tracker, and the `cwd.git` tracker extension.
 - **rm** — `no-rm-rf-slash`, the recursive-force-delete-from-root guard. Non-overridable (`noOverride: true`).
 
 The deleted `async` plugin's `no-long-running-commands` availability rail has no honest home yet (its CLI tables were never verified — see the restoration follow-up, issue [#120](https://github.com/cad0p/pi-steering/issues/120)).
@@ -707,7 +707,7 @@ export const branch = definePredicate<BranchArgs>(async (args, ctx) => {
 
 Production plugins in this repo:
 
-- [`src/plugins/git`](./src/plugins/git) — the canonical plugin reference for trackers + tracker extensions. Ships `branch` / `upstream` / `commitsAhead` predicates, a `branchTracker`, a `--git-dir` / `--work-tree` cwd extension, and the `no-force-push` / `no-hard-reset` / `no-main-commit` + `no-main-commit-github` rules.
+- [`src/plugins/git`](./src/plugins/git) — the canonical plugin reference for trackers + tracker extensions. Ships `branch` / `upstream` / `commitsAhead` / `isFirstCommit` predicates, a `branchTracker`, a `--git-dir` / `--work-tree` cwd extension, and the `no-force-push` / `no-hard-reset` / `no-main-commit` + `no-main-commit-github` rules.
 - [`pi-steering-flags`](https://github.com/cad0p/pi-steering-flags) — first official external plugin, establishing the precedent for community plugins. Own repo + package since the monorepo split (2026-08-10). Ships `requiresFlag` / `allowlistedFlagsOnly` policy predicates; the flag MECHANISM lives in core as the context-provided `ctx.command` view (`hasFlag` / `getFlagValue` / `getAllFlagValues` / `hasEnvAssignment` / `isInfoOnly`, #101) — no import needed inside predicates, conditions, or reason functions:
 
 ```ts
@@ -981,6 +981,40 @@ pi-steering list --format=json
 ```
 
 No config → "No steering config found." and exit 0.
+
+### `pi-steering update`
+
+Bring in the newest version of your global rules, or leave the ones you have exactly as they are:
+
+```bash
+$ pi-steering update
+Looking for new steering rules...
+Testing the new rules before they replace yours...
+New steering rules are in.
+They pass their tests.
+Pi sessions that are open now keep the old rules until you close and reopen them.
+The rest of /home/you/.pi came along, as with a git pull: 3 files outside the rules folder.
+Your own files and edits that are not committed yet are still there.
+To go back to the rules you had: ~/.pi/agent/npm/node_modules/.bin/pi-steering update --undo
+```
+
+It works when `<agentDir>/steering/` is tracked in a git checkout whose branch follows your own repository. The whole checkout moves forward, as with `git pull --ff-only`, because rules import files and packages beside them. What differs from a pull:
+
+- **Tested first.** The update is built in a private copy (inside the checkout's git directory), with your untracked files and uncommitted edits in it. The rules must load there, and the folder's own `test` script must not fail a test that your current rules pass. If anything goes wrong, or it takes longer than 15 minutes, nothing is replaced and one sentence says so. Rules that are not in the new version any more are named.
+- **The packages move with the rules.** pi itself updates, in that copy, pi-steering and every package your rules import. It uses the sources in your pi settings, so `@next` follows `next` and an exact version stays pinned.
+- **No moment without rules.** Everything that changed is swapped in one go, each folder in one kernel step (Linux and macOS, through `perl`). If the computer dies in the middle, the next run finishes the swap or puts the old files back. The other side of such a swap is kept in the checkout's git directory (the last three), and the message names the folder.
+- **Your files stay yours.** If you and the update changed the same lines, or both have a file of the same name, yours stays and no new rules come in.
+- **Open sessions keep the old rules**, for their subagents and on `/reload` too, until pi is restarted. The last three replaced trees are kept for them.
+
+`pi-steering update --undo` puts back the rules, packages and files from before the last update, and keeps what you edited since. It works without a network, until you commit or pull something else into the checkout.
+
+#### Together with `pi update`
+
+pi has no hook for `pi update`, so nothing calls this by itself. If you start pi through a launcher script of your own, let it run `pi-steering update --if-auto` before `pi update`:
+
+- `--if-auto` does nothing until you switch it on with `pi-steering update --auto on` (which also updates now). `--auto off` switches it off, `--auto` says what is set. The setting is per computer, in the checkout's own git config.
+- Exit code 3 means the new rules were refused. Do not update pi's packages then, because your rules run on them. On any other failure go on as usual.
+- Skip it when `PI_STEERING_UPDATING` is set: the command runs `pi update <package>` inside its copy.
 
 ### `pi-steering import-json`
 

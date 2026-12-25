@@ -72,6 +72,8 @@ import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
  */
 export const noMainCommitGithub = {
   name: "no-main-commit-github",
+  // The github-flavored half of the same rule, for the same reason.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` + `subcommand: "commit"` (the
@@ -138,7 +140,10 @@ export const noMainCommitGithub = {
     return (
       `You're on a github clone's protected branch.${onClause} Open ` +
       `a PR for review; \`gh pr merge\` lands the change after ` +
-      `approval. Direct commits to a protected branch bypass review ` +
+      `approval. Seed a NEW project instead of committing here: ` +
+      `\`gh repo create <name> --add-readme\` gives \`main\` its first ` +
+      `commit, and the rest then goes through a branch. Direct commits ` +
+      `to a protected branch bypass review ` +
       `and break PR discipline.` +
       `\n\n` +
       `Safety: NEVER merge a PR or mark it ready-for-review unless ` +

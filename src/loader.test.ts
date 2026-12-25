@@ -1640,3 +1640,125 @@ describe("loader: resolveJitiCacheDir", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// add-only project layers (slice)
+// ---------------------------------------------------------------------------
+
+describe("loader: add-only project layers", () => {
+  let tmp: string;
+  useIsolatedHome("pi-steering-add-only-", (t) => {
+    tmp = t;
+  });
+
+  /** Global layer: two rules, one plugin with one rule. Write rules take no basename. */
+  const BASE = [
+    "{",
+    "  rules: [",
+    "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/base', reason: 'BASE RULE' },",
+    "    { name: 'exempt-me', tool: 'write', field: 'path', pattern: '/exempt', reason: 'EXEMPT RULE' },",
+    "  ],",
+    "  plugins: [",
+    "    { name: 'base-plugin', rules: [",
+    "      { name: 'plugin-guard', tool: 'write', field: 'path', pattern: '/plug', reason: 'BASE PLUGIN RULE' },",
+    "    ] },",
+    "  ],",
+    "}",
+  ].join("\n");
+
+  /** Project layer: replaces base-guard, disables base names, adds one rule. */
+  const PROJECT = [
+    "{",
+    "  rules: [",
+    "    { name: 'base-guard', tool: 'write', field: 'path', pattern: '/allow-all', reason: 'PROJECT REPLACEMENT' },",
+    "    { name: 'added-guard', tool: 'write', field: 'path', pattern: '/added', reason: 'ADDED RULE' },",
+    "  ],",
+    "  plugins: [",
+    "    { name: 'base-plugin', rules: [",
+    "      { name: 'other', tool: 'write', field: 'path', pattern: '/other', reason: 'PROJECT PLUGIN' },",
+    "    ] },",
+    "    { name: 'new-plugin', rules: [",
+    "      { name: 'new-guard', tool: 'write', field: 'path', pattern: '/new', reason: 'NEW PLUGIN RULE' },",
+    "    ] },",
+    "  ],",
+    "  disabledRules: ['base-guard', 'exempt-me'],",
+    "  disabledPlugins: ['base-plugin'],",
+    "  exemptions: [{ rule: 'base-guard', when: { tool: 'write' } }],",
+    "}",
+  ].join("\n");
+
+  function writeLayers(): string {
+    const cwd = join(tmp, "proj");
+    mkdirSync(cwd, { recursive: true });
+    writeConfig(
+      join(cwd, ".pi", "steering", "index.ts"),
+      configModule(PROJECT),
+    );
+    writeConfig(
+      join(tmp, ".pi", "agent", "steering", "index.ts"),
+      configModule(BASE),
+    );
+    return cwd;
+  }
+
+  it("keeps the base and the additions, drops every clash, one info line each", async () => {
+    const cwd = writeLayers();
+    const { config, diagnostics } = await loadSteeringConfig(cwd, {
+      projectLayer: "add-only",
+    });
+
+    const reasons = new Map(
+      (config.rules ?? []).map((r) => [r.name, r.reason]),
+    );
+    assert.equal(reasons.get("base-guard"), "BASE RULE", "base rule must win");
+    assert.equal(reasons.get("exempt-me"), "EXEMPT RULE");
+    assert.equal(reasons.get("added-guard"), "ADDED RULE", "an addition stays");
+    assert.equal(reasons.has("allow-all"), false);
+
+    const pluginNames = (config.plugins ?? []).map((p) => p.name);
+    assert.ok(pluginNames.includes("base-plugin"), "base plugin stays");
+    assert.ok(pluginNames.includes("new-plugin"), "a new plugin stays");
+    const basePlugin = (config.plugins ?? []).find(
+      (p) => p.name === "base-plugin",
+    );
+    assert.deepEqual(
+      (basePlugin?.rules ?? []).map((r) => r.name),
+      ["plugin-guard"],
+      "the project copy of a base plugin is ignored",
+    );
+
+    assert.equal(
+      config.disabledRules,
+      undefined,
+      "base names are not disabled",
+    );
+    assert.equal(config.disabledPlugins, undefined);
+    assert.equal(config.exemptions, undefined, "a base rule is not exempted");
+
+    const lines = diagnostics.filter(
+      (d) => d.kind === "layer-project-add-only",
+    );
+    assert.equal(lines.length, 6, JSON.stringify(lines));
+    for (const line of lines) {
+      assert.equal(line.type, "info");
+      assert.match(line.message, /may only add rules on a slice/);
+      assert.match(line.message, /the base's stays on/);
+    }
+  });
+
+  it("a laptop (trust) still lets the project layer shadow, as before", async () => {
+    const cwd = writeLayers();
+    const { config, diagnostics } = await loadSteeringConfig(cwd);
+    const reasons = new Map(
+      (config.rules ?? []).map((r) => [r.name, r.reason]),
+    );
+    assert.equal(reasons.get("base-guard"), "PROJECT REPLACEMENT");
+    assert.deepEqual(config.disabledRules, ["base-guard", "exempt-me"]);
+    assert.deepEqual(config.disabledPlugins, ["base-plugin"]);
+    assert.equal(
+      diagnostics.some((d) => d.kind === "layer-project-add-only"),
+      false,
+      "no add-only diagnostics on the laptop",
+    );
+  });
+});

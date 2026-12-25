@@ -2714,6 +2714,15 @@ export type SteeringDiagnosticKind =
    */
   | "layer-project-untrusted"
   /**
+   * The project layer tried to replace, disable or exempt a rule the
+   * root layer owns, and the load ran in "add-only" mode (a slice).
+   * Info-class: the attempt is IGNORED, not an error — the base rule
+   * stays on, the project layer keeps its additions, and the message
+   * names the one item that was dropped. `path` points at the project
+   * layer's `<cwd>/.pi/steering` directory.
+   */
+  | "layer-project-add-only"
+  /**
    * Both `.pi/steering/index.ts` AND `.pi/steering.ts` exist at the
    * same directory. The directory form wins; the flat form is
    * ignored. Almost always a forgotten cleanup; delete the unused

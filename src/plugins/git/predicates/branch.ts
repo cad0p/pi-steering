@@ -111,8 +111,11 @@ export function walkerString(
  * Cap on every git read. A `.git/HEAD` that is a FIFO never answers, so an
  * uncapped read parks pi's main thread — long enough for a cold large repo,
  * short enough to be a bound (2026-12-22 review, MUST 4).
+ *
+ * Exported for `isFirstCommit` (`./first-commit.ts`): its reads are git
+ * reads in the same process, so they carry the same bound.
  */
-const GIT_READ_TIMEOUT_MS = 2000;
+export const GIT_READ_TIMEOUT_MS = 2000;
 
 /**
  * Direct one-shot git exec used only by the `branch` predicate's
@@ -121,7 +124,9 @@ const GIT_READ_TIMEOUT_MS = 2000;
  * below AND `../helpers/git-ops.ts` file header "Branch caveat" for
  * why `getBranch` is NOT called here).
  * Other predicates delegate to helpers in `../helpers/git-ops.ts` and
- * don't need this.
+ * don't need this — except `isFirstCommit` (`./first-commit.ts`),
+ * which shares this file's repository resolution and its read cap by
+ * importing them.
  *
  * Mirrors the failure-collapse contract of `tryGit` in git-ops:
  * non-zero exit, spawn error, or thrown exception → `null`.
@@ -192,7 +197,7 @@ interface GitSelector {
 }
 
 /** The repository a `git` command runs against, and how to read its branch. */
-interface GitRepository {
+export interface GitRepository {
   /** How the branch read names the repository. */
   read: { cwd: string } | { gitDir: string };
   /** True when a flag selected a repository explicitly. */
@@ -453,8 +458,13 @@ function anchoredCwd(selectors: readonly GitSelector[]): string | null {
  * whole argv is read for selectors and answered like any other call's: what
  * the SUBCOMMAND leaf reports about such a call is that leaf's business (see
  * the `branch` JSDoc's step 0).
+ *
+ * Read by TWO predicates, on purpose: `branch` and `isFirstCommit`
+ * (`./first-commit.ts`). A rule that combines them — `no-main-commit`
+ * does — must judge the commit against ONE repository, so the second
+ * reader asks this function rather than re-deriving the path.
  */
-async function effectiveGitRepository(
+export async function effectiveGitRepository(
   ctx: PredicateContext,
 ): Promise<GitRepository | null> {
   const args = ctx.input.args;

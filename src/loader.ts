@@ -28,6 +28,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { EVALUATOR_BUILTIN_TRACKERS } from "./evaluator.ts";
+import { sessionAgentDir } from "./internal/session-agent-dir.ts";
 import { runMergerPipeline } from "./internal/session-runtime.ts";
 import { formatTrackerNameCollisionMessage } from "./plugin-merger.ts";
 import type {
@@ -167,7 +168,7 @@ export function findConfigFile(
  * it adopts the caller's decision (bridge captures `ctx.isProjectTrusted()`
  * pre-await; the CLI mirrors pi's non-UI formula).
  */
-export type ProjectLayerMode = "trust" | "off";
+export type ProjectLayerMode = "trust" | "off" | "add-only";
 
 /**
  * Which machine a load is for.
@@ -254,6 +255,139 @@ export function filterConfigToTarget(
   return filtered;
 }
 
+/**
+ * Sanitize a project layer against the root layer for "add-only".
+ *
+ * What a project layer can do to the base, and what this refuses to carry
+ * over:
+ *   - a rule with a base rule's NAME (the merge is first-wins, so the
+ *     project's copy would replace it);
+ *   - a plugin with a base plugin's NAME, or one that redefines a base
+ *     predicate key (it would replace the handler the base's rules call);
+ *   - disabledRules / disabledPlugins entries that name a base rule or
+ *     plugin (the merge unions them, so the base would be switched off
+ *     from a file an agent can write);
+ *   - an exemption whose target is a base rule (it would carve the base
+ *     out for whatever condition the project names).
+ *
+ * Everything else in the project layer is the ADD path and is kept: its
+ * own rules, plugins, predicates, exemptions and disabled entries. A
+ * clash is not an error — the session keeps running with the base — so
+ * each one is one info-class diagnostic, and a layer with no clash is
+ * returned untouched.
+ */
+function addOnlyProjectLayer(
+  project: SteeringConfig,
+  base: SteeringConfig,
+  diagnostics: SteeringDiagnostic[],
+  path: string,
+): SteeringConfig {
+  const baseRuleNames = new Set<string>();
+  const basePluginNames = new Set<string>();
+  const basePredicateKeys = new Set<string>();
+  for (const rule of base.rules ?? []) baseRuleNames.add(rule.name);
+  for (const plugin of base.plugins ?? []) {
+    basePluginNames.add(plugin.name);
+    for (const rule of plugin.rules ?? []) baseRuleNames.add(rule.name);
+    for (const key of Object.keys(plugin.predicates ?? {})) {
+      basePredicateKeys.add(key);
+    }
+  }
+
+  let changed = false;
+  const ignore = (what: string): void => {
+    diagnostics.push({
+      type: "info",
+      kind: "layer-project-add-only",
+      path,
+      message:
+        "project layer may only add rules on a slice: " +
+        what +
+        " already belongs to the base, so the base's stays on and the project's is ignored",
+    });
+    changed = true;
+  };
+
+  const rules = project.rules?.filter((rule) => {
+    if (!baseRuleNames.has(rule.name)) return true;
+    ignore('rule "' + rule.name + '"');
+    return false;
+  });
+
+  const plugins = project.plugins
+    ?.filter((plugin) => {
+      if (basePluginNames.has(plugin.name)) {
+        ignore('plugin "' + plugin.name + '"');
+        return false;
+      }
+      const collateral = Object.keys(plugin.predicates ?? {}).filter((key) =>
+        basePredicateKeys.has(key),
+      );
+      if (collateral.length > 0) {
+        ignore(
+          'plugin "' +
+            plugin.name +
+            '" (it redefines the base predicate ' +
+            collateral.map((key) => '"' + key + '"').join(", ") +
+            ")",
+        );
+        return false;
+      }
+      return true;
+    })
+    .map((plugin) => {
+      if (plugin.rules === undefined) return plugin;
+      const kept = plugin.rules.filter((rule) => {
+        if (!baseRuleNames.has(rule.name)) return true;
+        ignore('rule "' + rule.name + '"');
+        return false;
+      });
+      return kept.length === plugin.rules.length
+        ? plugin
+        : ({ ...plugin, rules: kept } as Plugin);
+    });
+
+  const disabledRules = project.disabledRules?.filter((name) => {
+    if (!baseRuleNames.has(name)) return true;
+    ignore('disabledRules entry "' + name + '"');
+    return false;
+  });
+  const disabledPlugins = project.disabledPlugins?.filter((name) => {
+    if (!basePluginNames.has(name)) return true;
+    ignore('disabledPlugins entry "' + name + '"');
+    return false;
+  });
+  const exemptions = project.exemptions?.filter((exemption) => {
+    if (!baseRuleNames.has(exemption.rule)) return true;
+    ignore('exemption for "' + exemption.rule + '"');
+    return false;
+  });
+
+  if (!changed) return project;
+  // The spread cannot be the whole answer: `...project` still carries the
+  // entries this mode just ignored, so each emptied list is deleted from
+  // the copy first. An absent list and an empty one are the same policy,
+  // and absent is the shape a reader expects.
+  const next = { ...project } as {
+    -readonly [K in keyof SteeringConfig]: SteeringConfig[K];
+  };
+  delete next.disabledRules;
+  delete next.disabledPlugins;
+  delete next.exemptions;
+  if (project.rules !== undefined) next.rules = rules ?? [];
+  if (project.plugins !== undefined) next.plugins = plugins ?? [];
+  if (disabledRules !== undefined && disabledRules.length > 0) {
+    next.disabledRules = disabledRules;
+  }
+  if (disabledPlugins !== undefined && disabledPlugins.length > 0) {
+    next.disabledPlugins = disabledPlugins;
+  }
+  if (exemptions !== undefined && exemptions.length > 0) {
+    next.exemptions = exemptions;
+  }
+  return next;
+}
+
 export interface LoadConfigsOptions {
   projectLayerTrusted?: boolean;
   /**
@@ -268,8 +402,14 @@ export interface LoadConfigsOptions {
    * `"trust"` (default) loads it only when trusted, as pi does;
    * `"off"` never reads or probes it (slice v1). One place owns this
    * decision so the CLI, bb and Roam agree on how cwd changes the rules.
-   * A future `"add-only"` mode (a repo may only ADD rules, never
-   * replace or shadow a root rule) belongs here and nowhere else.
+   *
+   * `"add-only"` is the slice's mode: the folder may ADD rules, but a
+   * project rule, plugin, predicate, exemption or disabledRules entry
+   * that names one of the root layer's is IGNORED (one plain info line
+   * each), so the base rule stays on. A repo is a place an agent can
+   * write; on a slice it must not be able to disarm the wall by adding a
+   * file. The laptop keeps `"trust"`, where a project layer may still
+   * shadow — that is the author's own customization path.
    */
   projectLayer?: ProjectLayerMode;
   /**
@@ -519,6 +659,7 @@ export async function loadConfigs(
     },
   );
   const target = plan.target;
+  let projectIndex = -1;
   if (plan.projectLayerOff) {
     // Mode "off": the project layer is never probed, read or diagnosed
     // (slice v1: the rules come from the root layer only).
@@ -537,6 +678,7 @@ export async function loadConfigs(
       });
     }
   } else {
+    projectIndex = layers.length;
     await loadLayer(
       cwd,
       ".pi/steering",
@@ -547,13 +689,30 @@ export async function loadConfigs(
     );
   }
   await loadLayer(
-    plan.globalDir,
+    // An open process keeps the rules it started with across an update.
+    sessionAgentDir(plan.globalDir),
     "steering",
     layers,
     diagnostics,
     loadedConfigFiles,
     target,
   );
+  // Add-only (the slice's mode): the project layer keeps only what the
+  // root layer does not already name. Applied AFTER both imports and
+  // BEFORE the merge, so a clash never reaches buildConfig — the base
+  // rule and plugin stay, and the attempt leaves one plain info line.
+  if (
+    plan.mode === "add-only" &&
+    projectIndex !== -1 &&
+    layers.length > projectIndex + 1
+  ) {
+    layers[projectIndex] = addOnlyProjectLayer(
+      layers[projectIndex] as SteeringConfig,
+      layers[layers.length - 1] as SteeringConfig,
+      diagnostics,
+      join(cwd, ".pi", "steering"),
+    );
+  }
   return { layers, diagnostics };
 }
 

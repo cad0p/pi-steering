@@ -31,6 +31,21 @@ import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
  *   - `echo 'git commit -m "x"'` (extraction anchors to the
  *     basename).
  *
+ * Allows exactly one shape: the FIRST commit of a repository that has
+ * never had one. The `isFirstCommit: false` leaf is what grants it —
+ * the rule fires unless the predicate answers "a brand-new repository,
+ * no remote, nothing amended" (see `../predicates/first-commit.ts` for
+ * the clause list). That exemption exists because a project with no
+ * remote has no other way to start: `git init` + `git commit` IS its
+ * first commit, and refusing it pushes an agent into a disabled
+ * ruleset or an override comment instead. Every later commit is refused
+ * as before — a repository WITH history never answers `true`,
+ * whatever it does to look empty (another `-C` target, `GIT_DIR`, an
+ * orphan branch named `main`, deleted refs, a bare or shallow clone, a
+ * worktree), and an `--amend` never does either. A repository that HAS
+ * a remote is refused too — it has a history elsewhere, and
+ * `no-main-commit-github` says how to seed it.
+ *
  * Fail-closed on unresolvable branch: if the branch predicate can't
  * determine the current branch (detached HEAD, not a repo, or the
  * tracker collapsed to `unknown` via `git checkout $VAR`), the rule
@@ -70,11 +85,23 @@ import { NO_CHECKOUT_IN_CHAIN } from "../trackers/branch-tracker.ts";
  */
 export const noMainCommit = {
   name: "no-main-commit",
+  // Committing straight onto a protected branch skips review on every
+  // machine, and a slice's repositories are the person's own.
+  where: "both",
   tool: "bash",
   command: "git",
   // Routing is `command: "git"` + `subcommand: "commit"` (the
   // old `GIT_COMMIT_PATTERN` anchor, deleted with bash `pattern:`).
-  when: { subcommand: "commit", branch: PROTECTED_BRANCH_PATTERN },
+  when: {
+    subcommand: "commit",
+    branch: PROTECTED_BRANCH_PATTERN,
+    // The one carve-out: a repository that has never had a commit may
+    // make its FIRST one here. `false`, not `not:`, because a leaf
+    // matches a value and the exemption is the OTHER value — and an
+    // unreadable repository answers "unknown", which projects onto
+    // `block` (rule fires), so a failed read can never grant it.
+    isFirstCommit: false,
+  },
   reason: (ctx) => {
     // Delegate the sentinel classification to `walkerString` — the
     // same three-way discrimination (value / unknown / missing)

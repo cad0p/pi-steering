@@ -65,13 +65,12 @@ export function engineFailureReason(diagnostics: string): string {
 }
 
 /**
- * One evaluation's own options (cli-repo-steering-b, 2026-12-25).
+ * One evaluation's own options.
  *
  * A host that has decided some rule names do not apply to THIS call --
- * Pi Roam's and pc-agentd's folder-level steering, where a folder's own
- * config is judged in the dev zone and its verdict comes back as a name
- * list -- can drop them here instead of building a second engine per
- * name set. The list is additive to the config's own `disabledRules`
+ * say, because a folder's own config was judged in another process and
+ * its verdict came back as a name list -- can drop them here instead of
+ * building a second engine per name set. The list is additive to the config's own `disabledRules`
  * and has the same effect at the same point: a dropped rule never
  * fires, its exemption clauses are never consulted, and its override
  * audit and `onFire` never run. A name that matches nothing is inert.

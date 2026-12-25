@@ -849,7 +849,7 @@ await engine.evaluate(event, agentLoopIndex, { disabledRules: ["no-rm-rf-home"] 
 await steering.beforeTool(call, { cwd, conversationId, disabledRules: ["no-rm-rf-home"] });
 ```
 
-The list is additive to the config's own `disabledRules` and lands at the same point in the walk: a dropped rule never fires, its exemption clauses are never consulted, and its override audit and `onFire` never run. An unknown name is inert, an absent list changes nothing, and no load is affected — one engine per conversation and folder stays enough. Pi Roam and pc-agentd use it for a repository's own `.pi/steering`: the folder's config is judged where the folder is and comes back as the names it turns off or replaces, so a folder can loosen the release's rules exactly as it does in the CLI.
+The list is additive to the config's own `disabledRules` and lands at the same point in the walk: a dropped rule never fires, its exemption clauses are never consulted, and its override audit and `onFire` never run. An unknown name is inert, an absent list changes nothing, and no load is affected — one engine per conversation and folder stays enough. One use: a host that judges a repository's own `.pi/steering` in another process gets back the names it turns off or replaces, and drops them here, so a folder can loosen the host's rules as it does in the CLI.
 
 ### Loading a config from texts you hold
 

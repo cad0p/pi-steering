@@ -2,13 +2,12 @@
 // Part of pi-steering.
 
 /**
- * A host's own loosening, for ONE call (cli-repo-steering-b, 2026-12-25).
+ * A host's own loosening, for ONE call.
  *
- * Pi Roam and pc-agentd let a repository carry its own .pi/steering. That
- * config is judged where the folder is (in the dev zone, by a child), and
- * its verdict comes back as a NAME LIST -- the rules the folder turns off or
- * replaces. The app then judges with the release's rules minus those names,
- * and it must drop them BEFORE evaluating: evaluate() returns one
+ * A host may judge a repository's own .pi/steering in another process, and
+ * get its verdict back as a NAME LIST -- the rules the folder turns off or
+ * replaces. The host then judges with its own rules minus those names, and
+ * it must drop them BEFORE evaluating: evaluate() returns one
  * {block, reason} for the first rule that fires, so a block cannot be
  * post-filtered.
  *

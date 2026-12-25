@@ -1490,7 +1490,7 @@ async function evaluateEventInner(
   descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
   disabledRules: readonly string[] = [],
 ): Promise<SteeringToolCallResult | void> {
-  // A CALLER'S OWN LOOSENING (cli-repo-steering-b, 2026-12-25): rule
+  // A CALLER'S OWN LOOSENING: rule
   // names dropped FOR THIS CALL ONLY, additive to the config's
   // `disabledRules` and applied at the same point in the walk — a
   // dropped rule cannot fire, its exemption clauses are not consulted,

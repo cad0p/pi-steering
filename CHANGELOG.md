@@ -2,6 +2,93 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- Exemption registry — composable carve-outs for guard rules ([#26](https://github.com/cad0p/pi-steering/pull/26)) ([#27](https://github.com/cad0p/pi-steering/pull/27))
+- Clean reload via jiti evalModule — transitive config reload, drop Node 22 floor ([#23](https://github.com/cad0p/pi-steering/pull/23)) ([#31](https://github.com/cad0p/pi-steering/pull/31))
+- Lazy session_start runtime build — register-only sync factory ([#9](https://github.com/cad0p/pi-steering/pull/9)) ([#30](https://github.com/cad0p/pi-steering/pull/30)) ([#37](https://github.com/cad0p/pi-steering/pull/37))
+- Gate project-layer steering configs behind pi's project trust ([#22](https://github.com/cad0p/pi-steering/pull/22)) ([#40](https://github.com/cad0p/pi-steering/pull/40))
+- Weekly upstream drift check for the trust gate — mirror-fidelity test + drift workflow ([#42](https://github.com/cad0p/pi-steering/pull/42)) ([#43](https://github.com/cad0p/pi-steering/pull/43))
+- Compile-time detection of orphan plugin exemptions ([#29](https://github.com/cad0p/pi-steering/pull/29)) ([#46](https://github.com/cad0p/pi-steering/pull/46))
+- Escalate plugin-shipped exemption orphans to error-class at merge (closes #48)
+- Resolved-by-default Word.text — predicates validate what executes (closes #51)
+- *(defaults)* Seal no-force-push — block --force-with-lease, +refspec force, --mirror (closes #65)
+- *(git-plugin)* Make no-main-commit pair non-overridable (closes #79)
+- *(defaults)* Distribute DEFAULT_RULES into git/rm/async plugins; remove engine-defaults machinery (closes #72) ([#83](https://github.com/cad0p/pi-steering/pull/83))
+- Block reasons always state the tool call was not executed (closes #85)
+- Re-export expandTildeIfLeading in the curated walker surface (closes #87)
+- *(core)* Built-in ARGV leaves (closes #90)
+- *(core)* Promote flag primitives to core root (P3, closes #99)
+- *(core)* Context-provided SteeringCommand facade for flag value access (closes #101)
+- *(core)* Central CLI descriptors (closes #106)
+- *(core)* Positional argv view + registry-only arity (closes #107)
+- *(core)* Per-binary flag table ({aliases, takesValue}) (closes #110)
+- *(core)* Derive bundle matching from the flag table, remove `bundleAware` (closes #115)
+- *(core)* Command-first bash filter (closes #117) (closes #75) (closes #123)
+- *(core)* ReadFile capability + non-blocking readRegularFile helper (closes #133) ([#134](https://github.com/cad0p/pi-steering/pull/134))
+- *(core)* A match-all bash rule arm (closes #154)
+- *(core)* Host-free core + one durable adapter for bb and Roam (closes #159)
+- *(core)* A rule says which machine it is for (closes #161)
+- *(durable)* The subagents Agent tool is a listed mutating row, and ./durable is a specifier (closes #166)
+- *(core)* A slice's project layer may only add, and the shipped guards say which machines they are for (closes #175, closes #178)
+- *(cli)* Pi-steering update brings the newest rules in, tested, or leaves the old ones as they are (closes #50) ([#180](https://github.com/cad0p/pi-steering/pull/180))
+- *(git)* A repository with no commits and no remote may make its FIRST commit on main (closes #182)
+- A host may drop rule names for one call, and load a config from texts it holds (closes #185)
+- *(core)* A rule that does not finish is stopped, and the call refused (closes #187) ([#188](https://github.com/cad0p/pi-steering/pull/188))
+
+### 🐛 Bug Fixes
+
+- Await async factory + re-align smoke harness to v2 loader contract ([#34](https://github.com/cad0p/pi-steering/pull/34)) ([#35](https://github.com/cad0p/pi-steering/pull/35))
+- Set GH_TOKEN in drift-check Report step (e2e-caught) ([#44](https://github.com/cad0p/pi-steering/pull/44))
+- Bash-faithful Word resolution — drop the same-ref prefix overlay (closes #53) ([#56](https://github.com/cad0p/pi-steering/pull/56))
+- Rename when.happened to when.missing (closes #55) ([#57](https://github.com/cad0p/pi-steering/pull/57))
+- Observer watch matching resolves plugin-composed env trackers (closes #54)
+- Work-item-format fixture rawText shape + CI examples typecheck (closes #60)
+- *(core)* Fail-closed projection for throwing requires:/unless: fns (closes #118) ([#119](https://github.com/cad0p/pi-steering/pull/119))
+- *(core)* Drop the runtime import of pi from evaluator.ts (closes #130) ([#131](https://github.com/cad0p/pi-steering/pull/131))
+- *(core)* Project defineConfig's name unions in constant instantiation depth (closes #139)
+- *(core)* Cross-layer shadowing is non-escalating, and one config file loads once (closes #145)
+- A config that will not load throws in the harness and refuses the mutating tools, never silently unsteered (closes #147)
+- *(core)* Refuse an undeclared command basename at load (closes #150)
+- *(core)* Print the [pi-steering] marker once on the load-failure line (closes #151)
+- *(core)* A bare {} CLI descriptor never shadows a real flag table (closes #157)
+- *(git)* The branch read follows the repository the flags select (closes #164)
+- *(git)* A call with no subcommand is NO MATCH for a subcommand leaf, and the branch leaf still reads its repository (closes #169)
+- *(git)* The subcommand slot reads declared spellings, so a glued -c and git's pathspec globals stop being refused (closes #171)
+
+### 🚜 Refactor
+
+- Git plugin → per-item layout (work-item-plugin structure, zero behavior change) (closes #62)
+- Drop per-folder bundles in plugins/git — top-level assembly shape (closes #64)
+- *(core)* Walker locateSubcommandRun replaces scanSubcommandWords mirror (closes #91)
+
+### 📚 Documentation
+
+- *(schema)* State all-leaves-AND semantics in when: TSDoc (closes #78) ([#80](https://github.com/cad0p/pi-steering/pull/80))
+- Walker-dependency house rule — no direct unbash-walker dep (closes #93)
+- Contributor test conventions — no redundant pins (closes #97)
+- Codify pre-1.0 breaking policy (closes #102)
+
+### ⚡ Performance
+
+- Pin jiti fsCache to package-local node_modules/.cache/jiti ([#38](https://github.com/cad0p/pi-steering/pull/38)) ([#39](https://github.com/cad0p/pi-steering/pull/39))
+
+### ⚙️ Miscellaneous Tasks
+
+- Modern-API budget harvest — @types/node ^22 + ES2024 lib, import.meta.main, fs.globSync, strip-types cleanup ([#32](https://github.com/cad0p/pi-steering/pull/32)) ([#33](https://github.com/cad0p/pi-steering/pull/33))
+- Freeze gate + fresh memory budget (closes #135) ([#136](https://github.com/cad0p/pi-steering/pull/136))
+- Adopt pi-memory-budget --warmup (closes #137) ([#138](https://github.com/cad0p/pi-steering/pull/138))
+- Bump @cad0p/unbash-walker to 0.1.0-20261211.0 (closes #142)
+- Build dist/ once before the example tests instead of in each pretest (closes #132)
+- No regex that can backtrack exponentially (closes #189) ([#190](https://github.com/cad0p/pi-steering/pull/190))
+
+
 ## [0.2.0] - 2026-08-11
 
 <!-- USER-EDITABLE SECTION START -->

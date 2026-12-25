@@ -36,6 +36,7 @@ import type { ResolvedArity } from "../arity.ts";
 import { arityOf, EMPTY_ARITY, resolveDescriptor } from "../arity.ts";
 import { flagPresenceScan } from "../helpers/flags.ts";
 import { isPattern } from "../internal/pattern-utils.ts";
+import { RuleTimeLimitError, withTimeLimit } from "../internal/time-limit.ts";
 import type {
   CLIDescriptor,
   CLIFlag,
@@ -504,11 +505,12 @@ function compileRegex(source: string): RegExp {
 
 /**
  * Match a string against a {@link Pattern} (string source or RegExp).
- * Patterns are compiled once and cached; RegExps pass through.
+ * Patterns are compiled once and cached; RegExps pass through. Runs
+ * under the rule time limit: the target is text the agent wrote (S4).
  */
 export function matchesPattern(pattern: Pattern, target: string): boolean {
-  if (pattern instanceof RegExp) return pattern.test(target);
-  return compileRegex(pattern).test(target);
+  const re = pattern instanceof RegExp ? pattern : compileRegex(pattern);
+  return withTimeLimit(() => re.test(target));
 }
 
 /**
@@ -524,7 +526,7 @@ export async function matchesPatternOrFn(
   ctx: PredicateContext,
 ): Promise<boolean> {
   if (typeof value === "function") {
-    const r = await value(ctx);
+    const r = await withTimeLimit(() => value(ctx));
     return Boolean(r);
   }
   return matchesPattern(value, target);
@@ -777,7 +779,7 @@ function matchesSubcommandPattern(
   word: string,
 ): boolean {
   if (typeof pattern === "string") return word === pattern;
-  return pattern.test(word);
+  return withTimeLimit(() => pattern.test(word));
 }
 
 /**
@@ -1532,7 +1534,9 @@ function projectVerdict(
  * `console.warn` so plugin authors can debug; the rule name +
  * `@<source>` tag + key are included so the source of the throw is
  * unambiguous and operators can grep the warning channel by source
- * tag (matching the S1 wrapper format `predicate threw for rule
+ * tag. A handler stopped at the time limit is the one exception: it is
+ * rethrown, and the call is refused whatever `onUnknown` says (S4).
+ * (The format matches the S1 wrapper `predicate threw for rule
  * "<name>"@<source>` in {@link runPredicateChain}). See
  * ../INVARIANTS.md for the S/E tag glossary.
  */
@@ -1545,7 +1549,7 @@ async function evaluateLeafTrinary(
   key: string,
 ): Promise<PredicateVerdict> {
   try {
-    const result = await handler(value, ctx);
+    const result = await withTimeLimit(() => handler(value, ctx));
     if (result === true) return true;
     if (result === false) return false;
     if (result === "unknown") return "unknown";
@@ -1560,6 +1564,7 @@ async function evaluateLeafTrinary(
     );
     return "unknown";
   } catch (err) {
+    if (err instanceof RuleTimeLimitError) throw err;
     const msg =
       err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
     console.warn(
@@ -1716,9 +1721,10 @@ async function evaluateNotBlock(
     if (key === "condition") {
       const fn = value as PredicateFn;
       try {
-        const result = await fn(ctx);
+        const result = await withTimeLimit(() => fn(ctx));
         verdicts.push(Boolean(result));
       } catch (err) {
+        if (err instanceof RuleTimeLimitError) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`
@@ -1971,8 +1977,9 @@ export async function evaluateWhen(
       const fn = value as PredicateFn;
       let verdict: PredicateVerdict;
       try {
-        verdict = Boolean(await fn(ctx));
+        verdict = Boolean(await withTimeLimit(() => fn(ctx)));
       } catch (err) {
+        if (err instanceof RuleTimeLimitError) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`

@@ -100,6 +100,11 @@ import {
   refToTextResolved,
   resolvePredicateWords,
 } from "./internal/ref-text.ts";
+import {
+  RuleTimeLimitError,
+  timeLimitReason,
+  withTimeLimit,
+} from "./internal/time-limit.ts";
 import { buildWalkRegistry } from "./internal/walk-registry.ts";
 import type { ResolvedPluginState } from "./plugin-merger.ts";
 import { validateName } from "./plugin-merger.ts";
@@ -921,7 +926,8 @@ async function resolveReasonBody(
 ): Promise<string> {
   if (typeof rule.reason === "string") return rule.reason;
   try {
-    return await rule.reason(ctx);
+    const reason = rule.reason;
+    return await withTimeLimit(() => reason.call(rule, ctx));
   } catch (err) {
     const msg =
       err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
@@ -1106,8 +1112,15 @@ async function runPredicateChain(
   // No intermediate catch sits between here and the top catch on the
   // rule path (`evaluateCandidate` awaits bare; `onFire`'s catch wraps
   // `onFire` only; the `evaluateEventInner` rule loop awaits bare).
-  const rethrowIfMissingDescriptor = (err: unknown): void => {
-    if (err instanceof MissingDescriptorError) {
+  //
+  // A rule stopped at the time limit (S4) takes the same way out, for
+  // the same reason: it never decided, and "did not fire" would let a
+  // command past a guard by being slow to read.
+  const rethrowIfUndecided = (err: unknown): void => {
+    if (
+      err instanceof MissingDescriptorError ||
+      err instanceof RuleTimeLimitError
+    ) {
       err.ruleName = rule.name;
       err.source = source;
       throw err;
@@ -1186,7 +1199,7 @@ async function runPredicateChain(
       try {
         ok = await matchesPatternOrFn(rule.requires, cand.target, ctx);
       } catch (err) {
-        rethrowIfMissingDescriptor(err);
+        rethrowIfUndecided(err);
         console.warn(
           `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
         );
@@ -1199,7 +1212,7 @@ async function runPredicateChain(
       try {
         ok = await matchesPatternOrFn(rule.unless, cand.target, ctx);
       } catch (err) {
-        rethrowIfMissingDescriptor(err);
+        rethrowIfUndecided(err);
         console.warn(
           `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
         );
@@ -1227,7 +1240,7 @@ async function runPredicateChain(
     // pattern edges): warn+skip posture unchanged (S1). Per-clause
     // throws never reach here — the requires/unless catches above
     // swallow non-MDE after a single warn and rethrow only MDE.
-    rethrowIfMissingDescriptor(err);
+    rethrowIfUndecided(err);
     console.warn(
       `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
     );
@@ -1331,7 +1344,8 @@ async function evaluateCandidate(
   // isolated for the same reason).
   if (rule.onFire) {
     try {
-      await rule.onFire(ctx);
+      const onFire = rule.onFire;
+      await withTimeLimit(() => onFire.call(rule, ctx));
     } catch (err) {
       console.warn(
         `[pi-steering] onFire for rule "${rule.name}" threw: ${formatError(err)}`,
@@ -1462,6 +1476,16 @@ async function evaluateEvent(
           `${BLOCK_REASON_PREAMBLE}\n\n${tag} ` +
           `${missingDescriptorRemedy(err.basename)} ` +
           `Ask the user to declare it.`,
+      };
+    }
+    // A rule that never finished (S4): refuse, and say which rule and
+    // what to do instead of the generic engine-error reason.
+    if (err instanceof RuleTimeLimitError && err.ruleName !== undefined) {
+      const tag = `[steering:${err.ruleName}@${err.source ?? "user"}]`;
+      console.error(`[pi-steering] ${tag} ${err.message}`);
+      return {
+        block: true,
+        reason: `${BLOCK_REASON_PREAMBLE}\n\n${tag} ${timeLimitReason()}`,
       };
     }
     console.error(`[pi-steering] steering engine threw: ${formatError(err)}`);

@@ -54,6 +54,7 @@ import {
 } from "./evaluator-internals/context.ts";
 import type { SteeringToolResultEvent } from "./host.ts";
 import { mergeObserversUserFirst } from "./internal/merge-observers.ts";
+import { withTimeLimit } from "./internal/time-limit.ts";
 import { buildWalkRegistry } from "./internal/walk-registry.ts";
 import {
   extractRefTextsForBash,
@@ -236,8 +237,6 @@ async function dispatchEventInner(
   };
 
   for (const observer of observers) {
-    if (!matchesWatch(observer.watch, schemaEvent, getRefTexts)) continue;
-
     // Each observer gets its own ctx so appendEntry writes attribute
     // cleanly. `exec` is intentionally absent — observers are recording
     // hooks, not shell-out points.
@@ -249,7 +248,12 @@ async function dispatchEventInner(
     };
 
     try {
-      const result = observer.onResult(schemaEvent, observerCtx);
+      // Inside the try: a watch pattern is this observer's code too, and
+      // one stopped at the time limit (S4) must not end the others.
+      if (!matchesWatch(observer.watch, schemaEvent, getRefTexts)) continue;
+      const result = withTimeLimit(() =>
+        observer.onResult(schemaEvent, observerCtx),
+      );
       if (result instanceof Promise) {
         await result;
       }

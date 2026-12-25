@@ -86,6 +86,7 @@ All notable changes to this project will be documented in this file.
 - Adopt pi-memory-budget --warmup (closes #137) ([#138](https://github.com/cad0p/pi-steering/pull/138))
 - Bump @cad0p/unbash-walker to 0.1.0-20261211.0 (closes #142)
 - Build dist/ once before the example tests instead of in each pretest (closes #132)
+- No regex that can backtrack exponentially (closes #189) ([#190](https://github.com/cad0p/pi-steering/pull/190))
 
 
 ## [0.2.0] - 2026-08-11

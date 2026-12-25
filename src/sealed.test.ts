@@ -105,6 +105,49 @@ describe("sealed configs", () => {
     }
   });
 
+  it("fails the load when a given file broke and the config caught it", async () => {
+    const caught = (what: string): string => `
+      try { await import("${what}"); } catch {}
+      export default { rules: [] };`;
+    for (const [name, text] of [
+      ["a.ts", "export const x: = ;"],
+      ["a.ts", "throw new Error('boom');"],
+      ["a.json", "{oops"],
+      ["a.txt", "hello"],
+    ] as const) {
+      const err = await refusedBy({
+        "index.ts": caught(`./${name}`),
+        [name]: text,
+      });
+      assert.deepEqual(err.refused, []);
+    }
+  });
+
+  it("counts what an import nobody awaited was missing, two levels down", async () => {
+    const err = await refusedBy({
+      "index.ts": 'void import("./a.ts"); export default { rules: [] };',
+      "a.ts": 'void import("./b.ts");',
+      "b.ts": 'await 0; import("./gone.ts").catch(() => {});',
+    });
+    assert.deepEqual(err.refused, [join(slot, "gone.ts")]);
+  });
+
+  it("finds a named import in a default export, as the disk loader does", async () => {
+    const files = {
+      "index.ts": `
+        import { rules } from "./a.ts";
+        export default { rules };`,
+      "a.ts": `export default { rules: [${rule("strict")}] };`,
+    };
+    for (const [name, text] of Object.entries(files)) {
+      writeFileSync(join(slot, name), text);
+    }
+    const sealed = await load(files);
+    const { layers } = await loadConfigs(home, { agentDir: join(home, "x") });
+    assert.deepEqual(names(sealed.config), ["strict"]);
+    assert.deepEqual(layers.map(names), [["strict"]]);
+  });
+
   it("two files that import each other, asked for at once, both finish", async () => {
     const half = (own: string, other: string): string => `
       import { value as seen } from "./${other}.ts";

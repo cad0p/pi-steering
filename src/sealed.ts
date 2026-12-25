@@ -18,13 +18,16 @@
  *     the running engine, plus whatever `virtualModules` adds;
  *   - Node's built-in modules.
  *
- * Everything else is refused, and one refusal fails the load even when
- * the config caught the error: a config that shrugs off a missing half
- * would otherwise load with fewer rules and look complete.
+ * Everything else is refused. One refusal, and one given file that does
+ * not compile or run, fails the load even when the config caught the
+ * error: a config that shrugs off a missing half would otherwise load
+ * with fewer rules and look complete. (Code built at run time, by `eval`
+ * or `new Function`, can import nothing, and that failure is the
+ * config's own to catch.)
  *
  * This decides WHICH text runs. It is not a sandbox: a sealed config is
- * code with the process's full rights, and it can still read a file and
- * act on what it says.
+ * code with the process's full rights: it can still read a file and act
+ * on what it says, or go looking for one of Node's inner loaders.
  */
 
 import { createRequire, isBuiltin } from "node:module";
@@ -78,22 +81,35 @@ const EXTENSIONS = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"];
 const nativeRequire = createRequire(import.meta.url);
 
 /**
- * Only `transform` is used: TypeScript in, a CommonJS body out, no file
- * read or written. Every option jiti would otherwise take from a
- * `JITI_*` variable and that reaches the transform is set here.
+ * Used for `transform` (TypeScript in, a CommonJS body out, no file read
+ * or written) and {@link interop}. Every option jiti would otherwise
+ * take from a `JITI_*` variable and that reaches them is set here.
  */
-const createCompiler = () =>
+const JITI_OPTIONS = {
+  fsCache: false,
+  moduleCache: false,
+  tryNative: false,
+  tsconfigPaths: false,
+  interopDefault: true,
+  sourceMaps: false,
+  debug: false,
+  jsx: false,
+  alias: {},
+  // Or a `sourceMappingURL` comment would name a file to read.
+  transformOptions: { babel: { inputSourceMap: false } },
+} as const;
+
+/**
+ * A module as jiti hands it to whoever imports it, by jiti's own hand: a
+ * named import also finds what only the default export carries, and a
+ * module without a default is its own.
+ */
+const interop = (module: object): object =>
   createJiti(import.meta.url, {
-    fsCache: false,
-    moduleCache: false,
-    tryNative: false,
-    tsconfigPaths: false,
-    interopDefault: true,
-    sourceMaps: false,
-    debug: false,
-    jsx: false,
-    alias: {},
-  });
+    ...JITI_OPTIONS,
+    // A name no package and no built-in has: jiti asks those first.
+    virtualModules: { "#given": module },
+  })("#given") as object;
 
 /**
  * The export jiti reports a file that does not parse under. In two parts
@@ -124,23 +140,6 @@ interface SealedModule {
 type Target =
   | { readonly kind: "file"; readonly path: string }
   | { readonly kind: "module"; readonly load: () => Promise<object> };
-
-/** An ES module namespace in the shape transpiled imports read. */
-function esView(namespace: object): object {
-  const view = Object.defineProperty({}, "__esModule", { value: true });
-  for (const key of Object.keys(namespace)) {
-    Object.defineProperty(view, key, {
-      enumerable: true,
-      get: () => Reflect.get(namespace, key),
-    });
-  }
-  // jiti's own fallback: a default import of a module without one is
-  // the module.
-  if (!("default" in namespace)) {
-    Object.defineProperty(view, "default", { value: namespace });
-  }
-  return view;
-}
 
 /** Whether waiting for `target` would, in the end, wait for `from`. */
 function wouldWaitFor(target: SealedModule, from: SealedModule): boolean {
@@ -175,6 +174,9 @@ export async function loadSealedConfig(
     if (!isAbsolute(path)) {
       throw new SealedLoadError(`not an absolute path: ${path}`, []);
     }
+    if (files.has(resolve(path))) {
+      throw new SealedLoadError(`given twice: ${resolve(path)}`, []);
+    }
     files.set(resolve(path), text);
   }
   const modules: Record<string, () => Promise<object>> = {
@@ -187,17 +189,26 @@ export async function loadSealedConfig(
     virtual.set(name, async () => namespace);
   }
 
-  const compiler = createCompiler();
+  const compiler = createJiti(import.meta.url, JITI_OPTIONS);
   const loaded = new Map<string, SealedModule>();
   const refused = new Set<string>();
-  let unsupported: Error | undefined;
+  // Kept here and not only thrown: the config may catch what is thrown.
+  let failure: { readonly cause: unknown } | undefined;
+  const failing = <T>(work: () => T): T => {
+    try {
+      return work();
+    } catch (cause) {
+      failure ??= { cause };
+      throw cause;
+    }
+  };
 
   const refuse = (what: string, from: string): never => {
     refused.add(what);
     throw new Error(`${what} is not in the sealed set (asked by ${from})`);
   };
 
-  const resolveFrom = (from: string, specifier: string): Target => {
+  const find = (from: string, specifier: string): Target => {
     const own = virtual.get(specifier);
     if (own !== undefined) return { kind: "module", load: own };
     if (isBuiltin(specifier)) {
@@ -210,23 +221,42 @@ export async function loadSealedConfig(
     else if (/^\.\.?(\/|$)/.test(specifier)) {
       path = resolve(dirname(from), specifier);
     } else return refuse(specifier, from);
-    const found = candidates(path).find((candidate) => files.has(candidate));
-    return found === undefined
-      ? refuse(path, from)
-      : { kind: "file", path: found };
+    const directory = /(^|\/)\.{0,2}$/.test(specifier);
+    const found = candidates(path, directory).find((name) => files.has(name));
+    if (found === undefined) return refuse(path, from);
+    const extension = extname(found);
+    if (![...EXTENSIONS, ".json", ""].includes(extension)) {
+      throw new Error(`${found}: a config can't import a ${extension} file`);
+    }
+    return { kind: "file", path: found };
   };
+  const resolveFrom = (from: string, specifier: string): Target =>
+    failing(() => find(from, specifier));
 
-  /** `createRequire` is the one built-in door back to the disk's modules. */
-  const nodeModule = new Proxy(nativeRequire("node:module") as object, {
-    get: (target, key) =>
-      key === "createRequire"
-        ? (from: string | URL) =>
-            requireFrom(
-              String(from).startsWith("file:")
-                ? fileURLToPath(from)
-                : String(from),
-            )
-        : Reflect.get(target, key),
+  /** A given JSON file, with the default jiti adds. */
+  const json = (path: string): unknown =>
+    failing(() => {
+      const value: unknown = JSON.parse(files.get(path) as string);
+      if (
+        typeof value === "object" &&
+        value !== null &&
+        !("default" in value)
+      ) {
+        Object.defineProperty(value, "default", { value, enumerable: false });
+      }
+      return value;
+    });
+
+  /** `createRequire` is the everyday way to the disk's modules. */
+  const createRequireInside = (from: string | URL) =>
+    requireFrom(
+      String(from).startsWith("file:") ? fileURLToPath(from) : String(from),
+    );
+  const nodeModule: object = new Proxy(nativeRequire("node:module") as object, {
+    get: (target, key) => {
+      if (key === "createRequire") return createRequireInside;
+      return key === "Module" ? nodeModule : Reflect.get(target, key);
+    },
   });
   const isNodeModule = (specifier: string): boolean =>
     specifier === "node:module" || specifier === "module";
@@ -235,38 +265,47 @@ export async function loadSealedConfig(
     return isNodeModule(specifier)
       ? {
           ...namespace,
-          createRequire: Reflect.get(nodeModule, "createRequire"),
+          createRequire: createRequireInside,
+          Module: nodeModule,
           default: nodeModule,
         }
       : namespace;
   };
 
+  const nameFrom = (from: string, specifier: string): string => {
+    const target = resolveFrom(from, specifier);
+    return target.kind === "file" ? target.path : specifier;
+  };
+
   /** `require`: built-ins and JSON. Code is loaded with `import`. */
-  const requireFrom =
-    (from: string) =>
-    (specifier: string): unknown => {
-      if (isBuiltin(specifier) && !virtual.has(specifier)) {
-        return isNodeModule(specifier) ? nodeModule : nativeRequire(specifier);
-      }
-      const target = resolveFrom(from, specifier);
-      if (target.kind === "file" && extname(target.path) === ".json") {
-        return JSON.parse(files.get(target.path) as string);
-      }
-      unsupported ??= new Error(
-        `${from}: require("${specifier}") is not supported in a sealed config; use import`,
-      );
-      throw unsupported;
-    };
+  const requireFrom = (from: string) =>
+    Object.assign(
+      (specifier: string): unknown => {
+        if (isBuiltin(specifier) && !virtual.has(specifier)) {
+          return isNodeModule(specifier)
+            ? nodeModule
+            : nativeRequire(specifier);
+        }
+        const target = resolveFrom(from, specifier);
+        if (target.kind === "file" && extname(target.path) === ".json") {
+          return json(target.path);
+        }
+        return failing(() => {
+          throw new Error(
+            `${from}: require("${specifier}") is not supported in a sealed config; use import`,
+          );
+        });
+      },
+      { resolve: (specifier: string) => nameFrom(from, specifier) },
+    );
 
   const start = (path: string): SealedModule => {
     const module = { exports: {} };
     const waitsFor = new Set<SealedModule>();
     const importModule = async (specifier: string): Promise<unknown> => {
       const target = resolveFrom(path, specifier);
-      if (target.kind === "module") return esView(await target.load());
-      if (extname(target.path) === ".json") {
-        return JSON.parse(files.get(target.path) as string);
-      }
+      if (target.kind === "module") return interop(await target.load());
+      if (extname(target.path) === ".json") return json(target.path);
       const other = loaded.get(target.path) ?? start(target.path);
       // A cycle gets the half-filled exports, as in any module system;
       // everyone else waits for the whole module.
@@ -278,7 +317,7 @@ export async function loadSealedConfig(
           waitsFor.delete(other);
         }
       }
-      return other.module.exports;
+      return interop(other.module.exports);
     };
     const run = async (): Promise<void> => {
       // After `self` is registered: an import can come back to it.
@@ -294,7 +333,8 @@ export async function loadSealedConfig(
         `(async function (exports, require, module, __filename, __dirname, jitiImport, jitiESMResolve) { ${code}\n})`,
         { filename: path },
       ) as ModuleBody;
-      await body(
+      await body.call(
+        module.exports,
         module.exports,
         requireFrom(path),
         module,
@@ -302,10 +342,8 @@ export async function loadSealedConfig(
         dirname(path),
         importModule,
         (specifier) => {
-          const target = resolveFrom(path, specifier);
-          return target.kind === "file"
-            ? pathToFileURL(target.path).href
-            : specifier;
+          const name = nameFrom(path, specifier);
+          return isAbsolute(name) ? pathToFileURL(name).href : name;
         },
       );
       const broken = Reflect.get(module.exports, PARSE_ERROR) as
@@ -318,44 +356,47 @@ export async function loadSealedConfig(
       }
     };
     const self: SealedModule = { module, waitsFor, done: run() };
-    // A dynamic import nobody awaits must not end the process.
-    self.done.catch(() => {});
+    // Also what keeps an import nobody awaits from ending the process.
+    self.done.catch((cause) => {
+      failure ??= { cause };
+    });
     loaded.set(path, self);
     return self;
   };
 
   const entry = resolve(source.entry);
   let config: SteeringConfig | undefined;
-  let failure: unknown;
   try {
     if (!files.has(entry)) refuse(entry, "the host");
     const main = start(entry);
     await main.done;
-    config = configFromModule(main.module.exports);
-  } catch (err) {
-    failure = err;
+    // Imports nobody awaited count too, and so do those they start.
+    for (let settled = 0; settled < loaded.size; ) {
+      settled = loaded.size;
+      await Promise.allSettled([...loaded.values()].map(({ done }) => done));
+    }
+    config = configFromModule(interop(main.module.exports));
+  } catch (cause) {
+    failure ??= { cause };
   }
-  if (refused.size > 0) {
-    const names = [...refused];
-    throw new SealedLoadError(
-      `the config asked for what it was not given: ${names.join(", ")}`,
-      names,
-      { cause: failure },
-    );
-  }
-  failure ??= unsupported;
-  if (failure !== undefined || config === undefined) {
-    throw new SealedLoadError(
-      failure instanceof Error ? failure.message : String(failure),
-      [],
-      { cause: failure },
-    );
-  }
-  return { config };
+  if (config !== undefined && failure === undefined) return { config };
+  const names = [...refused];
+  const cause = failure?.cause;
+  throw new SealedLoadError(
+    names.length > 0
+      ? `the config asked for what it was not given: ${names.join(", ")}`
+      : cause instanceof Error
+        ? cause.message
+        : String(cause),
+    names,
+    { cause },
+  );
 }
 
 /** The files a path can mean, in the order the disk loader tries them. */
-function candidates(path: string): string[] {
+function candidates(path: string, directory: boolean): string[] {
+  const inside = EXTENSIONS.map((ext) => resolve(path, `index${ext}`));
+  if (directory) return inside;
   const asTypeScript = /\.[cm]?jsx?$/.test(path)
     ? [path.replace(/\.([cm]?)js(x?)$/, ".$1ts$2")]
     : [];
@@ -363,6 +404,6 @@ function candidates(path: string): string[] {
     path,
     ...asTypeScript,
     ...EXTENSIONS.map((extension) => path + extension),
-    ...EXTENSIONS.map((extension) => resolve(path, `index${extension}`)),
+    ...inside,
   ];
 }

@@ -868,9 +868,9 @@ const { config } = await loadSealedConfig({
 const engine = await createSteeringEngine(host, { loadedLayers: [config] });
 ```
 
-Imports are resolved inside the map, so a file changed, added or turned into a symlink after the look makes no difference. A config can import the files of the map, this package with its `git` and `rm` plugins, Node's built-in modules, and whatever you add as `virtualModules`. `require` serves built-in modules and JSON only. Anything else is refused, and one refusal fails the whole load with a `SealedLoadError`, even if the config caught it; `refused` lists what was asked for, so you can show those files too.
+Imports are resolved inside the map, so a file changed, added or turned into a symlink after the look makes no difference. A config can import the files of the map, this package with its `git` and `rm` plugins, Node's built-in modules, and whatever you add as `virtualModules`. `require` serves built-in modules and JSON only. Anything else is refused. One refusal, or one given file that doesn't compile or run, fails the whole load with a `SealedLoadError`, even if the config caught it; `refused` lists what was asked for and not given, so you can show those files too.
 
-`loadedLayers` (on `createSteeringEngine`, `createDurableSteering` and `loadConfigs`) puts configs you loaded yourself in the project layer's place, inner-first. Nothing under `<cwd>/.pi/steering` is read then, and an empty list means there is no such layer. Trust and `projectLayer` apply to them as they do to the file. When a sealed load fails, refuse the calls it would have judged: an engine built without that layer looks healthy and is missing its rules.
+`loadedLayers` (on `createSteeringEngine`, `createDurableSteering` and `loadConfigs`) puts configs you loaded yourself in the project layer's place, inner-first. The project layer under `<cwd>/.pi/steering` isn't read then, and an empty list means there is no such layer. (With `agentDir` set to `<cwd>/.pi`, that same folder is the root layer, and that one is still read.) Trust and `projectLayer` apply to them as they do to the file. When a sealed load fails, refuse the calls it would have judged: an engine built without that layer looks healthy and is missing its rules.
 
 This decides which text runs, not what the text may do: see [Config execution](#config-execution).
 

@@ -254,6 +254,12 @@ export async function buildSessionRuntime(
 ): Promise<{
   evaluator: EvaluatorRuntime;
   dispatcher: ObserverDispatcher;
+  /**
+   * How many rules the built set carries. The DURABLE adapter refuses a tree
+   * that loads with zero (core.ts, SteeringEngine.ruleCount); the type has to
+   * say so here, or `built.ruleCount` cannot be read at all.
+   */
+  ruleCount: number;
 }> {
   const aggregated: SteeringDiagnostic[] = [];
 

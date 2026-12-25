@@ -95,6 +95,14 @@ const createCompiler = () =>
     alias: {},
   });
 
+/**
+ * The export jiti reports a file that does not parse under. In two parts
+ * on purpose: jiti never caches a file whose text holds the whole name,
+ * and pi loads this one with jiti, so every start would compile it again
+ * (0.1 to 0.2 s).
+ */
+const PARSE_ERROR = ["__JITI", "ERROR__"].join("_");
+
 /** The arguments jiti's transform output expects around it. */
 type ModuleBody = (
   exports: object,
@@ -300,8 +308,7 @@ export async function loadSealedConfig(
             : specifier;
         },
       );
-      // How jiti reports a file that does not parse.
-      const broken = Reflect.get(module.exports, "__JITI_ERROR__") as
+      const broken = Reflect.get(module.exports, PARSE_ERROR) as
         | { line: number; column: number; code: string; message: string }
         | undefined;
       if (broken !== undefined) {

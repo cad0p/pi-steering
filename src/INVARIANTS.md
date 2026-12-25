@@ -206,7 +206,10 @@ The invariant:
   override scan keeps the block, a stopped observer is logged.
   **Gaps:** what a predicate does after its first `await` resumes from
   the microtask queue, outside the limit, so match the command before
-  awaiting. The command parser and plugin trackers have no limit.
+  awaiting. The command parser and plugin trackers have no limit. In CI,
+  `scripts/regex-backtracking.mjs` fails on a regex written in `src/`,
+  `examples/` or `adapters/` (tests aside) that can backtrack
+  exponentially, as a literal or as a string.
 
 `ctx.readFile` resolves to `null` instead of throwing, so a predicate
 only has to distinguish "content" from "no content"; the rule's

@@ -8,14 +8,14 @@
  * config is judged where the folder is (in the dev zone, by a child), and
  * its verdict comes back as a NAME LIST -- the rules the folder turns off or
  * replaces. The app then judges with the release's rules minus those names,
- * and it must drop them BEFORE evaluating: `evaluate()` returns one
- * `{block, reason}` for the first rule that fires, so a block cannot be
+ * and it must drop them BEFORE evaluating: evaluate() returns one
+ * {block, reason} for the first rule that fires, so a block cannot be
  * post-filtered.
  *
- * So `evaluate(event, agentLoopIndex, { disabledRules })` and the durable
- * adapter's `DurableCallContext.disabledRules` drop names for that call
- * only. The list is additive to the config's `disabledRules` and lands at
- * the same point in the walk: a dropped rule never fires, its exemption
+ * So evaluate(event, agentLoopIndex, { disabledRules }) and the durable
+ * adapter's DurableCallContext.disabledRules drop names for that call only.
+ * The list is additive to the config's disabledRules and lands at the same
+ * point in the walk: a dropped rule never fires, its predicate and exemption
  * clauses are never consulted, and its override audit and onFire never run.
  * An unknown name is inert, and nothing changes when the option is absent.
  */
@@ -23,7 +23,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { beforeEach, describe, it } from "node:test";
 import { useScratchHome } from "./__test-helpers__.ts";
 import { createSteeringEngine } from "./core.ts";
 import {
@@ -33,23 +33,46 @@ import {
 } from "./durable.ts";
 import type { SteeringHost, SteeringToolCallEvent } from "./host.ts";
 
-const CONFIG = `
-export default {
-  rules: [
-    { name: "no-rm-rf-home", tool: "bash", command: "rm", requires: "/home", reason: "RM HOME" },
-    { name: "no-key-write", tool: "write", field: "content", pattern: "PRIVATE KEY", reason: "KEY WRITE" },
-    // An exemption that does NOT match a bash call (it names another tool),
-    // so the rule fires unless the host drops its name.
-    { name: "exempted-guard", tool: "bash", command: "cp", requires: "/tmp", reason: "CP TMP" },
-  ],
-  exemptions: [{ rule: "exempted-guard", when: { tool: "read" } }],
-  plugins: [
-    { name: "plug", rules: [
-      { name: "plug-guard", tool: "bash", command: "mv", requires: "/tmp", reason: "MV TMP" },
-    ] },
-  ],
-};
-`;
+/** The counter record the config module and this file share through globalThis. */
+const COUNTS_KEY = "__piSteeringDisabledCounts";
+
+type Counts = { ruleCondition: number; exempt: number; fired: number };
+
+function counts(): Counts {
+  const holder = globalThis as unknown as Record<string, Counts>;
+  holder[COUNTS_KEY] ??= { ruleCondition: 0, exempt: 0, fired: 0 };
+  return holder[COUNTS_KEY];
+}
+
+function resetCounts(): void {
+  counts().ruleCondition = 0;
+  counts().exempt = 0;
+  counts().fired = 0;
+}
+
+// The route needs a descriptor for every basename a rule names
+// (CORE_CLI_DESCRIPTORS is empty), so the fixture declares them, as
+// durable-parity.test.ts does.
+const CONFIG = [
+  "const c = globalThis[" + JSON.stringify(COUNTS_KEY) + "];",
+  "export default {",
+  "  plugins: [{ name: 'fixture-cli', cliDescriptors: { rm: {}, cp: {}, mv: {} } }],",
+  "  rules: [",
+  "    { name: 'no-rm-rf-home', tool: 'bash', command: 'rm', requires: '/home', reason: 'RM HOME' },",
+  "    { name: 'also-blocks-rm', tool: 'bash', command: 'rm', requires: '/home', reason: 'SECOND RM' },",
+  "    { name: 'no-key-write', tool: 'write', field: 'content', pattern: 'PRIVATE KEY', reason: 'KEY WRITE' },",
+  "    {",
+  "      name: 'exempted-guard', tool: 'bash', command: 'cp', requires: '/tmp', reason: 'CP TMP',",
+  "      condition: () => { c.ruleCondition += 1; return true; },",
+  "    },",
+  "    {",
+  "      name: 'logged-guard', tool: 'bash', command: 'mv', requires: '/tmp', reason: 'MV TMP',",
+  "      onFire: () => { c.fired += 1; },",
+  "    },",
+  "  ],",
+  "  exemptions: [{ rule: 'exempted-guard', when: { condition: () => { c.exempt += 1; return false; } } }],",
+  "};",
+].join("\n") + "\n";
 
 function bash(command: string, id = "1"): SteeringToolCallEvent {
   return { type: "tool_call", toolCallId: id, toolName: "bash", input: { command } };
@@ -69,78 +92,134 @@ function makeHost(cwd: string): SteeringHost {
   };
 }
 
+/** The reason of a core verdict or the block text of a durable one. */
+function reasonOf(verdict: unknown): string {
+  const value = verdict as { reason?: unknown; block?: unknown } | undefined;
+  if (typeof value?.reason === "string") return value.reason;
+  if (typeof value?.block === "string") return value.block;
+  return "";
+}
+
 describe("evaluation: the host's own disabledRules", () => {
   let home = "";
   useScratchHome("pi-steering-call-disabled-", (t) => {
     home = t;
   });
 
-  const engine = async (): Promise<Awaited<ReturnType<typeof createSteeringEngine>>> => {
-    const dir = join(home, ".pi", "agent", "steering");
+  // The config module reads the counter record when it is imported, so it must
+  // exist before the first engine build.
+  beforeEach(() => {
+    resetCounts();
+  });
+
+  const agentDir = (): string => join(home, ".pi", "agent");
+  const writeConfig = (body: string): void => {
+    const dir = join(agentDir(), "steering");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "index.ts"), CONFIG, "utf8");
-    return createSteeringEngine(makeHost(home), { agentDir: join(home, ".pi", "agent") });
+    writeFileSync(join(dir, "index.ts"), body, "utf8");
+  };
+  const engineFor = async (
+    body: string = CONFIG,
+  ): Promise<Awaited<ReturnType<typeof createSteeringEngine>>> => {
+    writeConfig(body);
+    return createSteeringEngine(makeHost(home), { agentDir: agentDir() });
   };
 
-  it("a config rule it drops never fires, and none of the others move", async () => {
-    const e = await engine();
+  it("a config rule it drops never fires, and the next call is untouched", async () => {
+    resetCounts();
+    const e = await engineFor();
     assert.equal(e.loadError, null);
     const call = bash("rm -rf /home/someone/x");
-    assert.match(String((await e.evaluate(call))?.reason ?? ""), /RM HOME/);
+    assert.match(reasonOf(await e.evaluate(call)), /RM HOME/);
     assert.equal(await e.evaluate(call, 0, { disabledRules: ["no-rm-rf-home"] }), undefined);
-    // the drop is that call's only: the next call with no option fires again
-    assert.match(String((await e.evaluate(call))?.reason ?? ""), /RM HOME/);
-    // another rule is untouched by the list
-    assert.match(String((await e.evaluate(bash("cp a /tmp/x", "2")))?.reason ?? ""), /CP TMP/);
+    assert.match(reasonOf(await e.evaluate(call)), /RM HOME/);
+  });
+
+  it("a kept rule still blocks the call the dropped one no longer judges", async () => {
+    const e = await engineFor();
+    const call = bash("rm -rf /home/someone/x");
+    // both rules match this call; dropping one leaves the other to refuse it
+    assert.match(reasonOf(await e.evaluate(call, 0, { disabledRules: ["no-rm-rf-home"] })), /SECOND RM/);
+    assert.equal(
+      await e.evaluate(call, 0, { disabledRules: ["no-rm-rf-home", "also-blocks-rm"] }),
+      undefined,
+    );
   });
 
   it("an unknown name is inert, and an empty list changes nothing", async () => {
-    const e = await engine();
+    const e = await engineFor();
     const call = bash("rm -rf /home/someone/x");
-    assert.match(String((await e.evaluate(call, 0, { disabledRules: ["not-a-rule"] }))?.reason ?? ""), /RM HOME/);
-    assert.match(String((await e.evaluate(call, 0, { disabledRules: [] }))?.reason ?? ""), /RM HOME/);
+    assert.match(reasonOf(await e.evaluate(call, 0, { disabledRules: ["not-a-rule"] })), /RM HOME/);
+    assert.match(reasonOf(await e.evaluate(call, 0, { disabledRules: [] })), /RM HOME/);
   });
 
   it("a plugin rule drops by its rule name, as the config's disabledRules names rules", async () => {
-    const e = await engine();
+    const e = await engineFor();
     const call = bash("mv a /tmp/x");
-    assert.match(String((await e.evaluate(call))?.reason ?? ""), /MV TMP/);
-    assert.equal(await e.evaluate(call, 0, { disabledRules: ["plug-guard"] }), undefined);
+    assert.match(reasonOf(await e.evaluate(call)), /MV TMP/);
+    assert.equal(await e.evaluate(call, 0, { disabledRules: ["logged-guard"] }), undefined);
   });
 
-  it("a dropped rule's exemption clauses are not consulted", async () => {
-    const e = await engine();
+  it("a dropped rule's condition, exemption clause and onFire are never run", async () => {
+    resetCounts();
+    const e = await engineFor();
     const call = bash("cp a /tmp/x");
-    // the clause names tool "read": it cannot excuse a bash call, so the rule fires
-    assert.match(String((await e.evaluate(call))?.reason ?? ""), /CP TMP/);
-    // dropped by name, the rule is gone whichever way the clause would have gone
+    assert.match(reasonOf(await e.evaluate(call)), /CP TMP/);
+    assert.equal(counts().ruleCondition, 1, "the rule's own condition ran");
+    assert.equal(counts().exempt, 1, "the exemption's clause ran");
+
+    resetCounts();
     assert.equal(await e.evaluate(call, 0, { disabledRules: ["exempted-guard"] }), undefined);
+    assert.equal(counts().ruleCondition, 0, "a dropped rule's condition must not run");
+    assert.equal(counts().exempt, 0, "a dropped rule's exemption clause must not run");
+
+    resetCounts();
+    assert.match(reasonOf(await e.evaluate(bash("mv a /tmp/x", "2"))), /MV TMP/);
+    assert.equal(counts().fired, 1, "onFire runs for a kept rule");
+    resetCounts();
+    assert.equal(await e.evaluate(bash("mv a /tmp/x", "3"), 0, { disabledRules: ["logged-guard"] }), undefined);
+    assert.equal(counts().fired, 0, "onFire must not run for a dropped rule");
   });
 
   it("write rules drop the same way", async () => {
-    const e = await engine();
+    const e = await engineFor();
     const call = write("-----BEGIN PRIVATE KEY-----");
-    assert.match(String((await e.evaluate(call))?.reason ?? ""), /KEY WRITE/);
+    assert.match(reasonOf(await e.evaluate(call)), /KEY WRITE/);
     assert.equal(await e.evaluate(call, 0, { disabledRules: ["no-key-write"] }), undefined);
   });
 
-  it("the durable adapter passes the list through, per call", async () => {
-    const dir = join(home, ".pi", "agent", "steering");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "index.ts"), CONFIG, "utf8");
-    const steering = createDurableSteering({
-      cwd: home,
-      agentDir: join(home, ".pi", "agent"),
-      notify: () => {},
-    });
-    const call: DurableToolCall = {
-      id: "d1",
-      name: "bash",
-      arguments: { command: "rm -rf /home/someone/x" },
-    };
-    const at: DurableCallContext = { conversationId: "c", cwd: home };
-    assert.match(String(((await steering.beforeTool(call, at)) as { reason?: string })?.reason ?? ""), /RM HOME/);
+  it("a list does not weaken the load-error refusal", async () => {
+    const e = await engineFor("throw new Error('fixture config refuses to load');\n");
+    assert.notEqual(e.loadError, null);
+    const verdict = await e.evaluate(bash("rm -rf /home/someone/x"), 0, { disabledRules: ["no-rm-rf-home"] });
+    assert.match(reasonOf(verdict), /could not load this session's configuration/);
+  });
+
+  it("the durable adapter passes the list through, per call and per conversation", async () => {
+    resetCounts();
+    writeConfig(CONFIG);
+    const steering = createDurableSteering({ cwd: home, agentDir: agentDir(), notify: () => {} });
+    const call: DurableToolCall = { id: "d1", name: "bash", arguments: { command: "rm -rf /home/someone/x" } };
+    const at: DurableCallContext = { conversationId: "a", cwd: home };
+    assert.match(reasonOf(await steering.beforeTool(call, at)), /RM HOME/);
     assert.equal(await steering.beforeTool(call, { ...at, disabledRules: ["no-rm-rf-home"] }), undefined);
-    assert.match(String(((await steering.beforeTool(call, at)) as { reason?: string })?.reason ?? ""), /RM HOME/);
+    assert.match(reasonOf(await steering.beforeTool(call, at)), /RM HOME/);
+    // a second conversation decides for itself: the list belongs to the call, not the engine slot
+    const other: DurableCallContext = { conversationId: "b", cwd: home };
+    assert.match(reasonOf(await steering.beforeTool(call, other)), /RM HOME/);
+    assert.equal(await steering.beforeTool(call, { ...other, disabledRules: ["no-rm-rf-home"] }), undefined);
+  });
+
+  it("two calls racing with different lists each get their own", async () => {
+    writeConfig(CONFIG);
+    const steering = createDurableSteering({ cwd: home, agentDir: agentDir(), notify: () => {} });
+    const call: DurableToolCall = { id: "d2", name: "bash", arguments: { command: "rm -rf /home/someone/x" } };
+    const at: DurableCallContext = { conversationId: "c", cwd: home };
+    const [dropped, kept] = await Promise.all([
+      steering.beforeTool(call, { ...at, disabledRules: ["no-rm-rf-home"] }),
+      steering.beforeTool(call, at),
+    ]);
+    assert.equal(dropped, undefined);
+    assert.match(reasonOf(kept), /RM HOME/);
   });
 });

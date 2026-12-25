@@ -132,6 +132,44 @@ describe("sealed configs", () => {
     assert.deepEqual(err.refused, [join(slot, "gone.ts")]);
   });
 
+  it("follows an unawaited function from a finished import to a missing one", async () => {
+    for (const first of ["./a.ts", "./a.json", "@cad0p/pi-steering"]) {
+      const err = await refusedBy({
+        "index.ts": `
+          const rules = [];
+          (async () => {
+            try {
+              await import("${first}");
+              rules.push((await import("./gone.ts")).rule);
+            } catch {}
+          })();
+          export default { rules };`,
+        "a.ts": "export const x = 1;",
+        "a.json": "{}",
+      });
+      assert.deepEqual(err.refused, [join(slot, "gone.ts")]);
+    }
+  });
+
+  it("gives up on an import that never settles, awaited or not", async () => {
+    for (const how of ["void", "await"]) {
+      await assert.rejects(
+        loadSealedConfig({
+          entry: "/x/index.ts",
+          files: new Map([
+            [
+              "/x/index.ts",
+              `${how} import("./never.ts"); export default { rules: [] };`,
+            ],
+            ["/x/never.ts", "await new Promise(() => {});"],
+          ]),
+          timeoutMs: 50,
+        }),
+        /not loaded within 50 ms/,
+      );
+    }
+  });
+
   it("finds a named import in a default export, as the disk loader does", async () => {
     const files = {
       "index.ts": `

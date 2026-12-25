@@ -53,6 +53,11 @@ export interface SealedConfigSource {
    * entry here wins over the engine's own.
    */
   readonly virtualModules?: Readonly<Record<string, object>>;
+  /**
+   * How long the load may take, in milliseconds (default 30 000). An
+   * import that never settles, awaited or not, fails the load then.
+   */
+  readonly timeoutMs?: number;
 }
 
 /** Why a sealed config did not load. */
@@ -104,12 +109,12 @@ const JITI_OPTIONS = {
  * named import also finds what only the default export carries, and a
  * module without a default is its own.
  */
-const interop = (module: object): object =>
+const interop = (module: unknown): unknown =>
   createJiti(import.meta.url, {
     ...JITI_OPTIONS,
     // A name no package and no built-in has: jiti asks those first.
     virtualModules: { "#given": module },
-  })("#given") as object;
+  })("#given");
 
 /**
  * The export jiti reports a file that does not parse under. In two parts
@@ -121,9 +126,9 @@ const PARSE_ERROR = ["__JITI", "ERROR__"].join("_");
 
 /** The arguments jiti's transform output expects around it. */
 type ModuleBody = (
-  exports: object,
+  exports: unknown,
   require: (specifier: string) => unknown,
-  module: { exports: object },
+  module: { exports: unknown },
   filename: string,
   dirname: string,
   importModule: (specifier: string) => Promise<unknown>,
@@ -131,7 +136,7 @@ type ModuleBody = (
 ) => Promise<void>;
 
 interface SealedModule {
-  readonly module: { exports: object };
+  readonly module: { exports: unknown };
   readonly done: Promise<void>;
   /** Modules this one is waiting for right now. */
   readonly waitsFor: Set<SealedModule>;
@@ -162,8 +167,11 @@ function wouldWaitFor(target: SealedModule, from: SealedModule): boolean {
  * Rejects with {@link SealedLoadError} when something outside the map was
  * asked for (`refused` names it, so a host can show the person that file
  * too), when a file does not compile or run, and when there is no usable
- * default export. An import that only runs later, inside a predicate, is
- * refused at that moment and fails the predicate.
+ * default export. Imports the config starts and does not await are waited
+ * for too, one after the other. Only what a timer or other outside event
+ * starts can come after the load: rules added that way are not waited
+ * for. An import that only runs later, inside a predicate, is refused at
+ * that moment and fails the predicate.
  */
 export async function loadSealedConfig(
   source: SealedConfigSource,
@@ -250,7 +258,9 @@ export async function loadSealedConfig(
   /** `createRequire` is the everyday way to the disk's modules. */
   const createRequireInside = (from: string | URL) =>
     requireFrom(
-      String(from).startsWith("file:") ? fileURLToPath(from) : String(from),
+      failing(() =>
+        String(from).startsWith("file:") ? fileURLToPath(from) : String(from),
+      ),
     );
   const nodeModule: object = new Proxy(nativeRequire("node:module") as object, {
     get: (target, key) => {
@@ -299,10 +309,21 @@ export async function loadSealedConfig(
       { resolve: (specifier: string) => nameFrom(from, specifier) },
     );
 
+  // Every import of the config, awaited by it or not.
+  const running = new Set<Promise<unknown>>();
+  let begun = 0;
   const start = (path: string): SealedModule => {
-    const module = { exports: {} };
+    const module: { exports: unknown } = { exports: {} };
     const waitsFor = new Set<SealedModule>();
-    const importModule = async (specifier: string): Promise<unknown> => {
+    const importModule = (specifier: string): Promise<unknown> => {
+      begun += 1;
+      const imported = importNow(specifier);
+      const over = () => running.delete(imported);
+      running.add(imported);
+      imported.then(over, over);
+      return imported;
+    };
+    const importNow = async (specifier: string): Promise<unknown> => {
       const target = resolveFrom(path, specifier);
       if (target.kind === "module") return interop(await target.load());
       if (extname(target.path) === ".json") return json(target.path);
@@ -346,7 +367,7 @@ export async function loadSealedConfig(
           return isAbsolute(name) ? pathToFileURL(name).href : name;
         },
       );
-      const broken = Reflect.get(module.exports, PARSE_ERROR) as
+      const broken = Reflect.get(Object(module.exports), PARSE_ERROR) as
         | { line: number; column: number; code: string; message: string }
         | undefined;
       if (broken !== undefined) {
@@ -365,19 +386,34 @@ export async function loadSealedConfig(
   };
 
   const entry = resolve(source.entry);
-  let config: SteeringConfig | undefined;
-  try {
+  const limit = source.timeoutMs ?? 30_000;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${entry}: not loaded within ${limit} ms`)),
+      limit,
+    );
+  });
+  const load = async (): Promise<SteeringConfig> => {
     if (!files.has(entry)) refuse(entry, "the host");
     const main = start(entry);
     await main.done;
-    // Imports nobody awaited count too, and so do those they start.
-    for (let settled = 0; settled < loaded.size; ) {
-      settled = loaded.size;
-      await Promise.allSettled([...loaded.values()].map(({ done }) => done));
+    // Imports nobody awaited count too, and so do those that follow them:
+    // over only when a whole turn of the event loop begins none.
+    for (let seen = -1; seen !== begun || running.size > 0; ) {
+      seen = begun;
+      await Promise.allSettled(running);
+      await new Promise((next) => setImmediate(next));
     }
-    config = configFromModule(interop(main.module.exports));
+    return configFromModule(Object(interop(main.module.exports)));
+  };
+  let config: SteeringConfig | undefined;
+  try {
+    config = await Promise.race([load(), timeout]);
   } catch (cause) {
     failure ??= { cause };
+  } finally {
+    clearTimeout(timer);
   }
   if (config !== undefined && failure === undefined) return { config };
   const names = [...refused];

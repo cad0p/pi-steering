@@ -54,8 +54,9 @@ export interface SealedConfigSource {
    */
   readonly virtualModules?: Readonly<Record<string, object>>;
   /**
-   * How long the load may take, in milliseconds (default 30 000). An
-   * import that never settles, awaited or not, fails the load then.
+   * How long the load may take, in milliseconds (default 30 000; at most
+   * what a Node timer can hold, about 24 days). An import that never
+   * settles, awaited or not, fails the load then.
    */
   readonly timeoutMs?: number;
 }
@@ -170,12 +171,20 @@ function wouldWaitFor(target: SealedModule, from: SealedModule): boolean {
  * default export. Imports the config starts and does not await are waited
  * for too, one after the other. Only what a timer or other outside event
  * starts can come after the load: rules added that way are not waited
- * for. An import that only runs later, inside a predicate, is refused at
- * that moment and fails the predicate.
+ * for. A promise the config leaves rejected with nobody to catch it (a
+ * bare `import("./gone.ts")` too) is the process's `unhandledRejection`,
+ * which ends Node unless the host listens for it, as when loading from
+ * disk. A host that listens gets the `SealedLoadError`. An import that
+ * only runs later, inside a predicate, is refused at that moment and fails
+ * the predicate.
  */
 export async function loadSealedConfig(
   source: SealedConfigSource,
 ): Promise<{ config: SteeringConfig }> {
+  const limit = Math.min(source.timeoutMs ?? 30_000, 2 ** 31 - 1);
+  if (!(limit > 0)) {
+    throw new RangeError(`timeoutMs must be above 0, not ${source.timeoutMs}`);
+  }
   // Our own copy: the load awaits, and the caller's map could change.
   const files = new Map<string, string>();
   for (const [path, text] of source.files) {
@@ -377,7 +386,7 @@ export async function loadSealedConfig(
       }
     };
     const self: SealedModule = { module, waitsFor, done: run() };
-    // Also what keeps an import nobody awaits from ending the process.
+    // Whoever imports this module gets the rejection; here it is only noted.
     self.done.catch((cause) => {
       failure ??= { cause };
     });
@@ -386,7 +395,6 @@ export async function loadSealedConfig(
   };
 
   const entry = resolve(source.entry);
-  const limit = source.timeoutMs ?? 30_000;
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(

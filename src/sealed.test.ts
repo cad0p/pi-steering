@@ -151,6 +151,20 @@ describe("sealed configs", () => {
     }
   });
 
+  it("refuses a time limit that is none, and takes a very long one", async () => {
+    const source = {
+      entry: "/x/index.ts",
+      files: new Map([["/x/index.ts", "export default { rules: [] };"]]),
+    };
+    for (const timeoutMs of [Number.NaN, 0, -1]) {
+      await assert.rejects(
+        loadSealedConfig({ ...source, timeoutMs }),
+        RangeError,
+      );
+    }
+    await loadSealedConfig({ ...source, timeoutMs: Number.POSITIVE_INFINITY });
+  });
+
   it("gives up on an import that never settles, awaited or not", async () => {
     for (const how of ["void", "await"]) {
       await assert.rejects(

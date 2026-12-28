@@ -50,9 +50,10 @@ and the read-only tools stay usable so the person can diagnose.
 
 What the folder is: the fact that decides which rule layers apply (`cwd` →
 `resolveRuleLayers`, the one function the CLI, bb and Roam share). On a slice
-`projectLayer: "off"`: a repository's own `.pi/steering` never loads, because a
-folder the agent can edit must not be able to replace or shadow a root rule. A
-future "add only" mode belongs in `resolveRuleLayers` and nowhere else.
+these hosts pass `projectLayer: "off"`: a repository's own `.pi/steering` never
+loads, because a folder the agent can edit must not be able to replace or shadow
+a root rule. `"add-only"` lets it add rules and nothing else. The pi CLI passes
+neither, on a slice either: there a trusted folder's rules count as they stand.
 
 - **pc-agentd** reads the conversation's working folder per call from its own
   committed `pi.agent` document: pi-durable's `HookApi` carries no cwd. The

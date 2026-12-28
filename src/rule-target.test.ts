@@ -504,7 +504,10 @@ describe("where: the CLI adapter reads PC_STEERING_TARGET at session start", () 
     delete process.env["PI_CODING_AGENT_DIR"];
   });
 
-  async function runWith(env: string | undefined): Promise<unknown[]> {
+  async function runWith(
+    env: string | undefined,
+    trusted = true,
+  ): Promise<unknown[]> {
     if (env === undefined) delete process.env["PC_STEERING_TARGET"];
     else process.env["PC_STEERING_TARGET"] = env;
     process.env["PI_CODING_AGENT_DIR"] = agentDir;
@@ -519,7 +522,7 @@ describe("where: the CLI adapter reads PC_STEERING_TARGET at session start", () 
       },
     };
     register(api as unknown as ExtensionAPI);
-    await fireSessionStart({ handlers }, cwd, "startup", undefined, true);
+    await fireSessionStart({ handlers }, cwd, "startup", undefined, trusted);
     const handler = handlers["tool_call"];
     assert.ok(handler, "tool_call handler not registered");
     const out: unknown[] = [];
@@ -537,6 +540,18 @@ describe("where: the CLI adapter reads PC_STEERING_TARGET at session start", () 
       String((log as { reason?: string }).reason),
       /no-git-on-slice/,
     );
+  });
+
+  it("PC_STEERING_TARGET=slice: a trusted folder may switch a global rule off, an untrusted one not", async () => {
+    writeLayer(
+      cwd,
+      ".pi/steering",
+      'export default { disabledRules: ["no-git-on-slice"] };\n',
+    );
+    const [, trusted] = await runWith("slice");
+    assert.equal(trusted, undefined);
+    const [, untrusted] = await runWith("slice", false);
+    assert.equal((untrusted as { block?: boolean }).block, true);
   });
 
   it("unset: the laptop default keeps the absent rule firing", async () => {

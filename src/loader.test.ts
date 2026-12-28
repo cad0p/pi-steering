@@ -1687,7 +1687,7 @@ describe("loader: resolveJitiCacheDir", () => {
 });
 
 // ---------------------------------------------------------------------------
-// add-only project layers (slice)
+// add-only project layers
 // ---------------------------------------------------------------------------
 
 describe("loader: add-only project layers", () => {
@@ -1786,7 +1786,7 @@ describe("loader: add-only project layers", () => {
     assert.equal(lines.length, 6, JSON.stringify(lines));
     for (const line of lines) {
       assert.equal(line.type, "info");
-      assert.match(line.message, /may only add rules on a slice/);
+      assert.match(line.message, /may only add rules here/);
       assert.match(line.message, /the base's stays on/);
     }
   });

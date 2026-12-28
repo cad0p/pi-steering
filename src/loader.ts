@@ -301,7 +301,7 @@ function addOnlyProjectLayer(
       kind: "layer-project-add-only",
       path,
       message:
-        "project layer may only add rules on a slice: " +
+        "project layer may only add rules here: " +
         what +
         " already belongs to the base, so the base's stays on and the project's is ignored",
     });
@@ -413,13 +413,12 @@ export interface LoadConfigsOptions {
    * `"off"` never reads or probes it (slice v1). One place owns this
    * decision so the CLI, bb and Roam agree on how cwd changes the rules.
    *
-   * `"add-only"` is the slice's mode: the folder may ADD rules, but a
-   * project rule, plugin, predicate, exemption or disabledRules entry
-   * that names one of the root layer's is IGNORED (one plain info line
-   * each), so the base rule stays on. A repo is a place an agent can
-   * write; on a slice it must not be able to disarm the wall by adding a
-   * file. The laptop keeps `"trust"`, where a project layer may still
-   * shadow — that is the author's own customization path.
+   * `"add-only"` is for a host whose agents write the folder unattended:
+   * the folder may ADD rules, but a project rule, plugin, predicate,
+   * exemption or disabledRules entry that names one of the root layer's
+   * is IGNORED (one plain info line each), so the base rule stays on.
+   * The CLI never sets it, on a slice either: there a project layer may
+   * still shadow, which is the author's own customization path.
    */
   projectLayer?: ProjectLayerMode;
   /**
@@ -724,7 +723,7 @@ export async function loadConfigs(
     // would then let a session run without the person's own rules.
     "error",
   );
-  // Add-only (the slice's mode): the project layer keeps only what the
+  // Add-only: the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
   // rule and plugin stay, and the attempt leaves one plain info line.

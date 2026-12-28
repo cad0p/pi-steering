@@ -153,14 +153,10 @@ export default function register(
         console.info(message);
       },
     };
-    const target = ruleTarget();
+    // The project layer is "trust" on every machine, a slice's terminal
+    // too: who types `pi` decides what their trusted folders may change.
     engine = await createSteeringEngine(host, {
-      target,
-      // A slice's project layer may ADD rules, never replace or switch
-      // off one of the release's: the repo is a folder the agent can
-      // write. On the laptop the project layer keeps "trust" (the
-      // documented shadowing path of its own author).
-      ...(target === "slice" ? { projectLayer: "add-only" as const } : {}),
+      target: ruleTarget(),
       ...(deps.buildSessionRuntime !== undefined
         ? { build: deps.buildSessionRuntime }
         : {}),

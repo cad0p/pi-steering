@@ -24,7 +24,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { EVALUATOR_BUILTIN_TRACKERS } from "./evaluator.ts";
@@ -561,7 +561,8 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
   // async: true → async wrapper: top-level await + dynamic import()
   // inside configs work; evalModule returns a Promise<module namespace>.
   const mod = (await jiti.evalModule(source, {
-    filename: path,
+    // jiti takes no relative name, and PI_CODING_AGENT_DIR may be one.
+    filename: resolve(path),
     async: true,
   })) as object;
   return configFromModule(mod);

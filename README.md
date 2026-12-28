@@ -78,7 +78,7 @@ The project layer is merged INNERMOST: on rule/plugin/observer-name collision th
 
 **Shadowing is reported, never fatal.** A name declared by both layers produces one non-escalating diagnostic (`plugin-name-collision`, `rule-shadowed`, `observer-shadowed`): the project copy runs, the global copy is ignored, and the engine keeps loading — even with `failOnWarnings: true`. Sharing one plugin file between a repo's project layer and your global layer is a supported arrangement, not a config error.
 
-**One file, two layers, one load.** Each layer's config file is keyed by its resolved realpath, so a file reached twice (a global `steering/` symlinked into the project's `.pi/steering/`, a `PI_CODING_AGENT_DIR` inside the checkout) is imported once and produces no diagnostic — the same way pi's own resource loader skips a resource it has already loaded.
+**One file, two layers, one load.** Each layer's config file is keyed by its resolved realpath, so a file reached twice (a global `steering/` symlinked into the project's `.pi/steering/`, a `PI_CODING_AGENT_DIR` inside the checkout) is imported once, as the global layer, and that alone is no diagnostic. Its relative imports resolve from the global folder, so a project that links to your global file can't swap in files of its own.
 
 **Breaking change (v0.2.0): the old global location `~/.pi/steering/` is no longer loaded** — no alias, no deprecation diagnostic. The only situation where it still works is launching pi from `$HOME` itself, where `<cwd>/.pi/steering/` happens to be `~/.pi/steering/`. Migrate with:
 

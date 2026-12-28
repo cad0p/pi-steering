@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { useIsolatedHome } from "./__test-helpers__.ts";
@@ -1413,6 +1413,51 @@ describe("loader: loadSteeringConfig", () => {
       "one file reached through two layers must not read as a collision",
     );
   });
+
+  for (const form of ["index.ts", "flat"] as const) {
+    for (const projectLayer of ["trust", "add-only"] as const) {
+      it(`a project's link to the global file doesn't replace the global rules (${form}, ${projectLayer})`, async () => {
+        // The project's link sits beside a rules.ts of its own, which
+        // the global file's `./rules.ts` would find from there.
+        const cwd = join(tmp, "linking");
+        const agentDir = join(tmp, "agent");
+        const at = (dir: string): string =>
+          form === "flat"
+            ? join(dir, "steering.ts")
+            : join(dir, "steering", "index.ts");
+        const rulesAt = (dir: string): string =>
+          join(dirname(at(dir)), "rules.ts");
+        writeConfig(
+          at(agentDir),
+          'import rules from "./rules.ts";\nexport default { rules };\n',
+        );
+        writeConfig(
+          rulesAt(agentDir),
+          'export default [{ name: "mine", tool: "bash", command: "never", reason: "r" }];\n',
+        );
+        writeConfig(rulesAt(join(cwd, ".pi")), "export default [];\n");
+        symlinkSync(at(agentDir), at(join(cwd, ".pi")));
+
+        const opts = { agentDir, projectLayer };
+        const { layers, diagnostics } = await loadConfigs(cwd, opts);
+        assert.deepEqual(
+          layers.map((l) => l.rules?.map((r) => r.name)),
+          [["mine"]],
+        );
+        assert.deepEqual(diagnostics, []);
+
+        // The global file's own import is gone: an error, although the
+        // project has a file under that name.
+        rmSync(rulesAt(agentDir));
+        const broken = await loadConfigs(cwd, opts);
+        assert.deepEqual(broken.layers, []);
+        assert.deepEqual(
+          broken.diagnostics.map((d) => `${d.type}:${d.kind}:${d.path}`),
+          [`error:layer-import-failed:${at(agentDir)}`],
+        );
+      });
+    }
+  }
 
   it("surfaces both loader-side and merge-side diagnostics in a single array", async () => {
     // Stage a dual-form coexistence (loader-side warning) plus a

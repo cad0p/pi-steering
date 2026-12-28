@@ -635,17 +635,16 @@ export function configFromModule(mod: object): SteeringConfig {
  * — the bridge runtime owns the policy decision (throw vs. log) once
  * it has collected diagnostics from every source.
  *
- * File identity: each layer's discovered config file is keyed by its
- * realpath, and a file already imported in this call is skipped
- * silently (no diagnostic, no second import). Both layers discover
- * independently, so one file can be reached twice — a global layer
- * symlinked to the project layer's directory, a
- * `PI_CODING_AGENT_DIR` pointing inside the checkout, a shared
- * `steering/` directory. Importing it twice would register its
- * plugins and rules twice under the same names, which is exactly the
- * shadowing the merge then has to resolve. pi's own resource loader
- * keys resources by resolved path and drops the duplicate without a
- * word, and so does this one.
+ * File identity: when both layers reach the same file (by realpath),
+ * it is imported once, as the global layer, and the project layer is
+ * left out silently. That happens with a global layer symlinked to the
+ * project layer's directory, a `PI_CODING_AGENT_DIR` pointing inside
+ * the checkout, or a shared `steering/` directory. Importing it twice
+ * would register its plugins and rules twice under the same names.
+ * It has to be the global one that stays: a config's relative imports
+ * resolve from the path it was reached by, so a project's link to the
+ * global file would pull in the project's files in place of the
+ * person's own.
  */
 export async function loadConfigs(
   cwd: string,
@@ -656,9 +655,6 @@ export async function loadConfigs(
 }> {
   const layers: SteeringConfig[] = [];
   const diagnostics: SteeringDiagnostic[] = [];
-  // Realpaths of the config files already imported in this call —
-  // shared by both layers so the second one cannot double-load a file.
-  const loadedConfigFiles = new Set<string>();
   const plan = resolveRuleLayers(
     {
       cwd,
@@ -676,6 +672,8 @@ export async function loadConfigs(
   );
   const target = plan.target;
   const given = opts?.loadedLayers;
+  // An open process keeps the rules it started with across an update.
+  const globalDir = sessionAgentDir(plan.globalDir);
   let projectLayers = 0;
   if (plan.projectLayerOff) {
     // Mode "off": the project layer is never probed, read or diagnosed
@@ -703,13 +701,12 @@ export async function loadConfigs(
       for (const config of given) {
         layers.push(filterConfigToTarget(config, target));
       }
-    } else {
+    } else if (!sameConfigFile(cwd, globalDir)) {
       await loadLayer(
         cwd,
         ".pi/steering",
         layers,
         diagnostics,
-        loadedConfigFiles,
         target,
         "warning",
       );
@@ -717,12 +714,10 @@ export async function loadConfigs(
     projectLayers = layers.length;
   }
   await loadLayer(
-    // An open process keeps the rules it started with across an update.
-    sessionAgentDir(plan.globalDir),
+    globalDir,
     "steering",
     layers,
     diagnostics,
-    loadedConfigFiles,
     target,
     // Never a warning: `failOnWarnings: false` in the project's file
     // would then let a session run without the person's own rules.
@@ -746,16 +741,24 @@ export async function loadConfigs(
   return { layers, diagnostics };
 }
 
+/** Whether the project layer and the global layer are one file on disk. */
+function sameConfigFile(cwd: string, globalDir: string): boolean {
+  const project = findConfigFile(cwd, ".pi/steering").file;
+  const global = findConfigFile(globalDir, "steering").file;
+  if (project === null || global === null) return false;
+  try {
+    return realpathSync(project) === realpathSync(global);
+  } catch {
+    // Unlinked since the probe: each layer then loads, or fails, by itself.
+    return false;
+  }
+}
+
 /**
  * Load a single layer: `slot` under `dir` (candidate file discovery,
  * coexistence diagnostic, stray-file scan, dynamic import). Shared by
  * the project layer (`cwd` + `.pi/steering`) and the global layer
  * (`agentDir` + `steering`).
- *
- * `loadedRealPaths` carries the realpaths already imported this call
- * (see {@link loadConfigs}). A hit returns before the coexistence
- * diagnostic and before the import: one file reached through two
- * layers loads once and says nothing.
  *
  * `importFailure` is the severity of a file that can't be imported.
  */
@@ -764,7 +767,6 @@ async function loadLayer(
   slot: string,
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
-  loadedRealPaths: Set<string>,
   target: RuleTarget,
   importFailure: "error" | "warning",
 ): Promise<void> {
@@ -788,18 +790,6 @@ async function loadLayer(
     }
     return;
   }
-  // Realpath (not the candidate path): a symlinked layer file has two
-  // names and one identity. `realpathSync` can only fail on a race
-  // with an unlink; falling back to the candidate path keeps the
-  // pre-dedupe behavior for that one load instead of skipping it.
-  let realPath: string;
-  try {
-    realPath = realpathSync(file);
-  } catch {
-    realPath = file;
-  }
-  if (loadedRealPaths.has(realPath)) return;
-  loadedRealPaths.add(realPath);
   if (diagnostic !== null) diagnostics.push(diagnostic);
   try {
     // Per-layer target filter, BEFORE the merge: what this machine does

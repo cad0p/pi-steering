@@ -63,6 +63,7 @@ All notable changes to this project will be documented in this file.
 - *(git)* A call with no subcommand is NO MATCH for a subcommand leaf, and the branch leaf still reads its repository (closes #169)
 - *(git)* The subcommand slot reads declared spellings, so a glued -c and git's pathspec globals stop being refused (closes #171)
 - *(core)* A global config that can't be imported refuses, whatever the project's file says (closes #192)
+- *(core)* A project's link to the global config file no longer replaces the global rules (closes #194)
 
 ### 🚜 Refactor
 

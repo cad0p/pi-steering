@@ -2734,8 +2734,8 @@ export type SteeringDiagnosticKind =
   /**
    * A layer's `.pi/steering/index.ts` (or `.pi/steering.ts`) was
    * found on disk but its dynamic import threw — typically a syntax
-   * error or a missing default export. The layer is skipped; outer
-   * layers continue to load.
+   * error or a missing default export. An error for the global layer;
+   * a warning for the project layer, which is then skipped.
    */
   | "layer-import-failed"
   /**

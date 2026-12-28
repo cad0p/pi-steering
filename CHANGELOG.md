@@ -41,6 +41,7 @@ All notable changes to this project will be documented in this file.
 - *(git)* A repository with no commits and no remote may make its FIRST commit on main (closes #182)
 - A host may drop rule names for one call, and load a config from texts it holds (closes #185)
 - *(core)* A rule that does not finish is stopped, and the call refused (closes #187) ([#188](https://github.com/cad0p/pi-steering/pull/188))
+- In a slice's terminal a trusted folder's rules count as on a laptop (closes #196)
 
 ### 🐛 Bug Fixes
 

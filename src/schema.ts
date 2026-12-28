@@ -2603,7 +2603,9 @@ export interface SteeringConfig {
    *
    * Error-class diagnostics ALWAYS throw regardless of this flag
    * (e.g. tracker name collision, reserved name violation) — the
-   * engine cannot operate safely with those issues present.
+   * engine cannot operate safely with those issues present. A GLOBAL
+   * config file that can't be imported is one of them: a project's
+   * `false` must not let a session run without the global rules.
    *
    * Layer merge: inner (project) layer wins when specified, identical
    * to the other inner-wins boolean fields (`defaultNoOverride`).
@@ -2732,8 +2734,8 @@ export type SteeringDiagnosticKind =
   /**
    * A layer's `.pi/steering/index.ts` (or `.pi/steering.ts`) was
    * found on disk but its dynamic import threw — typically a syntax
-   * error or a missing default export. The layer is skipped; outer
-   * layers continue to load.
+   * error or a missing default export. An error for the global layer;
+   * a warning for the project layer, which is then skipped.
    */
   | "layer-import-failed"
   /**

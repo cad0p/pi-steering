@@ -711,6 +711,7 @@ export async function loadConfigs(
         diagnostics,
         loadedConfigFiles,
         target,
+        "warning",
       );
     }
     projectLayers = layers.length;
@@ -723,6 +724,9 @@ export async function loadConfigs(
     diagnostics,
     loadedConfigFiles,
     target,
+    // Never a warning: `failOnWarnings: false` in the project's file
+    // would then let a session run without the person's own rules.
+    "error",
   );
   // Add-only (the slice's mode): the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
@@ -752,6 +756,8 @@ export async function loadConfigs(
  * (see {@link loadConfigs}). A hit returns before the coexistence
  * diagnostic and before the import: one file reached through two
  * layers loads once and says nothing.
+ *
+ * `importFailure` is the severity of a file that can't be imported.
  */
 async function loadLayer(
   dir: string,
@@ -760,6 +766,7 @@ async function loadLayer(
   diagnostics: SteeringDiagnostic[],
   loadedRealPaths: Set<string>,
   target: RuleTarget,
+  importFailure: "error" | "warning",
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
   if (file === null) {
@@ -805,7 +812,7 @@ async function loadLayer(
     // the message and we accept that duplication.
     const body = err instanceof Error ? err.message : String(err);
     diagnostics.push({
-      type: "warning",
+      type: importFailure,
       kind: "layer-import-failed",
       path: file,
       message: `failed to import: ${body}`,

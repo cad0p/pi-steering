@@ -1642,7 +1642,7 @@ describe("loader: resolveJitiCacheDir", () => {
 });
 
 // ---------------------------------------------------------------------------
-// add-only project layers (slice)
+// add-only project layers
 // ---------------------------------------------------------------------------
 
 describe("loader: add-only project layers", () => {

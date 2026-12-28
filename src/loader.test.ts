@@ -314,7 +314,7 @@ describe("loader: loadConfigs", () => {
       hit,
       `expected a layer-import-failed diagnostic; got: ${JSON.stringify(diagnostics)}`,
     );
-    assert.equal(hit.type, "warning");
+    assert.equal(hit.type, "error");
     assert.equal(hit.path, join(tmp, ".pi", "agent", "steering.ts"));
     assert.match(hit.message, /failed to import/);
   });

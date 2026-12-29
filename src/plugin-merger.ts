@@ -504,6 +504,7 @@ export function resolvePlugins(
   plugins: readonly Plugin[],
   config: SteeringConfig,
   knownBuiltinTrackers: readonly string[] = [],
+  info: (message: string) => void = (message) => console.info(message),
 ): ResolvedPluginState {
   const diagnostics: SteeringDiagnostic[] = [];
   const disabledPlugins = new Set(config.disabledPlugins ?? []);
@@ -570,7 +571,7 @@ export function resolvePlugins(
   const activePlugins: Plugin[] = [];
   for (const plugin of validNamedPlugins) {
     if (disabledPlugins.has(plugin.name)) {
-      console.info(
+      info(
         `[pi-steering] plugin "${plugin.name}" disabled via config.disabledPlugins`,
       );
       continue;
@@ -775,7 +776,7 @@ export function resolvePlugins(
         // above: `console.info` for plugin authors debugging "why
         // isn't my rule firing?" without escalating to the diagnostic
         // stream (which strict mode would throw on).
-        console.info(
+        info(
           `[pi-steering] rule "${rule.name}" (from plugin "${plugin.name}") ` +
             `disabled via config.disabledRules`,
         );

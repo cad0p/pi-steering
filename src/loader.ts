@@ -321,16 +321,18 @@ interface MistypedRule {
 }
 
 /**
- * Switch off what hangs on a mistyped rule, and say so in that rule's
- * own warning, so that one typo is one fault:
+ * Keep one typo one fault, and say in that rule's own warning what else
+ * it changed:
  *
- *   - An exemption for it, in the config that has the typo, and in any
- *     config when no other rule has that name. Left in, it would be an
- *     `exemption-orphan`, or it would open the person's own rule of that
- *     name, which the project meant to have its own version of.
- *   - A project's copy of a plugin that would take the place of the
- *     person's own copy, when theirs has the rule: else a typo in a
- *     project switches off one of the person's own rules.
+ *   - An exemption for the rule is off with it, in the config that has
+ *     the typo, and in any config when no other rule has that name. Left
+ *     in, it would be an `exemption-orphan`, or it would open the
+ *     person's own rule of that name, which the project meant to have its
+ *     own version of.
+ *   - A project's copy of a plugin takes the place of the person's own
+ *     copy. When theirs has the rule and nothing else does, theirs goes
+ *     into the project's copy: else a typo in a project switches off one
+ *     of the person's own rules.
  *
  * `layers` are filtered already and are changed in place; `mistyped`
  * has one list per layer.
@@ -340,23 +342,9 @@ function dropWithMistyped(
   mistyped: readonly (readonly MistypedRule[])[],
   projectLayers: number,
 ): void {
-  const own = layers.slice(projectLayers).flatMap((l) => l.plugins ?? []);
-  for (let i = 0; i < projectLayers; i++) {
-    const layer = layers[i] as SteeringConfig;
-    const off = new Set<string>();
-    for (const { name, plugin, diagnostic } of mistyped[i] ?? []) {
-      const theirs = own.find((p) => p.name === plugin);
-      if (!theirs?.rules?.some((rule) => rule.name === name)) continue;
-      off.add(theirs.name);
-      diagnostic.message += "; your own copy of that plugin is used instead";
-    }
-    if (off.size === 0) continue;
-    const plugins = layer.plugins?.filter((p) => !off.has(p.name)) ?? [];
-    layers[i] = { ...layer, plugins };
-  }
-
   const kept = layers.map(ruleNamesOf);
   const keptAnywhere = new Set<unknown>(kept.flatMap((names) => [...names]));
+  const said = new Set<SteeringDiagnostic>();
   for (const [i, layer] of layers.entries()) {
     const off = new Map<unknown, SteeringDiagnostic>();
     for (const [from, rules] of mistyped.entries()) {
@@ -366,29 +354,106 @@ function dropWithMistyped(
       }
     }
     if (off.size === 0) continue;
-    const said = new Set<SteeringDiagnostic>();
-    const without = (exemptions: readonly Exemption[]): Exemption[] =>
-      exemptions.filter((exemption) => {
+    // Itself when nothing goes, so that a config without such an
+    // exemption is not touched.
+    const without = <T extends { exemptions?: readonly Exemption[] }>(
+      holder: T,
+    ): T => {
+      const all = [...(holder?.exemptions ?? [])];
+      const left = all.filter((exemption) => {
         const diagnostic = off.get(exemption?.rule);
         if (diagnostic !== undefined) said.add(diagnostic);
         return diagnostic === undefined;
       });
-    layers[i] = {
-      ...layer,
-      ...(layer.exemptions && { exemptions: without(layer.exemptions) }),
-      ...(layer.plugins && {
-        plugins: layer.plugins.map((plugin) =>
-          plugin?.exemptions
-            ? { ...plugin, exemptions: without(plugin.exemptions) }
-            : plugin,
-        ),
-      }),
+      return left.length === all.length
+        ? holder
+        : changed(holder, { exemptions: left } as unknown as Partial<T>);
     };
-    for (const diagnostic of said) {
-      const words = "; the exemption for it is off too";
-      if (!diagnostic.message.endsWith(words)) diagnostic.message += words;
+    const plugins = layer.plugins?.map((plugin) => without(plugin));
+    const same = plugins?.every((plugin, at) => plugin === layer.plugins?.[at]);
+    layers[i] = without(
+      plugins === undefined || same ? layer : changed(layer, { plugins }),
+    );
+  }
+  for (const diagnostic of said) {
+    diagnostic.message += "; the exemption for it is off too";
+  }
+
+  const own = layers.slice(projectLayers).flatMap((l) => l.plugins ?? []);
+  for (let i = 0; i < projectLayers; i++) {
+    for (const { name, plugin, diagnostic } of mistyped[i] ?? []) {
+      const theirs = own.find((p) => p.name === plugin);
+      const rule = theirs?.rules?.find((one) => one.name === name);
+      const layer = layers[i] as SteeringConfig;
+      const at = layer.plugins?.findIndex((p) => p.name === plugin) ?? -1;
+      const copy = layer.plugins?.[at];
+      if (!theirs || !rule || !copy) continue;
+      const others = layers.map((l) =>
+        l.plugins?.includes(theirs)
+          ? changed(l, { plugins: l.plugins.filter((p) => p !== theirs) })
+          : l,
+      );
+      if (others.some((l) => ruleNamesOf(l).has(name))) continue;
+      const plugins = [...(layer.plugins ?? [])];
+      plugins[at] = withRuleOf(copy, theirs, rule, others);
+      layers[i] = changed(layer, { plugins });
+      diagnostic.message += "; your own version of it is used instead";
     }
   }
+}
+
+/**
+ * `copy` with `rule` of the plugin `theirs`, and with the parts of
+ * `theirs` the rule may need: those that neither `copy` nor another
+ * plugin in `layers` has, so that none of them can clash.
+ */
+function withRuleOf(
+  copy: Plugin,
+  theirs: Plugin,
+  rule: Rule,
+  layers: readonly SteeringConfig[],
+): Plugin {
+  const all = layers.flatMap((layer) => layer.plugins ?? []);
+  const plus = <T>(
+    part: (plugin: Plugin) => Record<string, T> | undefined,
+  ): Record<string, T> => {
+    const taken = new Set(all.flatMap((p) => Object.keys(part(p) ?? {})));
+    const missing = Object.entries(part(theirs) ?? {}).filter(
+      ([key]) => !taken.has(key),
+    );
+    return { ...part(copy), ...Object.fromEntries(missing) };
+  };
+  const observers = new Set(
+    [...layers, ...all].flatMap((l) => (l.observers ?? []).map((o) => o.name)),
+  );
+  // Several plugins may extend one tracker, so here only the copy counts.
+  const trackerExtensions = { ...copy.trackerExtensions };
+  for (const [tracker, own] of Object.entries(theirs.trackerExtensions ?? {})) {
+    trackerExtensions[tracker] = { ...own, ...trackerExtensions[tracker] };
+  }
+  return changed(copy, {
+    rules: [...(copy.rules ?? []), rule],
+    exemptions: [
+      ...(copy.exemptions ?? []),
+      ...[...(theirs.exemptions ?? [])].filter((e) => e?.rule === rule.name),
+    ],
+    observers: [
+      ...(copy.observers ?? []),
+      ...(theirs.observers ?? []).filter((one) => !observers.has(one.name)),
+    ],
+    predicates: plus((plugin) => plugin.predicates),
+    trackers: plus((plugin) => plugin.trackers),
+    cliDescriptors: plus((plugin) => plugin.cliDescriptors),
+    trackerExtensions,
+  });
+}
+
+/** `value` with some fields replaced. What it inherits stays: a config may be an instance of a class. */
+function changed<T extends object>(value: T, fields: Partial<T>): T {
+  return Object.create(Object.getPrototypeOf(value), {
+    ...Object.getOwnPropertyDescriptors(value),
+    ...Object.getOwnPropertyDescriptors(fields),
+  }) as T;
 }
 
 /** The names of a config's rules, those of its plugins included. */

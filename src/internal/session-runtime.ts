@@ -168,10 +168,17 @@ export function runMergerPipeline(
   const stops = (d: SteeringDiagnostic) =>
     d.type === "warning" && d.escalates !== false;
   if (!result.diagnostics.some(stops)) return result;
-  const messagesOf = (alone: readonly SteeringConfig[]) =>
-    new Set(
-      mergeAndResolve(alone, builtinTrackers).diagnostics.map((d) => d.message),
+  // What the two switch off together stays off: a plugin that is never
+  // used here may not even load. Its line on the console is out already.
+  const { disabledPlugins = [], disabledRules = [] } = result.merged;
+  const messagesOf = (alone: readonly SteeringConfig[]) => {
+    const { diagnostics } = mergeAndResolve(
+      [...alone, { disabledPlugins, disabledRules }],
+      builtinTrackers,
+      () => {},
     );
+    return new Set(diagnostics.map((d) => d.message));
+  };
   const own = messagesOf(layers.slice(projectLayers));
   const project = messagesOf(layers.slice(0, projectLayers));
   const printed = (message: string) =>
@@ -193,6 +200,7 @@ interface MergerResult {
 function mergeAndResolve(
   layers: readonly SteeringConfig[],
   builtinTrackers: readonly string[],
+  info?: (message: string) => void,
 ): MergerResult {
   const { config: merged, diagnostics: mergeDiagnostics } = buildConfig(layers);
   const userConfigNameDiagnostics = validateUserConfigNames(layers);
@@ -212,6 +220,7 @@ function mergeAndResolve(
     merged.plugins ?? [],
     merged,
     builtinTrackers,
+    info,
   );
   return {
     merged,

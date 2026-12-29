@@ -1,179 +1,126 @@
-#!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 // Part of pi-steering.
 //
-// The Pi Roam plugin's GATE PROCESS: the durable adapter in a process of its own.
+// The Pi Roam plugin's gate process: the durable adapter in a process of its
+// own (worker.ts says why). It reads one call per line on stdin and answers it
+// with one line on stdout: { id } lets the call run, { id, block } refuses it.
 //
-// WHY A PROCESS AND NOT AN IMPORT. Pi Roam bundles a facet with esbuild,
-// format cjs, and refuses import.meta at build time: the engine reaches
-// import.meta through jiti (createJiti(import.meta.url), for the .ts rule
-// files), so a facet that imported the engine never built, and Pi Roam keeps
-// serving without a facet it could not build. So the facet imports only Pi
-// Roam's own entry points, and this file loads @cad0p/pi-steering's durable
-// adapter (dist/durable.js beside the plugin folder in the npm package) and
-// answers one JSON object per line on stdin and stdout.
-//
-// One line of JSON goes out on stdout and nothing else: rules are other
-// people's code and some print as they load, so stdout is reserved for the
-// protocol and everything else leaves on stderr (where the Roam server's log
-// reads it).
+//   node gate.mjs <the pi CLI's folder>
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-/** The protocol's writer: kept aside so a rule's console.log cannot corrupt it. */
-const toFacet = process.stdout.write.bind(process.stdout);
+const agentDir = process.argv[2];
+
+// Rules are other people's code and some print as they load: stdout is kept for
+// the answers, everything else goes to stderr, the server's log.
+const answer = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 
-function tell(message, done) {
-	toFacet(JSON.stringify(message) + "\n", done);
+function real(path) {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
 }
 
-/** One line on stderr, where the server's log reads it. */
-function say(_level, message) {
-	process.stderr.write("[pi-steering] " + message + "\n");
+/** The folder and every folder above it. */
+function upFrom(folder) {
+	const up = dirname(folder);
+	return up === folder ? [folder] : [folder, ...upFrom(up)];
 }
 
-/** The read-only names used only when the engine itself cannot be imported. */
-const READ_ONLY_FALLBACK = [
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"glob",
-	"pi__terminals__tools__read",
-	"pi__terminals__tools__capture",
-	"pi__terminals__tools__list",
+/** A JSON object the CLI keeps in its folder; {} when there is none. */
+function kept(name) {
+	const path = join(agentDir, name);
+	if (!existsSync(path)) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")) ?? {};
+	} catch (error) {
+		throw new Error(path + " can't be read: " + error.message);
+	}
+}
+
+/** What makes the pi CLI ask before it trusts a folder (its trust-manager.ts). */
+const ASKED_FOR = [
+	"settings.json",
+	"mcp.json",
+	"extensions",
+	"skills",
+	"prompts",
+	"themes",
+	"SYSTEM.md",
+	"APPEND_SYSTEM.md",
 ];
 
-let adapter = null;
-let failureText = null;
-let startError = null;
-let readOnly = READ_ONLY_FALLBACK;
+/**
+ * Whether the folder's own rules count: the pi CLI's answer where it can't ask
+ * (docs/security.md, "Project trust without an interactive prompt"). The
+ * decision saved with /trust for the folder or the nearest one above it; else
+ * yes for a folder the CLI would not ask about, and defaultProjectTrust for one
+ * it would.
+ */
+function isTrusted({ cwd }) {
+	// A chat that works in no folder has no folder's rules.
+	if (cwd === undefined) return false;
+	const folders = upFrom(real(cwd));
+	const saved = kept("trust.json");
+	for (const folder of folders) {
+		if (typeof saved[folder] === "boolean") return saved[folder];
+	}
+	const own = real(join(homedir(), ".agents", "skills"));
+	const asks =
+		ASKED_FOR.some((name) => existsSync(join(folders[0], ".pi", name))) ||
+		folders.some((folder) => {
+			const skills = join(folder, ".agents", "skills");
+			return existsSync(skills) && real(skills) !== own;
+		});
+	return !asks || kept("settings.json").defaultProjectTrust === "always";
+}
 
+let engine;
+let missing;
 try {
-	// In the npm package the plugin folder is dist/roam beside dist/durable.js;
-	// from a source checkout's adapters/roam the build is dist/durable.js.
-	let engine;
-	try {
-		engine = await import(new URL("../durable.js", import.meta.url).href);
-	} catch {
-		engine = await import(new URL("../../dist/durable.js", import.meta.url).href);
-	}
-	if (typeof engine.createDurableSteering !== "function") {
-		throw new Error(
-			"the engine build does not export createDurableSteering; it is not a pi-steering build",
-		);
-	}
-	if (typeof engine.durableFailureReason === "function") {
-		failureText = engine.durableFailureReason;
-	}
-	const agentDir = process.env.PC_STEERING_AGENT_DIR || undefined;
-	const projectLayer =
-		process.env.PC_STEERING_PROJECT_LAYER === "off"
-			? "off"
-			: process.env.PC_STEERING_PROJECT_LAYER === "add-only"
-				? "add-only"
-				: "trust";
-	adapter = engine.createDurableSteering({
-		// The folder always arrives in the call context, recorded by the facet's
-		// section from the run's request. A call whose folder has not been seen
-		// yet is refused, never steered in some guessed folder.
-		cwd: () => {
-			throw new Error(
-				"this conversation's working folder has not been seen yet " +
-					"(no request has rendered it), and the folder is what decides " +
-					"which steering rules apply",
-			);
-		},
-		...(agentDir === undefined ? {} : { agentDir }),
-		projectLayer,
-		target: process.env.PC_STEERING_TARGET === "slice" ? "slice" : "laptop",
-		notify: (level, message) => say(level, message),
-	});
-	readOnly = Object.keys(engine.DURABLE_TOOLS).filter(
-		(name) => engine.DURABLE_TOOLS[name].kind === "read",
-	);
+	// dist/roam/gate.mjs in the npm package, beside dist/durable.js.
+	engine = await import(new URL("../durable.js", import.meta.url).href);
 } catch (error) {
-	adapter = null;
-	startError = error instanceof Error ? error.message : String(error);
-	readOnly = READ_ONLY_FALLBACK;
-	say("error", "not started: " + startError);
+	missing =
+		"pi-steering's engine did not start, so this call was refused and nothing " +
+		"ran. Installing the plugin again may help. The reason: " +
+		error.message;
+	console.error("[pi-steering] " + missing);
 }
 
-say(
-	"info",
-	adapter === null
-		? "started WITHOUT an engine"
-		: "started, read-only tools: " + readOnly.join(" "),
-);
-tell(
-	{ ready: adapter !== null, read: readOnly, error: startError },
-	adapter === null ? () => process.exit(1) : undefined,
-);
+let adapter;
 
-/** The refusal sentence when the engine's own is not available. */
-function refusal(why) {
-	return (
-		"pi-steering could not check this call's steering rules, so the call was " +
-		"REFUSED rather than run unguarded: nothing ran. The reason is below; " +
-		"fix it and the next call is steered again.\n\n" +
-		why +
-		"\n\nUntil then every tool that could change something stays refused; " +
-		"the read-only tools stay usable so this can be diagnosed."
-	);
+async function judge(call, context) {
+	if (engine === undefined) return missing;
+	const current = (adapter ??= engine.createDurableSteering({
+		// For a chat that works in no folder; every other call brings its own.
+		cwd: homedir(),
+		agentDir,
+		isTrusted,
+		projectLayer: "trust",
+		target: "laptop",
+		notify: (_level, message) => console.error(message),
+	}));
+	const verdict = await current.beforeTool(call, context);
+	// An adapter keeps a failed load. A new one reads the rules again, so the
+	// call after the person fixed them runs.
+	if ((await current.loadError(context)) !== null && adapter === current)
+		adapter = undefined;
+	return verdict?.block;
 }
 
-async function take(line) {
-	if (line.trim() === "") return;
-	let request;
+createInterface({ input: process.stdin }).on("line", async (line) => {
+	const { id, call, context } = JSON.parse(line);
+	let block;
 	try {
-		request = JSON.parse(line);
+		block = await judge(call, context);
 	} catch (error) {
-		say(
-			"error",
-			"unreadable request: " +
-				(error instanceof Error ? error.message : String(error)),
-		);
-		return;
+		block = engine.durableFailureReason(error.message);
 	}
-	const context = request.context ?? {};
-	let answer;
-	let lost = null;
-	if (adapter === null) {
-		answer = { verdict: { block: refusal(startError ?? "the engine did not load") } };
-	} else {
-		try {
-			const verdict = await adapter.beforeTool(request.call, context);
-			answer = {
-				verdict:
-					typeof verdict?.block === "string"
-						? { block: verdict.block }
-						: null,
-			};
-			if (typeof context.cwd === "string" && context.cwd !== "") {
-				lost = await adapter.loadError(context);
-			}
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			answer = {
-				verdict: {
-					block: failureText === null ? refusal(reason) : failureText(reason),
-				},
-			};
-		}
-	}
-	// The engine keeps a failed load for as long as it lives, so this process
-	// ends with the refusal and the facet starts a fresh one, which reads the
-	// rules again once they are fixed.
-	if (lost !== null) {
-		say("error", "the rules did not load for " + context.cwd + ", ending: " + lost);
-	}
-	tell(
-		{ id: request.id, ...answer },
-		lost === null ? undefined : () => process.exit(1),
-	);
-}
-
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on(
-	"line",
-	(line) => void take(line),
-);
+	answer(JSON.stringify({ id, block }) + "\n");
+});

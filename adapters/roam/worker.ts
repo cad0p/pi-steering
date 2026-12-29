@@ -6,264 +6,143 @@
 //
 // This facet imports nothing of the engine. Pi Roam bundles a facet with
 // esbuild, format cjs, and makes import.meta a build error; the engine reaches
-// import.meta through jiti, the .ts rule loader. A facet that imported the
-// engine therefore never built, and Pi Roam keeps serving without a facet it
-// could not build. So the engine runs in a child process of its own
-// (gate.mjs, beside this file), started once and kept, speaking one JSON
-// object per line on stdin and stdout.
+// import.meta through jiti, the .ts rule loader. So the engine runs in a child
+// process (gate.mjs, beside this file), one JSON object per line on stdin and
+// stdout, started at the first call that has rules to answer to.
 //
-// Two facts of the runtime shape this file:
-//
-//   1. A beforeTool hook is handed { id, name, arguments } and the hook api
-//      ({ conversationId, callId, taskId }) — THERE IS NO cwd. The folder lives
-//      on the run's request: a section's render gets { env, shown,
-//      conversationId }, so a section of ours records env.cwd per conversation
-//      whenever a request is rendered, and the gate reads that. A conversation
-//      whose folder has not been seen yet is REFUSED (never steered in some
-//      other folder): the engine's own sentence says so.
-//   2. A facet may not use import() or import Chord, but for pluginFile(path),
-//      which its loader binds to the plugin's own folder. In the npm package
-//      the plugin folder is dist/roam beside dist/durable.js; gate.mjs is next
-//      to plugin.json.
-import {
-	spawn,
-	type ChildProcessWithoutNullStreams,
-} from "node:child_process";
-import { dirname, join } from "node:path";
+// A beforeTool hook is handed no working folder, and the folder decides which
+// rules apply. The open harness answers it for each call, a conversation that
+// moved or a worker that restarted included.
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import type { Writable } from "node:stream";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	defineExtension,
 	hook,
-	section,
 	ToolTask,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	HarnessPlugins,
+	SessionHarness,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import { steeringPlugin } from "./plugin.ts";
 
-/** This plugin's folder: where gate.mjs lives. */
-const PLUGIN_DIR = dirname(pluginFile("plugin.json"));
-const GATE = join(PLUGIN_DIR, "gate.mjs");
+/** The gate process's file, next to plugin.json. */
+const GATE = pluginFile("gate.mjs");
 
-/** The section key that records the run's folder (tagged: kebab case). */
-const FOLDER_SECTION = "steering-folder";
-
-/** How long a call waits for the gate to start and load the engine. */
-const READY_MS = 30_000;
-
-/** How long a call waits for one verdict (loading rules and running predicates). */
+/** How long a call waits for its verdict: starting the engine, loading rules, running predicates. */
 const ANSWER_MS = 120_000;
 
-/** One line, where a worker's log is read (the Roam server's own output). */
-function say(level: "info" | "warning" | "error", message: string): void {
-	if (level === "info") console.log(message);
-	else console.error(message);
-}
+/**
+ * The tools that only read (kind "read" in the engine's DURABLE_TOOLS). No rule
+ * judges them, and they stay usable while the rules can't be read.
+ */
+const READS = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"glob",
+	"pi__terminals__tools__read",
+	"pi__terminals__tools__capture",
+	"pi__terminals__tools__list",
+]);
 
-/** The refusal sentence when the gate itself cannot be reached. */
-function refusal(why: string): string {
-	return (
-		"pi-steering could not check this call's steering rules, so the call was " +
-		"REFUSED rather than run unguarded: nothing ran. The reason is below; " +
-		"fix it and the next call is steered again.\n\n" +
-		why +
-		"\n\nUntil then every tool that could change something stays refused; " +
-		"the read-only tools stay usable so this can be diagnosed."
-	);
-}
-
-/** undefined: allowed; { block }: refused, with the sentence the model reads. */
-type Verdict = { readonly block: string } | undefined;
-
-interface GateMessage {
-	readonly ready?: boolean;
-	readonly read?: readonly unknown[];
-	readonly error?: string | null;
-	readonly id?: number;
-	readonly verdict?: { readonly block?: unknown } | null;
+/** The pi CLI's folder, found as the CLI finds it. */
+function agentDir(): string {
+	const named = process.env.PI_CODING_AGENT_DIR;
+	if (named === undefined || named === "") return join(homedir(), ".pi", "agent");
+	if (named === "~") return homedir();
+	return named.startsWith("~/") ? join(homedir(), named.slice(2)) : named;
 }
 
 /**
- * The gate process: one per facet (session worker), restarted on the next call
- * when it died, with the engine's rules reloaded as they are now.
+ * Whether there is any rule file for work in this folder. Without one there is
+ * nothing to enforce, so no engine is needed and nothing of it can stand in the
+ * way of a person who has no rules.
  */
+function hasRules(folder: string | undefined): boolean {
+	const places = [join(agentDir(), "steering")];
+	if (folder !== undefined) places.push(join(folder, ".pi", "steering"));
+	return places.some((place) => existsSync(place) || existsSync(place + ".ts"));
+}
+
+/** What the agent reads when the gate itself gives no verdict. */
+function refusal(why: string): string {
+	return (
+		"pi-steering could not check this call against the steering rules, so it " +
+		"was refused and nothing ran: " +
+		why +
+		". The next call tries again. The tools that only read still work."
+	);
+}
+
+/** The gate process, started by the first call that needs it and again after it ended. */
 class Gate {
-	private child: ChildProcessWithoutNullStreams | null = null;
-	private loading = false;
-	private ready = false;
-	private error: string | null = null;
-	private buffer = "";
-	private seq = 0;
-	private readonly readOnly = new Set<string>();
-	private readonly pending = new Map<
-		number,
-		{ done: (answer: Verdict) => void; timer: NodeJS.Timeout }
-	>();
-	private readonly waiters: Array<(ready: boolean) => void> = [];
+	private child: (ChildProcess & { stdin: Writable }) | undefined;
+	private last = 0;
+	private readonly waiting = new Map<number, (block: string | undefined) => void>();
 
-	/** Starts the child once. A child that cannot spawn is recorded, not thrown. */
-	start(): void {
-		if (this.child !== null || this.loading) return;
-		this.loading = true;
-		this.ready = false;
-		this.error = null;
-		this.buffer = "";
-		let child: ChildProcessWithoutNullStreams;
-		try {
-			child = spawn(process.execPath, [GATE], {
-				stdio: ["pipe", "pipe", "pipe"],
-			}) as ChildProcessWithoutNullStreams;
-		} catch (error) {
-			this.loading = false;
-			this.error = error instanceof Error ? error.message : String(error);
-			for (const wake of this.waiters.splice(0)) wake(false);
-			return;
-		}
-		this.child = child;
-		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => this.take(chunk, child));
-		child.stderr.setEncoding("utf8");
-		child.stderr.on("data", (chunk: string) => process.stderr.write(chunk));
-		child.on("error", (error: Error) => this.end(child, error.message));
-		child.on("exit", (code, signal) =>
-			this.end(child, "the gate process ended (" + String(signal ?? code) + ")"),
-		);
-	}
-
-	/** One call put to the gate; a call no rule judges and reads never wait. */
-	async ask(call: unknown, context: Record<string, unknown>): Promise<Verdict> {
-		const rawName = (call as { name?: unknown } | undefined)?.name;
-		const name = typeof rawName === "string" ? rawName : "";
-		if (this.readOnly.has(name)) return undefined;
-		const isReady = await this.waitReady();
-		if (!isReady) {
-			if (this.readOnly.has(name)) return undefined;
-			return { block: refusal(this.error ?? "the steering gate did not start") };
-		}
-		if (this.readOnly.has(name)) return undefined;
-		const child = this.child;
-		if (child === null || child.stdin.destroyed) {
-			return { block: refusal(this.error ?? "the steering gate is not running") };
-		}
-		const id = ++this.seq;
-		return await new Promise<Verdict>((resolve) => {
-			const timer = setTimeout(() => {
-				this.pending.delete(id);
-				resolve({
-					block: refusal(
-						"the steering gate did not answer within " +
-							String(ANSWER_MS / 1000) +
-							" s",
-					),
-				});
-			}, ANSWER_MS);
-			timer.unref?.();
-			this.pending.set(id, { done: resolve, timer });
-			try {
-				child.stdin.write(JSON.stringify({ id, call, context }) + "\n");
-			} catch (error) {
-				clearTimeout(timer);
-				this.pending.delete(id);
-				resolve({
-					block: refusal(
-						error instanceof Error ? error.message : String(error),
-					),
-				});
-			}
-		});
-	}
-
-	/** Waits for the gate's READY line, or says it is not up. A dead gate starts again here. */
-	private waitReady(): Promise<boolean> {
-		if (this.ready) return Promise.resolve(true);
-		if (this.child === null && !this.loading) this.start();
-		if (this.ready) return Promise.resolve(true);
-		if (!this.loading) return Promise.resolve(false);
+	/** Why the call may not run; undefined lets it run. */
+	ask(
+		call: unknown,
+		context: { conversationId: string; cwd: string | undefined },
+	): Promise<string | undefined> {
+		const child = (this.child ??= this.start());
 		return new Promise((resolve) => {
-			let done = false;
-			const finish = (value: boolean): void => {
-				if (done) return;
-				done = true;
+			const id = ++this.last;
+			const timer = setTimeout(
+				() => this.end(child, "no answer came within " + ANSWER_MS / 1000 + " seconds"),
+				ANSWER_MS,
+			);
+			this.waiting.set(id, (block) => {
 				clearTimeout(timer);
-				resolve(value);
-			};
-			this.waiters.push(finish);
-			const timer = setTimeout(() => finish(false), READY_MS);
-			timer.unref?.();
+				this.waiting.delete(id);
+				resolve(block);
+			});
+			child.stdin.write(JSON.stringify({ id, call, context }) + "\n");
 		});
 	}
 
-	/** Every line the child says: READY, then one answer per request. */
-	private take(chunk: string, child: ChildProcessWithoutNullStreams): void {
-		if (this.child !== child) return;
-		this.buffer += chunk;
-		for (;;) {
-			const at = this.buffer.indexOf("\n");
-			if (at < 0) return;
-			const line = this.buffer.slice(0, at);
-			this.buffer = this.buffer.slice(at + 1);
-			if (line.trim() === "") continue;
-			let message: GateMessage;
-			try {
-				message = JSON.parse(line) as GateMessage;
-			} catch {
-				say(
-					"warning",
-					"the gate wrote a line that is not its protocol: " +
-						line.slice(0, 200),
-				);
-				continue;
-			}
-			if (typeof message.ready === "boolean") {
-				if (Array.isArray(message.read)) {
-					this.readOnly.clear();
-					for (const name of message.read) {
-						if (typeof name === "string") this.readOnly.add(name);
-					}
-				}
-				if (message.ready) {
-					this.ready = true;
-					this.loading = false;
-					this.error = null;
-				} else {
-					this.loading = false;
-					this.error =
-						typeof message.error === "string" && message.error !== ""
-							? message.error
-							: "the gate could not load the steering engine";
-				}
-				for (const wake of this.waiters.splice(0)) wake(message.ready);
-				if (!message.ready) this.end(child, "the gate could not start");
-				continue;
-			}
-			if (typeof message.id === "number") {
-				const held = this.pending.get(message.id);
-				if (held === undefined) continue;
-				this.pending.delete(message.id);
-				clearTimeout(held.timer);
-				const block = message.verdict?.block;
-				held.done(typeof block === "string" ? { block } : undefined);
-			}
-		}
+	stop(): void {
+		if (this.child !== undefined) this.end(this.child, "the plugin was stopped");
 	}
 
-	/** This child is over: every waiting call is refused, the next call starts a new one. */
-	private end(child: ChildProcessWithoutNullStreams, why: string): void {
+	private start() {
+		const child = spawn(process.execPath, [GATE, agentDir()], {
+			stdio: ["pipe", "pipe", "inherit"],
+		});
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			let answer: { id: number; block?: string };
+			try {
+				answer = JSON.parse(line);
+			} catch {
+				// A rule's own program can print here; it is no verdict.
+				return;
+			}
+			this.waiting.get(answer.id)?.(answer.block);
+		});
+		// A write to a process that is gone: its end, below, answers the call.
+		child.stdin.on("error", () => {});
+		child.on("error", (error) => this.end(child, error.message));
+		child.on("close", (code, signal) =>
+			this.end(child, "its process ended (" + (signal ?? code) + ")"),
+		);
+		return child;
+	}
+
+	/** This process is over: every call it still owed a verdict is refused. */
+	private end(child: ChildProcess, why: string): void {
 		if (this.child !== child) return;
+		this.child = undefined;
 		child.kill("SIGKILL");
-		this.child = null;
-		this.ready = false;
-		this.loading = false;
-		this.buffer = "";
-		this.error = this.error ?? why;
-		const reason = this.error;
-		for (const [id, held] of this.pending) {
-			this.pending.delete(id);
-			clearTimeout(held.timer);
-			held.done({ block: refusal(reason) });
-		}
-		for (const wake of this.waiters.splice(0)) wake(false);
-		say("error", "the gate is down: " + why);
+		for (const answer of [...this.waiting.values()]) answer(refusal(why));
 	}
 }
 
@@ -272,35 +151,29 @@ class Gate {
  * always-installed extension (HarnessPlugins), not a kind's part.
  */
 export default defineFacet((host) => {
-	/** Each conversation's working folder, as its last request showed it. */
-	const folders = new Map<string, string>();
-	const gate = new Gate();
-	// The gate starts with the facet, so rules load before the first tool call.
-	gate.start();
-
 	contribute(host, steeringPlugin.id("gate"), (self) => {
+		const harness = self.registry(SessionHarness);
+		const gate = new Gate();
+		self.open(
+			async () => gate,
+			(held) => held.stop(),
+		);
 		self.contribute(HarnessPlugins, [
 			defineExtension({
 				name: steeringPlugin.id("gate"),
-				sections: [
-					// Records the run's folder and adds NO text: a section that
-					// returned text would be a prompt change on every request.
-					section(FOLDER_SECTION, ({ env, conversationId }) => {
-						const cwd = (env as { cwd?: unknown } | undefined)?.cwd;
-						if (typeof cwd === "string" && cwd !== "") {
-							folders.set(String(conversationId), cwd);
-						}
-						return undefined;
-					}),
-				],
 				hooks: [
 					hook(ToolTask, {
-						beforeTool: async (call, api) => {
-							const cwd = folders.get(String(api.conversationId));
-							return await gate.ask(call, {
-								conversationId: String(api.conversationId),
-								...(cwd === undefined ? {} : { cwd }),
-							});
+						beforeTool: async (call, api, context) => {
+							if (READS.has(call.name)) return undefined;
+							const open = harness.value;
+							if (open === undefined)
+								return { block: refusal("the chat's working folder is not known yet") };
+							const conversation = conversationKey(api.conversationId);
+							// None: the chat works in no folder, so only the person's own rules count.
+							const folder = (await open.location(conversation, context))?.folder;
+							if (!hasRules(folder)) return undefined;
+							const block = await gate.ask(call, { conversationId: conversation, cwd: folder });
+							return block === undefined ? undefined : { block };
 						},
 					}),
 				],

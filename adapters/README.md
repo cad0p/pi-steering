@@ -10,7 +10,7 @@ and the same words.
 | --- | --- | --- |
 | pi CLI | `src/index.ts` (the extension itself) | `~/.pi/agent/settings.json` / the release |
 | bb | `adapters/pc-agentd/steering.mjs` | `/etc/pc-agentd/extensions.json` (root-owned) |
-| Pi Roam | `adapters/roam/worker.ts` | an admin folder source in `/etc/pi/pi.json` |
+| Pi Roam | `adapters/roam/worker.ts` | the npm package's `chord.plugins` |
 | converge | `adapters/pc-agentd/check-engine.mjs` | the slice converge, as root |
 
 ## The tree on a slice
@@ -60,18 +60,15 @@ neither, on a slice either: there a trusted folder's rules count as they stand.
   engine is imported lazily, because pc-agentd logs and skips an extension whose
   module throws — which would mean no rules at all, looking exactly like a clean
   run.
-- **Pi Roam** (`adapters/roam/`, copied to the release root as Roam's layout A
-  requires) has no `api.cwd` in its `beforeTool` hook: the folder lives on the
-  run's request, where a section's render receives `{ env, conversationId }`.
-  So one section of the plugin records `env.cwd` per conversation and adds no
-  text, and the gate reads that map; a conversation whose folder has not been
-  seen is refused, never steered in some other folder. The release root is found
-  through `pluginFile("plugin.json")` — the built plugin runs from Roam's build
-  cache, so `import.meta.url` cannot name the tree, and `pluginFile` is the one
-  name the build lets a facet use for its own folder. The gate is contributed to
-  `HarnessPlugins` (an always-installed extension), so a place cannot switch the
-  rules off. The pinned build has no `afterTool`; observers are the CLI's and
-  bb's surface, and v1 runs the state-free rules.
+- **Pi Roam** (`adapters/roam/`, in the npm package as `dist/roam`) serves a plain
+  Pi Roam: the pi CLI's own rules, project layer included, for the folder the
+  open harness says the conversation works in at that call. A facet can't import
+  the engine (Pi Roam's build refuses `import.meta`), so `worker.ts` asks
+  `gate.mjs`, a child process. Where there is no rule file at all it isn't
+  asked, so nothing is refused. The gate is contributed to `HarnessPlugins` (an
+  always-installed extension), so a place cannot switch the rules off. There is
+  no `afterTool`: observers are the CLI's and bb's surface. A slice carries its
+  own copy of this plugin, in cad0p/pc-tenant, which reads the release's rules.
 
 ## The converge must go red, not the tenant
 

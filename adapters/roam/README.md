@@ -2,4 +2,15 @@
 
 The same steering rules the pi CLI and bb enforce, applied to every agent tool call: a call a rule refuses never runs, and the agent is told why.
 
-The rules are the pi CLI's: the global layer in `~/.pi/agent/steering/` (or `$PI_CODING_AGENT_DIR/steering/`) and the project layer in `<folder>/.pi/steering/` of the chat's working folder, merged as in the CLI. A conversation whose working folder has not been seen yet is refused rather than judged in some guessed folder, and the read-only tools stay usable while the rules cannot load so the cause can be read and fixed.
+## Your rules
+
+They are the pi CLI's, read on the machine that runs Pi Roam:
+
+- yours, for every chat: `~/.pi/agent/steering/index.ts` or `~/.pi/agent/steering.ts` (`$PI_CODING_AGENT_DIR` in place of `~/.pi/agent` when it is set);
+- a folder's own, for chats that work in it: `.pi/steering/index.ts` or `.pi/steering.ts`. They count when the pi CLI would trust the folder. Pi Roam doesn't ask: run `/trust` in `pi` in that folder to save your answer.
+
+Without rules nothing is refused. A new chat reads the rules as they are then.
+
+## When rules can't be read
+
+Tool calls that could change something are refused, and the agent is told which file it was and why. Tools that only read keep working. Once the file is fixed, the next call runs.

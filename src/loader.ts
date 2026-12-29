@@ -388,14 +388,17 @@ function dropWithMistyped(
       const at = layer.plugins?.findIndex((p) => p.name === plugin) ?? -1;
       const copy = layer.plugins?.[at];
       if (!theirs || !rule || !copy) continue;
-      const others = layers.map((l) =>
-        l.plugins?.includes(theirs)
-          ? changed(l, { plugins: l.plugins.filter((p) => p !== theirs) })
-          : l,
-      );
-      if (others.some((l) => ruleNamesOf(l).has(name))) continue;
+      // What is on after the merge: the first of a name, unless it is off.
+      const off = new Set(mergeStringUnion(layers, "disabledPlugins"));
+      if (off.has(copy.name)) continue;
+      const on = new Map<string, Plugin>();
+      for (const one of layers.flatMap((l) => l.plugins ?? [])) {
+        if (!off.has(one.name) && !on.has(one.name)) on.set(one.name, one);
+      }
+      const holders = [...layers, ...on.values()];
+      if (holders.some((h) => h.rules?.some((r) => r?.name === name))) continue;
       const plugins = [...(layer.plugins ?? [])];
-      plugins[at] = withRuleOf(copy, theirs, rule, others);
+      plugins[at] = withRuleOf(copy, theirs, rule, [...on.values()], layers);
       layers[i] = changed(layer, { plugins });
       diagnostic.message += "; your own version of it is used instead";
     }
@@ -404,31 +407,37 @@ function dropWithMistyped(
 
 /**
  * `copy` with `rule` of the plugin `theirs`, and with the parts of
- * `theirs` the rule may need: those that neither `copy` nor another
- * plugin in `layers` has, so that none of them can clash.
+ * `theirs` the rule may need: those that none of the plugins that are
+ * `on` has, `copy` included, so that none of them can clash.
  */
 function withRuleOf(
   copy: Plugin,
   theirs: Plugin,
   rule: Rule,
+  on: readonly Plugin[],
   layers: readonly SteeringConfig[],
 ): Plugin {
-  const all = layers.flatMap((layer) => layer.plugins ?? []);
   const plus = <T>(
     part: (plugin: Plugin) => Record<string, T> | undefined,
   ): Record<string, T> => {
-    const taken = new Set(all.flatMap((p) => Object.keys(part(p) ?? {})));
+    const taken = new Set(on.flatMap((p) => Object.keys(part(p) ?? {})));
     const missing = Object.entries(part(theirs) ?? {}).filter(
       ([key]) => !taken.has(key),
     );
     return { ...part(copy), ...Object.fromEntries(missing) };
   };
   const observers = new Set(
-    [...layers, ...all].flatMap((l) => (l.observers ?? []).map((o) => o.name)),
+    [...layers, ...on].flatMap((l) => (l.observers ?? []).map((o) => o.name)),
   );
+  const trackers = plus((plugin) => plugin.trackers);
+  const known = new Set<string>([
+    ...EVALUATOR_BUILTIN_TRACKERS,
+    ...[...on, { trackers }].flatMap((p) => Object.keys(p.trackers ?? {})),
+  ]);
   // Several plugins may extend one tracker, so here only the copy counts.
   const trackerExtensions = { ...copy.trackerExtensions };
   for (const [tracker, own] of Object.entries(theirs.trackerExtensions ?? {})) {
+    if (!known.has(tracker)) continue;
     trackerExtensions[tracker] = { ...own, ...trackerExtensions[tracker] };
   }
   return changed(copy, {
@@ -442,7 +451,7 @@ function withRuleOf(
       ...(theirs.observers ?? []).filter((one) => !observers.has(one.name)),
     ],
     predicates: plus((plugin) => plugin.predicates),
-    trackers: plus((plugin) => plugin.trackers),
+    trackers,
     cliDescriptors: plus((plugin) => plugin.cliDescriptors),
     trackerExtensions,
   });

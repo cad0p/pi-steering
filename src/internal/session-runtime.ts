@@ -168,15 +168,18 @@ export function runMergerPipeline(
   const stops = (d: SteeringDiagnostic) =>
     d.type === "warning" && d.escalates !== false;
   if (!result.diagnostics.some(stops)) return result;
-  // What the two switch off together stays off: a plugin that is never
-  // used here may not even load. Its line on the console is out already.
-  const { disabledPlugins = [], disabledRules = [] } = result.merged;
   const messagesOf = (alone: readonly SteeringConfig[]) => {
-    const { diagnostics } = mergeAndResolve(
-      [...alone, { disabledPlugins, disabledRules }],
-      builtinTrackers,
-      () => {},
-    );
+    // The lines on what is disabled are out already.
+    const load = (some: readonly SteeringConfig[]) =>
+      mergeAndResolve(some, builtinTrackers, () => {}).diagnostics;
+    let diagnostics: SteeringDiagnostic[];
+    try {
+      diagnostics = load(alone);
+    } catch {
+      // It has a plugin that can't load, and the other config disables it.
+      const { disabledPlugins = [] } = result.merged;
+      diagnostics = load([...alone, { disabledPlugins }]);
+    }
     return new Set(diagnostics.map((d) => d.message));
   };
   const own = messagesOf(layers.slice(projectLayers));

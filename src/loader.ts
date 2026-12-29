@@ -282,7 +282,9 @@ function unknownWhereWarnings(
 ): SteeringDiagnostic[] {
   const out: SteeringDiagnostic[] = [];
   const look = (rules: readonly Rule[] | undefined, from: string): void => {
-    for (const { name, where } of rules ?? []) {
+    for (const rule of rules ?? []) {
+      // A double comma leaves a hole; the filter skips it too.
+      const where: unknown = rule?.where;
       const known = where === "laptop" || where === "slice" || where === "both";
       if (known || where === undefined || where === null) continue;
       out.push({
@@ -290,24 +292,37 @@ function unknownWhereWarnings(
         kind: "rule-where-unknown",
         path,
         message:
-          `rule "${name}"${from} is off on every machine: its \`where\` is ` +
-          `${shown(where)}, not "laptop", "slice" or "both"`,
+          `rule ${shown(() => rule.name)}${from} is off on every machine: its \`where\` is ` +
+          `${shown(() => where)}, not "laptop", "slice" or "both"`,
         ...(layer === "project" ? { escalates: false } : {}),
       });
     }
   };
   look(config.rules, "");
   for (const plugin of config.plugins ?? []) {
-    look(plugin.rules, ` of plugin "${plugin.name}"`);
+    look(plugin?.rules, ` of plugin ${shown(() => plugin.name)}`);
   }
   return out;
 }
 
-/** A config's own value in a message: on one line, and never long. */
-function shown(value: unknown): string {
-  const text =
-    typeof value === "string" ? JSON.stringify(value) : `a ${typeof value}`;
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+/**
+ * A config's own value in a message. A project may be somebody else's, so
+ * it is short and on one line, nothing in it can redraw a terminal, and a
+ * value that throws when it is read stops nothing.
+ */
+function shown(read: () => unknown): string {
+  let value: unknown;
+  try {
+    value = read();
+  } catch {
+    return "(unreadable)";
+  }
+  if (typeof value !== "string") return `(${typeof value})`;
+  const text = JSON.stringify(value.slice(0, 60)).replace(
+    /[\p{C}\p{Zl}\p{Zp}]/gu,
+    "?",
+  );
+  return value.length > 60 ? `${text}…` : text;
 }
 
 /**

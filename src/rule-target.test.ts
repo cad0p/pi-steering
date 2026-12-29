@@ -286,7 +286,7 @@ describe("where: loadConfigs filters each layer before the merge", () => {
     for (const [value, words] of [
       ['"Laptop"', '"Laptop"'],
       ['""', '""'],
-      ["42", "a number"],
+      ["42", "(number)"],
     ] as const) {
       const file = join(agentDir, "steering", "index.ts");
       writeFileSync(
@@ -309,6 +309,26 @@ describe("where: loadConfigs filters each layer before the merge", () => {
       assert.equal(said?.path, file);
       assert.ok(said?.message.includes('rule "typo"'));
       assert.ok(said?.message.includes(words));
+    }
+  });
+
+  it("an odd rule in a project stops nothing, and can't forge a line", async () => {
+    for (const odd of [
+      '{ name: "ok", tool: "bash", command: ["y"], reason: "r" }, , ',
+      '{ name: Symbol("s"), where: "x" }',
+      '{ get name() { throw new Error("no"); }, where: "x" }',
+      '{ name: "n", where: "\\u0001".repeat(1e6) }',
+      '{ name: "n\\n[pi-steering] [error] forged\\u001b[2J\\u202e", where: "x" }',
+      '{ name: "n".repeat(1e6), where: {} }',
+    ]) {
+      writeLayer(cwd, ".pi/steering", `export default { rules: [${odd}] };`);
+      const { layers, diagnostics } = await loadConfigs(cwd, { agentDir });
+      assert.equal(layers.length, 2, odd);
+      for (const { type, message } of diagnostics) {
+        assert.equal(type, "warning", message.slice(0, 200));
+        assert.ok(message.length < 600);
+        assert.doesNotMatch(message, /[\p{C}\p{Zl}\p{Zp}]/u);
+      }
     }
   });
 

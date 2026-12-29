@@ -266,6 +266,51 @@ export function filterConfigToTarget(
 }
 
 /**
+ * One warning per rule whose `where` is no known machine. Such a rule
+ * exists on neither, so {@link filterConfigToTarget} drops it: without
+ * this, a guard with a typo is off everywhere and nothing says so.
+ * TypeScript catches the typo only in a config that is type-checked.
+ *
+ * `layer`: in a person's own config the warning stops the load, like
+ * any other. A project's typo costs only that rule: somebody else may
+ * have written it, and the person's own rules go on.
+ */
+function unknownWhereWarnings(
+  config: SteeringConfig,
+  path: string,
+  layer: "project" | "global",
+): SteeringDiagnostic[] {
+  const out: SteeringDiagnostic[] = [];
+  const look = (rules: readonly Rule[] | undefined, from: string): void => {
+    for (const { name, where } of rules ?? []) {
+      const known = where === "laptop" || where === "slice" || where === "both";
+      if (known || where === undefined || where === null) continue;
+      out.push({
+        type: "warning",
+        kind: "rule-where-unknown",
+        path,
+        message:
+          `rule "${name}"${from} is off on every machine: its \`where\` is ` +
+          `${shown(where)}, not "laptop", "slice" or "both"`,
+        ...(layer === "project" ? { escalates: false } : {}),
+      });
+    }
+  };
+  look(config.rules, "");
+  for (const plugin of config.plugins ?? []) {
+    look(plugin.rules, ` of plugin "${plugin.name}"`);
+  }
+  return out;
+}
+
+/** A config's own value in a message: on one line, and never long. */
+function shown(value: unknown): string {
+  const text =
+    typeof value === "string" ? JSON.stringify(value) : `a ${typeof value}`;
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+}
+
+/**
  * Sanitize a project layer against the root layer for "add-only".
  *
  * What a project layer can do to the base, and what this refuses to carry
@@ -755,14 +800,28 @@ export async function loadConfigs(
   } else {
     if (given !== undefined) {
       for (const config of given) {
+        diagnostics.push(
+          ...unknownWhereWarnings(
+            config,
+            join(cwd, ".pi", "steering"),
+            "project",
+          ),
+        );
         layers.push(filterConfigToTarget(config, target, "both"));
       }
     } else if (!sameConfigFile(cwd, globalDir)) {
-      await loadLayer(cwd, ".pi/steering", layers, diagnostics, target, "both");
+      await loadLayer(
+        cwd,
+        ".pi/steering",
+        layers,
+        diagnostics,
+        target,
+        "project",
+      );
     }
     projectLayers = layers.length;
   }
-  await loadLayer(globalDir, "steering", layers, diagnostics, target, "laptop");
+  await loadLayer(globalDir, "steering", layers, diagnostics, target, "global");
   // Add-only: the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
@@ -810,7 +869,7 @@ async function loadLayer(
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
   target: RuleTarget,
-  unmarked: RuleWhere,
+  layer: "project" | "global",
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
   if (file === null) {
@@ -837,9 +896,10 @@ async function loadLayer(
     // Per-layer target filter, BEFORE the merge: what this machine does
     // not carry never exists for the merger, so it cannot shadow a kept
     // rule or raise a name collision (see filterConfigToTarget).
-    layers.push(
-      filterConfigToTarget(await importConfigFile(file), target, unmarked),
-    );
+    const config = await importConfigFile(file);
+    diagnostics.push(...unknownWhereWarnings(config, file, layer));
+    const unmarked = layer === "project" ? "both" : "laptop";
+    layers.push(filterConfigToTarget(config, target, unmarked));
   } catch (err) {
     // Use err.message to drop the `Error: ` class prefix; native
     // runtime errors (jiti syntax errors) may embed their path inside

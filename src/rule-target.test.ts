@@ -282,6 +282,49 @@ describe("where: loadConfigs filters each layer before the merge", () => {
     ]);
   });
 
+  it("says so when a rule's where is no known machine, and keeps the others", async () => {
+    for (const [value, words] of [
+      ['"Laptop"', '"Laptop"'],
+      ['""', '""'],
+      ["42", "a number"],
+    ] as const) {
+      const file = join(agentDir, "steering", "index.ts");
+      writeFileSync(
+        file,
+        `export default { rules: [
+          { name: "typo", tool: "bash", command: ["x"], reason: "r", where: ${value} },
+          { name: "fine", tool: "bash", command: ["y"], reason: "r", where: "both" },
+        ] };`,
+      );
+      const { layers, diagnostics } = await loadConfigs(cwd, {
+        agentDir,
+        projectLayer: "off",
+      });
+      assert.deepEqual(ruleNames(layers[0]!), ["fine"]);
+      const [said, ...more] = diagnostics.filter(
+        (d) => d.kind === "rule-where-unknown",
+      );
+      assert.equal(more.length, 0);
+      assert.equal(said?.type, "warning");
+      assert.equal(said?.path, file);
+      assert.ok(said?.message.includes('rule "typo"'));
+      assert.ok(said?.message.includes(words));
+    }
+  });
+
+  it("a project's rule with an unknown where stops nothing but itself", async () => {
+    writeLayer(
+      cwd,
+      ".pi/steering",
+      `export default { rules: [{ name: "typo", tool: "bash", command: ["x"], reason: "r", where: "Laptop" }] };`,
+    );
+    const { layers, diagnostics } = await loadConfigs(cwd, { agentDir });
+    assert.deepEqual(ruleNames(layers[0]!), []);
+    assert.equal(layers.length, 2);
+    const said = diagnostics.find((d) => d.kind === "rule-where-unknown");
+    assert.equal(said?.escalates, false);
+  });
+
   it("no target given behaves exactly like laptop", async () => {
     const { layers } = await loadConfigs(cwd, {
       agentDir,

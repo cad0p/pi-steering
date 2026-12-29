@@ -2884,7 +2884,13 @@ export type SteeringDiagnosticKind =
    * resolution — a map mutated later, a `requires`/`unless` fn that
    * throws it — reports `MissingDescriptorError` (absent).
    */
-  | "invalid-descriptor";
+  | "invalid-descriptor"
+  /**
+   * A rule's `where` is none of `"laptop"`, `"slice"` and `"both"`.
+   * The rule is dropped on every machine, since it names none. In a
+   * project's config it has `escalates: false`: the other rules go on.
+   */
+  | "rule-where-unknown";
 
 /**
  * Structured issue surfaced while loading a steering config.

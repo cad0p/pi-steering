@@ -37,10 +37,25 @@ function kept(name) {
 	const path = join(agentDir, name);
 	if (!existsSync(path)) return {};
 	try {
-		return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")) ?? {};
+		const value = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+		if (typeof value !== "object" || value === null || Array.isArray(value))
+			throw new Error("it isn't a JSON object");
+		return value;
 	} catch (error) {
 		throw new Error(path + " can't be read: " + error.message);
 	}
+}
+
+/** The answers saved with /trust, by folder. One bad value spoils the file, as in the CLI. */
+function savedTrust() {
+	const saved = kept("trust.json");
+	for (const [folder, value] of Object.entries(saved)) {
+		if (value !== null && typeof value !== "boolean")
+			throw new Error(
+				join(agentDir, "trust.json") + " can't be read: the value for " + folder + " must be true, false or null",
+			);
+	}
+	return saved;
 }
 
 /** What makes the pi CLI ask before it trusts a folder (its trust-manager.ts). */
@@ -66,16 +81,17 @@ function isTrusted({ cwd }) {
 	// A chat that works in no folder has no folder's rules.
 	if (cwd === undefined) return false;
 	const folders = upFrom(real(cwd));
-	const saved = kept("trust.json");
+	const saved = savedTrust();
 	for (const folder of folders) {
 		if (typeof saved[folder] === "boolean") return saved[folder];
 	}
-	const own = real(join(homedir(), ".agents", "skills"));
+	// By its path, not where a link leads: a folder's link to these skills is still the folder's own.
+	const own = join(real(homedir()), ".agents", "skills");
 	const asks =
 		ASKED_FOR.some((name) => existsSync(join(folders[0], ".pi", name))) ||
 		folders.some((folder) => {
 			const skills = join(folder, ".agents", "skills");
-			return existsSync(skills) && real(skills) !== own;
+			return skills !== own && existsSync(skills);
 		});
 	return !asks || kept("settings.json").defaultProjectTrust === "always";
 }

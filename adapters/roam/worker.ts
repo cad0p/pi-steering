@@ -30,11 +30,18 @@ import {
 import {
 	HarnessPlugins,
 	SessionHarness,
+	SessionSettings,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { steeringPlugin } from "./plugin.ts";
 
 /** The gate process's file, next to plugin.json. */
 const GATE = pluginFile("gate.mjs");
+
+/** The machine Pi Roam runs on, by its id there. The rule files are read on it. */
+const THIS_MACHINE = "node:local";
+
+/** When a call is looked at again while Pi Roam, just started, can't say yet where its chat works. */
+const LATER_MS = 500;
 
 /** How long a call waits for its verdict: starting the engine, loading rules, running predicates. */
 const ANSWER_MS = 120_000;
@@ -70,7 +77,9 @@ function agentDir(): string {
 function hasRules(folder: string | undefined): boolean {
 	const places = [join(agentDir(), "steering")];
 	if (folder !== undefined) places.push(join(folder, ".pi", "steering"));
-	return places.some((place) => existsSync(place) || existsSync(place + ".ts"));
+	return places.some(
+		(place) => existsSync(join(place, "index.ts")) || existsSync(place + ".ts"),
+	);
 }
 
 /** What the agent reads when the gate itself gives no verdict. */
@@ -79,7 +88,7 @@ function refusal(why: string): string {
 		"pi-steering could not check this call against the steering rules, so it " +
 		"was refused and nothing ran: " +
 		why +
-		". The next call tries again. The tools that only read still work."
+		". The next call tries again. Reading and searching files still works."
 	);
 }
 
@@ -119,14 +128,14 @@ class Gate {
 			stdio: ["pipe", "pipe", "inherit"],
 		});
 		createInterface({ input: child.stdout }).on("line", (line) => {
-			let answer: { id: number; block?: string };
+			let answer: { id: number; block?: string } | null;
 			try {
 				answer = JSON.parse(line);
 			} catch {
 				// A rule's own program can print here; it is no verdict.
 				return;
 			}
-			this.waiting.get(answer.id)?.(answer.block);
+			if (answer !== null) this.waiting.get(answer.id)?.(answer.block);
 		});
 		// A write to a process that is gone: its end, below, answers the call.
 		child.stdin.on("error", () => {});
@@ -153,6 +162,7 @@ class Gate {
 export default defineFacet((host) => {
 	contribute(host, steeringPlugin.id("gate"), (self) => {
 		const harness = self.registry(SessionHarness);
+		const settings = self.registry(SessionSettings);
 		const gate = new Gate();
 		self.open(
 			async () => gate,
@@ -166,11 +176,14 @@ export default defineFacet((host) => {
 						beforeTool: async (call, api, context) => {
 							if (READS.has(call.name)) return undefined;
 							const open = harness.value;
-							if (open === undefined)
-								return { block: refusal("the chat's working folder is not known yet") };
+							// Not "no folder": the call waits, or a folder's rules would be skipped after a restart.
+							if (open === undefined || settings.value?.known !== true)
+								return { sleep: { until: api.now() + LATER_MS } };
 							const conversation = conversationKey(api.conversationId);
-							// None: the chat works in no folder, so only the person's own rules count.
-							const folder = (await open.location(conversation, context))?.folder;
+							const place = await open.location(conversation, context);
+							// Only the person's own rules count in a chat that works in no folder, or on another
+							// machine: the same path here is another folder.
+							const folder = place?.machine === THIS_MACHINE ? place.folder : undefined;
 							if (!hasRules(folder)) return undefined;
 							const block = await gate.ask(call, { conversationId: conversation, cwd: folder });
 							return block === undefined ? undefined : { block };

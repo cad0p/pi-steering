@@ -275,19 +275,21 @@ export function filterConfigToTarget(
  * any other. A project's typo costs only that rule: somebody else may
  * have written it, and the person's own rules go on.
  */
-function unknownWhereWarnings(
+function unknownWhereRules(
   config: SteeringConfig,
   path: string,
   layer: "project" | "global",
-): SteeringDiagnostic[] {
-  const out: SteeringDiagnostic[] = [];
-  const look = (rules: readonly Rule[] | undefined, from: string): void => {
+): MistypedRule[] {
+  const out: MistypedRule[] = [];
+  const look = (rules: readonly Rule[] | undefined, plugin?: Plugin): void => {
+    const from =
+      plugin === undefined ? "" : ` of plugin ${shown(() => plugin.name)}`;
     for (const rule of rules ?? []) {
       // A double comma leaves a hole; the filter skips it too.
       const where: unknown = rule?.where;
       const known = where === "laptop" || where === "slice" || where === "both";
       if (known || where === undefined || where === null) continue;
-      out.push({
+      const diagnostic: SteeringDiagnostic = {
         type: "warning",
         kind: "rule-where-unknown",
         path,
@@ -295,14 +297,108 @@ function unknownWhereWarnings(
           `rule ${shown(() => rule.name)}${from} is off on every machine: its \`where\` is ` +
           `${shown(() => where)}, not "laptop", "slice" or "both"`,
         ...(layer === "project" ? { escalates: false } : {}),
-      });
+      };
+      let name: unknown;
+      try {
+        name = rule.name;
+      } catch {
+        // Unreadable, so nothing else can name it either.
+      }
+      out.push({ name, plugin: plugin?.name, diagnostic });
     }
   };
-  look(config.rules, "");
-  for (const plugin of config.plugins ?? []) {
-    look(plugin?.rules, ` of plugin ${shown(() => plugin.name)}`);
-  }
+  look(config.rules);
+  for (const plugin of config.plugins ?? []) look(plugin?.rules, plugin);
   return out;
+}
+
+/** A rule that {@link unknownWhereRules} found, and what is said about it. */
+interface MistypedRule {
+  readonly name: unknown;
+  /** The plugin that ships it; undefined for a config's own rule. */
+  readonly plugin: string | undefined;
+  readonly diagnostic: SteeringDiagnostic;
+}
+
+/**
+ * Switch off what hangs on a mistyped rule, and say so in that rule's
+ * own warning, so that one typo is one fault:
+ *
+ *   - An exemption for it, in the config that has the typo, and in any
+ *     config when no other rule has that name. Left in, it would be an
+ *     `exemption-orphan`, or it would open the person's own rule of that
+ *     name, which the project meant to have its own version of.
+ *   - A project's copy of a plugin that would take the place of the
+ *     person's own copy, when theirs has the rule: else a typo in a
+ *     project switches off one of the person's own rules.
+ *
+ * `layers` are filtered already and are changed in place; `mistyped`
+ * has one list per layer.
+ */
+function dropWithMistyped(
+  layers: SteeringConfig[],
+  mistyped: readonly (readonly MistypedRule[])[],
+  projectLayers: number,
+): void {
+  const own = layers.slice(projectLayers).flatMap((l) => l.plugins ?? []);
+  for (let i = 0; i < projectLayers; i++) {
+    const layer = layers[i] as SteeringConfig;
+    const off = new Set<string>();
+    for (const { name, plugin, diagnostic } of mistyped[i] ?? []) {
+      const theirs = own.find((p) => p.name === plugin);
+      if (!theirs?.rules?.some((rule) => rule.name === name)) continue;
+      off.add(theirs.name);
+      diagnostic.message += "; your own copy of that plugin is used instead";
+    }
+    if (off.size === 0) continue;
+    const plugins = layer.plugins?.filter((p) => !off.has(p.name)) ?? [];
+    layers[i] = { ...layer, plugins };
+  }
+
+  const kept = layers.map(ruleNamesOf);
+  const keptAnywhere = new Set<unknown>(kept.flatMap((names) => [...names]));
+  for (const [i, layer] of layers.entries()) {
+    const off = new Map<unknown, SteeringDiagnostic>();
+    for (const [from, rules] of mistyped.entries()) {
+      for (const { name, diagnostic } of rules) {
+        const stays = from === i ? kept[i]?.has(name) : keptAnywhere.has(name);
+        if (name !== undefined && !stays) off.set(name, diagnostic);
+      }
+    }
+    if (off.size === 0) continue;
+    const said = new Set<SteeringDiagnostic>();
+    const without = (exemptions: readonly Exemption[]): Exemption[] =>
+      exemptions.filter((exemption) => {
+        const diagnostic = off.get(exemption?.rule);
+        if (diagnostic !== undefined) said.add(diagnostic);
+        return diagnostic === undefined;
+      });
+    layers[i] = {
+      ...layer,
+      ...(layer.exemptions && { exemptions: without(layer.exemptions) }),
+      ...(layer.plugins && {
+        plugins: layer.plugins.map((plugin) =>
+          plugin?.exemptions
+            ? { ...plugin, exemptions: without(plugin.exemptions) }
+            : plugin,
+        ),
+      }),
+    };
+    for (const diagnostic of said) {
+      const words = "; the exemption for it is off too";
+      if (!diagnostic.message.endsWith(words)) diagnostic.message += words;
+    }
+  }
+}
+
+/** The names of a config's rules, those of its plugins included. */
+function ruleNamesOf(config: SteeringConfig): Set<unknown> {
+  const plugins = config.plugins ?? [];
+  return new Set(
+    [config.rules, ...plugins.map((plugin) => plugin?.rules)].flatMap((rules) =>
+      (rules ?? []).map((rule) => rule?.name),
+    ),
+  );
 }
 
 /**
@@ -768,9 +864,12 @@ export async function loadConfigs(
 ): Promise<{
   layers: SteeringConfig[];
   diagnostics: SteeringDiagnostic[];
+  /** How many of `layers`, from the first, are the project's. */
+  projectLayers: number;
 }> {
   const layers: SteeringConfig[] = [];
   const diagnostics: SteeringDiagnostic[] = [];
+  const mistyped: MistypedRule[][] = [];
   const plan = resolveRuleLayers(
     {
       cwd,
@@ -815,20 +914,21 @@ export async function loadConfigs(
   } else {
     if (given !== undefined) {
       for (const config of given) {
-        diagnostics.push(
-          ...unknownWhereWarnings(
-            config,
-            join(cwd, ".pi", "steering"),
-            "project",
-          ),
+        const found = unknownWhereRules(
+          config,
+          join(cwd, ".pi", "steering"),
+          "project",
         );
+        diagnostics.push(...found.map((rule) => rule.diagnostic));
         layers.push(filterConfigToTarget(config, target, "both"));
+        mistyped.push(found);
       }
     } else if (!sameConfigFile(cwd, globalDir)) {
       await loadLayer(
         cwd,
         ".pi/steering",
         layers,
+        mistyped,
         diagnostics,
         target,
         "project",
@@ -836,7 +936,26 @@ export async function loadConfigs(
     }
     projectLayers = layers.length;
   }
-  await loadLayer(globalDir, "steering", layers, diagnostics, target, "global");
+  const projectDiagnostics = diagnostics.length;
+  await loadLayer(
+    globalDir,
+    "steering",
+    layers,
+    mistyped,
+    diagnostics,
+    target,
+    "global",
+  );
+  if (mistyped.some((rules) => rules.length > 0)) {
+    dropWithMistyped(layers, mistyped, projectLayers);
+  }
+  const strict = strictnessOf(layers, projectLayers);
+  if (strict.differ) {
+    for (const [i, d] of diagnostics.entries()) {
+      const strictHere = i < projectDiagnostics ? strict.project : strict.own;
+      if (d.type === "warning" && !strictHere) d.escalates = false;
+    }
+  }
   // Add-only: the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
@@ -852,7 +971,24 @@ export async function loadConfigs(
       );
     }
   }
-  return { layers, diagnostics };
+  return { layers, diagnostics, projectLayers };
+}
+
+/**
+ * Whether warnings stop the load: `own` for those about the person's own
+ * config, which only that config decides, and `project` for those about a
+ * project's, where the project's word counts first. `differ` is false
+ * when one answer does for both.
+ */
+export function strictnessOf(
+  layers: readonly SteeringConfig[],
+  projectLayers: number,
+): { own: boolean; project: boolean; differ: boolean } {
+  const own =
+    mergeBool(layers.slice(projectLayers), "failOnWarnings") !== false;
+  const project =
+    mergeBool(layers.slice(0, projectLayers), "failOnWarnings") ?? own;
+  return { own, project, differ: own !== project };
 }
 
 /** Whether the project layer and the global layer are one file on disk. */
@@ -882,6 +1018,7 @@ async function loadLayer(
   dir: string,
   slot: string,
   layers: SteeringConfig[],
+  mistyped: MistypedRule[][],
   diagnostics: SteeringDiagnostic[],
   target: RuleTarget,
   layer: "project" | "global",
@@ -912,9 +1049,11 @@ async function loadLayer(
     // not carry never exists for the merger, so it cannot shadow a kept
     // rule or raise a name collision (see filterConfigToTarget).
     const config = await importConfigFile(file);
-    diagnostics.push(...unknownWhereWarnings(config, file, layer));
+    const found = unknownWhereRules(config, file, layer);
+    diagnostics.push(...found.map((rule) => rule.diagnostic));
     const unmarked = layer === "project" ? "both" : "laptop";
     layers.push(filterConfigToTarget(config, target, unmarked));
+    mistyped.push(found);
   } catch (err) {
     // Use err.message to drop the `Error: ` class prefix; native
     // runtime errors (jiti syntax errors) may embed their path inside
@@ -1290,13 +1429,15 @@ export async function loadSteeringConfig(
   cwd: string,
   opts?: LoadConfigsOptions,
 ): Promise<{ config: SteeringConfig; diagnostics: SteeringDiagnostic[] }> {
-  const { layers, diagnostics: loaderDiagnostics } = await loadConfigs(
-    cwd,
-    opts,
-  );
+  const {
+    layers,
+    diagnostics: loaderDiagnostics,
+    projectLayers,
+  } = await loadConfigs(cwd, opts);
   const { merged, diagnostics: mergeAndResolveDiagnostics } = runMergerPipeline(
     layers,
     EVALUATOR_BUILTIN_TRACKERS,
+    projectLayers,
   );
   return {
     config: merged,

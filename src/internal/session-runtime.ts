@@ -46,6 +46,7 @@ import {
   buildConfig,
   type LoadConfigsOptions,
   loadConfigs,
+  strictnessOf,
 } from "../loader.ts";
 import {
   buildObserverDispatcher,
@@ -146,15 +147,53 @@ function detectExemptionOrphans(merged: SteeringConfig): SteeringDiagnostic[] {
  * same rule universe (defaults divergence handled explicitly). Its
  * severity split — plugin-shipped orphans error-class, config-written
  * orphans warning-class — applies identically on every surface.
+ *
+ * `projectLayers`: how many of `layers`, from the first, are a
+ * project's. When the project and the person disagree on
+ * `failOnWarnings`, each one's word counts for the warnings its own
+ * config gives when it is loaded alone. A warning only the two together
+ * give stops the load, whichever of them is strict: such a clash can cost
+ * the person a rule. The result says it in the usual two fields:
+ * `failOnWarnings: true`, and `escalates: false` on what is only printed.
  */
 export function runMergerPipeline(
   layers: readonly SteeringConfig[],
   builtinTrackers: readonly string[],
-): {
+  projectLayers = 0,
+): MergerResult {
+  const result = mergeAndResolve(layers, builtinTrackers);
+  const strict = strictnessOf(layers, projectLayers);
+  if (!strict.differ) return result;
+  result.merged.failOnWarnings = true;
+  const stops = (d: SteeringDiagnostic) =>
+    d.type === "warning" && d.escalates !== false;
+  if (!result.diagnostics.some(stops)) return result;
+  const messagesOf = (alone: readonly SteeringConfig[]) =>
+    new Set(
+      mergeAndResolve(alone, builtinTrackers).diagnostics.map((d) => d.message),
+    );
+  const own = messagesOf(layers.slice(projectLayers));
+  const project = messagesOf(layers.slice(0, projectLayers));
+  const printed = (message: string) =>
+    strict.own ? project.has(message) && !own.has(message) : own.has(message);
+  return {
+    ...result,
+    diagnostics: result.diagnostics.map((d) =>
+      stops(d) && printed(d.message) ? { ...d, escalates: false } : d,
+    ),
+  };
+}
+
+interface MergerResult {
   merged: SteeringConfig;
   resolved: ResolvedPluginState | null;
   diagnostics: SteeringDiagnostic[];
-} {
+}
+
+function mergeAndResolve(
+  layers: readonly SteeringConfig[],
+  builtinTrackers: readonly string[],
+): MergerResult {
   const { config: merged, diagnostics: mergeDiagnostics } = buildConfig(layers);
   const userConfigNameDiagnostics = validateUserConfigNames(layers);
   const exemptionOrphanDiagnostics = detectExemptionOrphans(merged);
@@ -257,8 +296,11 @@ export async function buildSessionRuntime(
 }> {
   const aggregated: SteeringDiagnostic[] = [];
 
-  const { layers: rawLayers, diagnostics: loaderDiagnostics } =
-    await loadConfigs(cwd, opts);
+  const {
+    layers: rawLayers,
+    diagnostics: loaderDiagnostics,
+    projectLayers,
+  } = await loadConfigs(cwd, opts);
   aggregated.push(...loaderDiagnostics);
 
   // Info-class breadcrumbs (e.g. `layer-project-untrusted` under the
@@ -275,7 +317,7 @@ export async function buildSessionRuntime(
     merged,
     resolved,
     diagnostics: mergeAndResolveDiagnostics,
-  } = runMergerPipeline(rawLayers, EVALUATOR_BUILTIN_TRACKERS);
+  } = runMergerPipeline(rawLayers, EVALUATOR_BUILTIN_TRACKERS, projectLayers);
   aggregated.push(...mergeAndResolveDiagnostics);
 
   const failOnWarnings = merged.failOnWarnings;

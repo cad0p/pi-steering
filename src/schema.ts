@@ -2612,8 +2612,10 @@ export interface SteeringConfig {
    * and a trusted project's: a `false` in either must not let a
    * session run without the other's rules.
    *
-   * Layer merge: inner (project) layer wins when specified, identical
-   * to the other inner-wins boolean fields (`defaultNoOverride`).
+   * Layer merge: a project's value counts for the warnings of the
+   * project's own config, the global one for the global config's, and
+   * for a project that says nothing. A warning that only the two
+   * together give escalates when either of them is strict.
    *
    * Prior art: Rollup's `failAfterWarnings`, Maven's `failOnWarning`.
    */
@@ -2887,8 +2889,9 @@ export type SteeringDiagnosticKind =
   | "invalid-descriptor"
   /**
    * A rule's `where` is none of `"laptop"`, `"slice"` and `"both"`.
-   * The rule is dropped on every machine, since it names none. In a
-   * project's config it has `escalates: false`: the other rules go on.
+   * The rule is dropped on every machine, since it names none, and an
+   * exemption for it with it. In a project's config it has
+   * `escalates: false`: the other rules go on.
    */
   | "rule-where-unknown";
 

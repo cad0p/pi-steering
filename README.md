@@ -1159,7 +1159,7 @@ This is the out-of-band trust boundary. Within the steering engine, the invarian
 
 ### Strict mode + load failures
 
-Strict mode = `failOnWarnings: true`, the default. Opt out per-config-layer with `failOnWarnings: false`.
+Strict mode = `failOnWarnings: true`, the default. Opt out with `failOnWarnings: false`. Your global file decides about its own warnings; a project's value counts only for the project's.
 
 If your steering config fails to load (a plugin throws during import, a syntax error in `index.ts`, `pnpm` fails to resolve a dependency, an invalid config the merger rejects), the failure surfaces at the **first `session_start`** of each session: the bridge catches it, writes the **full aggregated body** to `console.error`, and shows it as an in-chat error notification (toast).
 
@@ -1167,7 +1167,7 @@ If your steering config fails to load (a plugin throws during import, a syntax e
 
 Default behavior: any warning-class loader/merger diagnostic (within-layer rule/observer collision, predicate-key collision, a stray file, etc.) escalates to the same aggregate throw at session start. Error-class diagnostics (tracker-name collision, reserved-name violations, a config file that can't be imported, the global one or a trusted project's) ALWAYS throw. **The exception is cross-layer shadowing** — `plugin-name-collision`, `rule-shadowed`, `observer-shadowed` — which is warning-class with `escalates: false`: it prints on stderr, but never throws, because the merger has already resolved it (the project copy is the one that runs). The aggregated message lists every diagnostic with errors first, one bullet per issue. Non-diagnostic engine errors are rethrown and render as a regular `Extension "..." error:` line — they are never mislabeled as config issues.
 
-Opt out of warning-class escalation by setting `failOnWarnings: false` on any layer of your config:
+Opt out of warning-class escalation by setting `failOnWarnings: false`. In your global file it counts for every project that doesn't say otherwise. In a project's file it counts for warnings about that project's own rules: a project can neither stop the load over a warning in your global file, nor hush one. A clash between the two files stops the load as long as either of them is strict.
 
 ```ts
 import { defineConfig } from "@cad0p/pi-steering";

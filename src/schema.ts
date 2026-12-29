@@ -1238,7 +1238,7 @@ export interface BaseRule<
    * same name nor raise a collision diagnostic. One source of rules (the
    * signed config) then feeds both machines: the laptop keeps every rule
    * that is absent, `"laptop"` or `"both"`; a slice gets the `"both"`
-   * and `"slice"` ones and nothing else.
+   * and `"slice"` ones, and a project's unmarked ones.
    */
   where?: RuleWhere;
 

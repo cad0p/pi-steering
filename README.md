@@ -28,7 +28,7 @@ pi-roam plugin install npm:@cad0p/pi-steering
 
 Which rules count there, and what happens when they can't be read: [adapters/roam/README.md](adapters/roam/README.md).
 
-**bb:** on a piercloud, the rules run through the shared durable half. A plain bb cannot gate tool calls, because it has no hook before a tool call.
+**bb:** not supported.
 
 ### Install from a local clone
 

@@ -15,17 +15,20 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Word } from "@cad0p/pi-steering";
+import type { PredicateWord } from "@cad0p/pi-steering";
 import { testPredicate } from "@cad0p/pi-steering/testing";
 import { workItemFormat } from "./work-item-format.ts";
 
 /**
- * Tiny Word factory. Real Words carry `pos` / `end` / `parts` too, but
- * the predicate only ever reads `.value`; omitting the rest keeps the
- * test concise.
+ * Tiny Word factory. Real predicate words carry `parts` too, but the
+ * predicate only ever reads `.value`; omitting the optional `parts`
+ * keeps the test concise. Typed as `PredicateWord` — the shape
+ * predicates actually receive (`input.args`): `rawText` is the
+ * original source token (issue #51), identical to `value` for these
+ * static words.
  */
-function W(value: string): Word {
-  return { value, text: value, pos: 0, end: value.length } as Word;
+function W(value: string): PredicateWord {
+  return { value, text: value, rawText: value, pos: 0, end: value.length };
 }
 
 describe("workItemFormat", () => {
@@ -40,6 +43,9 @@ describe("workItemFormat", () => {
           basename: "git",
           args: [W("commit"), W("-m"), W("feat: [PROJ-42] subject")],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     assert.equal(fires, true);
@@ -56,6 +62,9 @@ describe("workItemFormat", () => {
           basename: "git",
           args: [W("commit"), W("-m"), W("feat: subject only")],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     assert.equal(fires, false);
@@ -72,6 +81,9 @@ describe("workItemFormat", () => {
           basename: "git",
           args: [W("commit"), W("--message"), W("[PROJ-1] fix")],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     assert.equal(fires, true);
@@ -96,6 +108,9 @@ describe("workItemFormat", () => {
             W("longer subject with spaces and [PROJ-7] mid-sentence"),
           ],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     assert.equal(fires, true);
@@ -115,6 +130,9 @@ describe("workItemFormat", () => {
           basename: "git",
           args: [W("commit")],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     // No `-m`, and `"git commit"` has no PROJ token — does not fire.
@@ -150,6 +168,9 @@ describe("workItemFormat", () => {
           command: 'git commit -m "[PROJ-1] x"',
           args: [W("commit"), W("-m"), W("[PROJ-1] x")],
         },
+        // Explicit-strict git facts (#110 binding symmetry:
+        // mocks throw like prod on omitted descriptors + named basename).
+        descriptors: { git: {} },
       },
     );
     assert.equal(fires, false);

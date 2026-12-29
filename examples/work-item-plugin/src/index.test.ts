@@ -13,6 +13,8 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { Observer } from "@cad0p/pi-steering";
+import gitPlugin from "@cad0p/pi-steering/plugins/git";
 import {
   createRecordingHost,
   expectAllows,
@@ -20,6 +22,7 @@ import {
   loadHarness,
   mockExtensionContext,
 } from "@cad0p/pi-steering/testing";
+import { featureBranchHost } from "./__test-helpers__.ts";
 import workItemPlugin, {
   DESCRIPTION_REVIEWED_EVENT,
   TEST_PASSED_EVENT,
@@ -44,11 +47,19 @@ describe("work-item-plugin (end-to-end)", () => {
       "npm-test-tracker",
       "retest-required-tracker",
     ]);
+
+    assert.ok(
+      workItemPlugin.trackerExtensions?.env?.["source-env"],
+      "env-loader extension registered onto the built-in env tracker",
+    );
   });
 
   it("blocks a commit without a work-item tag", async () => {
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      config: {
+        plugins: [workItemPlugin, gitPlugin],
+      },
+      host: featureBranchHost(),
     });
     await expectBlocks(
       harness,
@@ -59,7 +70,7 @@ describe("work-item-plugin (end-to-end)", () => {
 
   it("blocks git push when tests haven't passed this loop", async () => {
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      config: { plugins: [workItemPlugin, gitPlugin] },
     });
     await expectBlocks(
       harness,
@@ -72,10 +83,12 @@ describe("work-item-plugin (end-to-end)", () => {
     // This test is intentionally the FULL happy-path: block on
     // first commit (description-check fires), self-mark, then
     // allow the second commit that carries a [PROJ-N] tag.
-    const host = createRecordingHost();
+    const host = featureBranchHost();
     const ctx = mockExtensionContext("/tmp/test", host.entries);
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      config: {
+        plugins: [workItemPlugin, gitPlugin],
+      },
       host,
     });
 
@@ -118,7 +131,9 @@ describe("work-item-plugin (end-to-end)", () => {
     const host = createRecordingHost();
     const ctx = mockExtensionContext("/tmp/test", host.entries);
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      config: {
+        plugins: [workItemPlugin, gitPlugin],
+      },
       host,
     });
 
@@ -161,8 +176,75 @@ describe("work-item-plugin (end-to-end)", () => {
 
   it("does not fire on unrelated commands", async () => {
     const harness = loadHarness({
-      config: { plugins: [workItemPlugin] },
+      // The plugin's three rules route on `git`, and since #150 a rule
+      // may only route on a basename a plugin declares: the git plugin
+      // owns git's facts, so every consumer config lists it (the same
+      // pairing the rule tests use).
+      config: { plugins: [workItemPlugin, gitPlugin] },
     });
     await expectAllows(harness, { command: "ls -la" });
+  });
+
+  it("observer watch matching resolves trackerExtensions.env loader (issue #54 parity)", async () => {
+    // The plugin composes a `.envrc`-style env loader onto the shared
+    // `env` tracker. Both rule AND watch surfaces derive from the same
+    // `buildWalkRegistry(resolved)`, so the injected variable must be
+    // resolvable on the watch surface (this example locks the parity
+    // contract at the ecosystem level).
+    const host = createRecordingHost();
+    const ctx = mockExtensionContext("/tmp/test", host.entries);
+
+    const run = async (obs: Observer) => {
+      const h = loadHarness({
+        config: { plugins: [workItemPlugin, gitPlugin], observers: [obs] },
+        host,
+      });
+      await h.dispatch(
+        {
+          type: "tool_result",
+          toolCallId: "tc1",
+          toolName: "bash",
+          input: { command: 'source-env && echo "$WORK_ITEM_LOADED_VAR"' },
+          content: [],
+          details: { exitCode: 0 },
+        } as unknown as Parameters<typeof h.dispatch>[0],
+        ctx,
+        1,
+      );
+    };
+
+    let firedResolved = 0;
+    await run({
+      name: "env-loaded-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo env-loaded/ },
+      },
+      onResult: () => {
+        firedResolved++;
+      },
+    });
+    assert.equal(
+      firedResolved,
+      1,
+      "resolved-form watch fires via the env-loader extension",
+    );
+
+    // Control: the raw `\$VAR` form no longer fires — the watch walk
+    // resolves the injected variable, so the raw token is gone from the
+    // resolved ref text (and the outer command only carries the name
+    // behind a quote, breaking adjacency).
+    let firedRaw = 0;
+    await run({
+      name: "raw-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo \$WORK_ITEM_LOADED_VAR/ },
+      },
+      onResult: () => {
+        firedRaw++;
+      },
+    });
+    assert.equal(firedRaw, 0, "raw-form watch must not fire");
   });
 });

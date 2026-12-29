@@ -6,8 +6,11 @@
  *
  * Coverage axis:
  *   - `loadHarness`         — evaluator + dispatcher built from a
- *                              minimal config; includeDefaults on/off;
- *                              plugin merging; config.disabledRules; custom
+ *                              minimal config; explicit plugin
+ *                              declaration (the former defaults-
+ *                              injection harness flag is gone — issue
+ *                              #72); plugin
+ *                              merging; config.disabledRules; custom
  *                              host override.
  *   - `mockContext`         — default shape; per-option overrides; exec
  *                              stubbing + unstubbed reject; findEntries
@@ -26,14 +29,24 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { EnvState, Tracker } from "@cad0p/unbash-walker";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { EvaluatorHost } from "../evaluator.ts";
+import {
+  EVALUATOR_BUILTIN_TRACKERS,
+  type EvaluatorHost,
+} from "../evaluator.ts";
+import { BLOCK_REASON_PREAMBLE } from "../helpers/block-reason-preamble.ts";
+import { commandFromInput } from "../helpers/command.ts";
+import { buildWalkRegistry } from "../internal/walk-registry.ts";
+import { resolvePlugins } from "../plugin-merger.ts";
+import gitPlugin from "../plugins/git/index.ts";
 import type {
   Observer,
   ObserverContext,
   Plugin,
   PredicateContext,
   PredicateHandler,
+  PredicateWord,
   Rule,
 } from "../schema.ts";
 import {
@@ -71,13 +84,32 @@ function makeExtCtx(cwd = "/repo"): ExtensionContext {
   } as ExtensionContext;
 }
 
+/**
+ * Explicit-strict descriptors for the synthetic binaries these suites
+ * drive (issue #107: absent descriptors are loud). Suites exercising
+ * harness mechanics — not argv arity — pin this so their verdicts come
+ * from their own feature. Suites WITH owning plugins (gitPlugin,
+ * petting-zoo, …) must NOT also take it (descriptor-collision).
+ */
+const TEST_STRICT_FACTS = {
+  name: "test-explicit-strict",
+  cliDescriptors: {
+    x: {},
+    y: {},
+    z: {},
+    anything: {},
+    git: {},
+    npm: {},
+  },
+};
+
 // ---------------------------------------------------------------------------
 // loadHarness
 // ---------------------------------------------------------------------------
 
 describe("loadHarness", () => {
   it("builds evaluator + dispatcher from a minimal (empty) config", async () => {
-    const h = loadHarness({ config: {} });
+    const h = loadHarness({ allowInvalidConfig: true, config: {} });
     // evaluator fires: allow (no rules → undefined).
     const res = await h.evaluate(
       {
@@ -109,8 +141,14 @@ describe("loadHarness", () => {
     assert.deepEqual(h.resolved.observers, []);
   });
 
-  it("includeDefaults: true injects DEFAULT_RULES (no-force-push fires)", async () => {
-    const h = loadHarness({ config: {}, includeDefaults: true });
+  it("declared git plugin's no-force-push fires (explicit plugin construction)", async () => {
+    // The former defaults-injection harness flag is gone (#72):
+    // harness callers construct configs explicitly, declaring each
+    // shipping plugin they want active.
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [gitPlugin] },
+    });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -125,8 +163,8 @@ describe("loadHarness", () => {
     assert.match(res.reason ?? "", /\[steering:no-force-push@[^\]]+\]/);
   });
 
-  it("includeDefaults: false (default) does NOT inject defaults", async () => {
-    const h = loadHarness({ config: {} });
+  it("empty config stays rule-free (nothing is injected)", async () => {
+    const h = loadHarness({ allowInvalidConfig: true, config: {} });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -145,12 +183,12 @@ describe("loadHarness", () => {
     const rule: Rule = {
       name: "no-cowsay",
       tool: "bash",
-      field: "command",
-      pattern: "^cowsay\\b",
+      command: "cowsay",
       reason: "no cows",
     };
     const plugin: Plugin = {
       name: "petting-zoo",
+      cliDescriptors: { cowsay: {} },
       predicates: {
         // Loose predicate: always-true; here to verify the merger
         // registered it so `when` can reference it by name.
@@ -158,7 +196,10 @@ describe("loadHarness", () => {
       },
       rules: [rule],
     };
-    const h = loadHarness({ config: { plugins: [plugin] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     assert.ok(h.resolved.predicates["always"] !== undefined);
     assert.equal(h.resolved.rules.length, 1);
     assert.equal(h.resolved.rules[0]!.name, "no-cowsay");
@@ -178,8 +219,8 @@ describe("loadHarness", () => {
 
   it("applies config.disabledRules to named rules", async () => {
     const h = loadHarness({
-      config: { disabledRules: ["no-force-push"] },
-      includeDefaults: true,
+      allowInvalidConfig: true,
+      config: { plugins: [gitPlugin], disabledRules: ["no-force-push"] },
     });
     // Rule was filtered out → force-push no longer blocks.
     const res = await h.evaluate(
@@ -195,6 +236,44 @@ describe("loadHarness", () => {
     assert.equal(res, undefined);
   });
 
+  it("inline rule vs declared plugin's same-named rule: warning + user copy wins (#72 precedence delta)", async () => {
+    // End-to-end twin of the resolvePlugins unit test: an inline rule
+    // sharing `no-force-push` with the declared git plugin collides
+    // loudly (warning-class rule-collision) and the inline copy — the
+    // first-registered rule in the evaluator's [...userRules,
+    // ...pluginRules] order — owns the block reason.
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: {
+        plugins: [gitPlugin],
+        rules: [
+          {
+            name: "no-force-push",
+            tool: "bash",
+            command: "git",
+            reason: "user copy",
+          },
+        ],
+      },
+    });
+    const collision = h.diagnostics.find((d) => d.kind === "rule-collision");
+    assert.ok(collision, "expected a rule-collision warning");
+    assert.equal(collision.type, "warning");
+    const res = await h.evaluate(
+      {
+        type: "tool_call",
+        toolCallId: "t",
+        toolName: "bash",
+        input: { command: "git push --force origin main" },
+      },
+      makeExtCtx(),
+      0,
+    );
+    assert.ok(res && res.block === true);
+    assert.match(res.reason ?? "", /\[steering:no-force-push@user\]/);
+    assert.doesNotMatch(res.reason ?? "", /@git\]/);
+  });
+
   it("respects a custom host option", async () => {
     let execCalls = 0;
     const host: EvaluatorHost = {
@@ -208,8 +287,7 @@ describe("loadHarness", () => {
     const rule: Rule = {
       name: "uses-exec",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\b",
+      command: "git",
       reason: "calls exec",
       when: {
         condition: async (ctx) => {
@@ -218,7 +296,11 @@ describe("loadHarness", () => {
         },
       },
     };
-    const h = loadHarness({ config: { rules: [rule] }, host });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
+      host,
+    });
     const res = await h.evaluate(
       {
         type: "tool_call",
@@ -253,8 +335,7 @@ describe("loadHarness", () => {
     const rule: Rule = {
       name: "uses-exec",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\b",
+      command: "git",
       reason: "calls exec",
       when: {
         condition: async (ctx) => {
@@ -263,7 +344,10 @@ describe("loadHarness", () => {
         },
       },
     };
-    const h = loadHarness({ config: { rules: [rule] } });
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
+    });
     const warnings: string[] = [];
     const originalWarn = console.warn;
     console.warn = (...args: unknown[]) => {
@@ -300,20 +384,20 @@ describe("loadHarness", () => {
 
   it("exposes harness.config reflecting the effective (disable-filtered) state (T3)", () => {
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
+        plugins: [TEST_STRICT_FACTS],
         rules: [
           {
             name: "keep-me",
             tool: "bash",
-            field: "command",
-            pattern: /^keep/,
+            command: "x",
             reason: "keep",
           },
           {
             name: "drop-me",
             tool: "bash",
-            field: "command",
-            pattern: /^drop/,
+            command: "y",
             reason: "drop",
           },
         ],
@@ -333,20 +417,25 @@ describe("loadHarness", () => {
     const pluginRule = {
       name: "plugin-rule",
       tool: "bash" as const,
-      field: "command" as const,
-      pattern: /^keep/,
+      command: "x" as const,
       reason: "plugin",
     };
     const droppedPluginRule = {
       name: "dropped-plugin-rule",
       tool: "bash" as const,
-      field: "command" as const,
-      pattern: /^drop/,
+      command: "y" as const,
       reason: "drop",
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
-        plugins: [{ name: "demo", rules: [pluginRule, droppedPluginRule] }],
+        plugins: [
+          {
+            name: "demo",
+            cliDescriptors: { x: {}, y: {} },
+            rules: [pluginRule, droppedPluginRule],
+          },
+        ],
         disabledRules: ["dropped-plugin-rule"],
       },
     });
@@ -365,11 +454,13 @@ describe("loadHarness", () => {
     const rule = {
       name: "clean",
       tool: "bash" as const,
-      field: "command" as const,
-      pattern: /^never$/,
+      command: "x" as const,
       reason: "clean",
     };
-    const harness = loadHarness({ config: { rules: [rule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [rule] },
+    });
     assert.deepEqual(harness.diagnostics, []);
   });
 
@@ -382,7 +473,10 @@ describe("loadHarness", () => {
       // block-reason tag (S3 boundary).
       name: "bad name",
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     const hit = harness.diagnostics.find((d) => d.kind === "invalid-name");
     assert.ok(
       hit,
@@ -392,13 +486,60 @@ describe("loadHarness", () => {
     assert.match(hit.message, /^plugin name "bad name".*disallowed/);
   });
 
-  it("returns a no-op harness on a plugin-merger-side error-class diagnostic (reserved-tracker-name)", () => {
-    // Symmetric short-circuit: any error-class diagnostic — from the
-    // loader, the cross-config merge, OR the plugin merger — produces
-    // a no-op harness so plugin-author tests see uniform behavior
-    // regardless of which surface flagged the problem. Before the
-    // short-circuit moved to AFTER `resolvePlugins`, plugin-merger
-    // errors flowed through to a partially-built harness.
+  it("throws on a plugin-shipped orphan exemption (error-class), and no-ops only on request", () => {
+    // Severity split at harness level: a plugin explicitly shipping a
+    // carve-out targeting a rule missing from the merged universe is
+    // error-class. Since 2026-12-15 the harness THROWS on it — the
+    // production contract — instead of handing back a no-op evaluator
+    // that allowed every tool call and read as "the rules did not fire".
+    const plugin: Plugin = {
+      name: "napkin",
+      exemptions: [{ rule: "no-such-rule", when: { cwd: "/vault/" } }],
+    };
+    assert.throws(
+      () => loadHarness({ config: { plugins: [plugin] } }),
+      /exemption for rule "no-such-rule"/,
+      "an error-class diagnostic must throw out of loadHarness",
+    );
+    const harness = loadHarness({
+      config: { plugins: [plugin] },
+      allowInvalidConfig: true,
+    });
+    const hit = harness.diagnostics.find((d) => d.kind === "exemption-orphan");
+    assert.ok(
+      hit,
+      `expected an exemption-orphan diagnostic; got: ${JSON.stringify(harness.diagnostics)}`,
+    );
+    assert.equal(hit.type, "error");
+    assert.match(hit.message, /\(plugin "napkin"\)/);
+    // No-op short-circuit: nothing resolves, nothing fires.
+    assert.equal(harness.resolved.rules.length, 0);
+  });
+
+  it("surfaces a config-written orphan exemption as warning-class (fail-soft)", () => {
+    // Config-written orphans keep the fail-soft path: warning-class
+    // diagnostic in `harness.diagnostics`, harness still builds
+    // (warning-class alone never short-circuits).
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: {
+        exemptions: [{ rule: "no-such-rule", when: { cwd: "/vault/" } }],
+      },
+    });
+    const hit = harness.diagnostics.find((d) => d.kind === "exemption-orphan");
+    assert.ok(
+      hit,
+      `expected an exemption-orphan diagnostic; got: ${JSON.stringify(harness.diagnostics)}`,
+    );
+    assert.equal(hit.type, "warning");
+    assert.match(hit.message, /\(config\)/);
+  });
+
+  it("throws on a plugin-merger-side error-class diagnostic (reserved-tracker-name)", () => {
+    // Same contract on every surface: an error-class diagnostic from the
+    // loader, the cross-config merge OR the plugin merger throws, with
+    // production's aggregated body. `allowInvalidConfig: true` keeps the
+    // no-op pair available for tests that are about this path.
     const t = {
       initial: "?" as const,
       unknown: "unknown" as const,
@@ -412,13 +553,20 @@ describe("loadHarness", () => {
         {
           name: "would-block",
           tool: "bash" as const,
-          field: "command" as const,
-          pattern: /^.*$/,
+          command: "never" as const,
           reason: "never",
         },
       ],
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    assert.throws(
+      () => loadHarness({ config: { plugins: [plugin] } }),
+      /tracker name "events" is reserved/,
+      "an error-class diagnostic must throw production's aggregated body",
+    );
+    const harness = loadHarness({
+      config: { plugins: [plugin] },
+      allowInvalidConfig: true,
+    });
     // Diagnostic surfaced.
     const hit = harness.diagnostics.find(
       (d) => d.kind === "reserved-tracker-name",
@@ -463,7 +611,10 @@ describe("loadHarness", () => {
       // synthesis; plugins must not register a tracker under that name.
       trackers: { events: t as never },
     };
-    const harness = loadHarness({ config: { plugins: [plugin] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin] },
+    });
     const hit = harness.diagnostics.find(
       (d) => d.kind === "reserved-tracker-name",
     );
@@ -484,6 +635,7 @@ describe("loadHarness", () => {
       predicates: { branch: () => false },
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: { plugins: [plugin1, plugin2] },
     });
     const hit = harness.diagnostics.find(
@@ -513,6 +665,7 @@ describe("loadHarness", () => {
       subshellSemantics: "isolated" as const,
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [
           { name: "pa", trackers: { branch: t as never } },
@@ -542,13 +695,13 @@ describe("loadHarness", () => {
     // `buildEvaluator`, contradicting the documented "does NOT throw
     // on error-class diagnostics" contract.
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         rules: [
           {
             name: "phony] BAD",
             tool: "bash" as const,
-            field: "command" as const,
-            pattern: /^never$/,
+            command: "never" as const,
             reason: "r",
           },
         ],
@@ -571,6 +724,7 @@ describe("loadHarness", () => {
     // Same shape as the rule-name case but for observers — confirms
     // the validation covers both surfaces of `validateUserConfigNames`.
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         observers: [
           {
@@ -603,6 +757,7 @@ describe("loadHarness", () => {
       subshellSemantics: "isolated" as const,
     };
     const harness = loadHarness({
+      allowInvalidConfig: true,
       config: {
         plugins: [
           { name: "pa", trackers: { branch: t as never } },
@@ -612,8 +767,7 @@ describe("loadHarness", () => {
           {
             name: "phony] BAD",
             tool: "bash" as const,
-            field: "command" as const,
-            pattern: /^never$/,
+            command: "never" as const,
             reason: "r",
           },
         ],
@@ -690,6 +844,59 @@ describe("mockContext", () => {
     assert.deepEqual(w.input, { tool: "write", path: "", content: "" });
     const e = mockContext({ tool: "edit" });
     assert.deepEqual(e.input, { tool: "edit", path: "", edits: [] });
+  });
+
+  it("exposes a working command view bound to the input args (#101)", () => {
+    const arg = (value: string): PredicateWord =>
+      ({
+        value,
+        text: value,
+        rawText: value,
+        pos: 0,
+        end: value.length,
+      }) as PredicateWord;
+    const ctx = mockContext({
+      input: {
+        tool: "bash",
+        command: "git commit -m a -m b",
+        basename: "testcli",
+        args: [arg("-m"), arg("a"), arg("-m"), arg("b")],
+      },
+      // Strict-always arity: the facade consumes `-m` only via the
+      // descriptor binding (same channel the engine uses per ref).
+      descriptors: {
+        testcli: { flags: { m: { aliases: ["-m"], takesValue: true } } },
+      },
+    });
+    assert.deepEqual(
+      ctx.command.getAllFlagValues({ aliases: ["-m"], takesValue: true }),
+      ["a", "b"],
+    );
+    assert.equal(
+      ctx.command.getFlagValue({ aliases: ["-m"], takesValue: true }),
+      "b",
+    );
+    assert.equal(
+      ctx.command.hasFlag({ aliases: ["-m"], takesValue: false }),
+      true,
+    );
+  });
+
+  it("default input drives an empty command view (no throw)", () => {
+    const ctx = mockContext();
+    assert.equal(
+      ctx.command.hasFlag({ aliases: ["--help"], takesValue: false }),
+      false,
+    );
+    assert.equal(
+      ctx.command.getFlagValue({ aliases: ["--help"], takesValue: false }),
+      null,
+    );
+    assert.deepEqual(
+      ctx.command.getAllFlagValues({ aliases: ["--help"], takesValue: false }),
+      [],
+    );
+    assert.equal(ctx.command.isInfoOnly(), false);
   });
 
   it("stubs exec: passes through cmd/args/opts", async () => {
@@ -798,7 +1005,7 @@ describe("mockContext", () => {
   });
 
   // ---- toolCallEvents: walkerState.events surface for tool_call-
-  // ---- scope `when.happened` and plugin predicates over synthesized entries
+  // ---- scope `when.missing` and plugin predicates over synthesized entries
 
   it("toolCallEvents default: walkerState has no `events` key when the option is omitted", () => {
     // Matches the production shape for non-bash candidates or configs
@@ -813,7 +1020,7 @@ describe("mockContext", () => {
   });
 
   it("toolCallEvents threads through to ctx.walkerState.events", () => {
-    // Surface-level: plugin authors drive `when.happened` with `in: "tool_call"`
+    // Surface-level: plugin authors drive `when.missing` with `in: "tool_call"`
     // in isolation by passing `toolCallEvents`. The option merges
     // into walkerState under the reserved `events` key, same shape
     // the walker-level synthesis pass produces in production.
@@ -944,6 +1151,104 @@ describe("mockContext", () => {
 });
 
 // ---------------------------------------------------------------------------
+// ctx.command harness integration (#101)
+// ---------------------------------------------------------------------------
+
+describe("ctx.command harness integration", () => {
+  it("condition on getAllFlagValues fires on repeated -m (git-faithful read)", async () => {
+    const rule: Rule = {
+      name: "two-messages",
+      tool: "bash",
+      command: "git",
+      reason: "two -m values",
+      when: {
+        condition: (ctx) =>
+          ctx.command.getAllFlagValues([{ aliases: ["-m"], takesValue: true }])
+            .length === 2,
+      },
+    };
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: {
+        // Synthetic plugin-registered `-m` fact (issue #107
+        // strict-always: the facade consumes only via descriptors).
+        plugins: [
+          {
+            name: "test-facts",
+            cliDescriptors: {
+              git: { flags: { m: { aliases: ["-m"], takesValue: true } } },
+            },
+          },
+        ],
+        rules: [rule],
+      },
+    });
+    const hit = await h.evaluate(
+      {
+        type: "tool_call",
+        toolCallId: "t",
+        toolName: "bash",
+        input: { command: "git commit -m a -m b" },
+      },
+      makeExtCtx(),
+      0,
+    );
+    assert.ok(hit && hit.block === true);
+    const miss = await h.evaluate(
+      {
+        type: "tool_call",
+        toolCallId: "t",
+        toolName: "bash",
+        input: { command: "git commit -m a" },
+      },
+      makeExtCtx(),
+      0,
+    );
+    assert.equal(miss, undefined);
+  });
+
+  it("write-tool rule sees the empty facade (no throw)", async () => {
+    let sawEmpty = false;
+    const rule: Rule = {
+      name: "write-sees-empty-command",
+      tool: "write",
+      field: "path",
+      pattern: ".*",
+      reason: "probe",
+      when: {
+        condition: (ctx) => {
+          sawEmpty =
+            ctx.command.getAllFlagValues([
+              { aliases: ["-m"], takesValue: true },
+            ]).length === 0 &&
+            ctx.command.getFlagValue({ aliases: ["-m"], takesValue: true }) ===
+              null &&
+            ctx.command.hasFlag({ aliases: ["-m"], takesValue: false }) ===
+              false;
+          return true;
+        },
+      },
+    };
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [rule] },
+    });
+    const res = await h.evaluate(
+      {
+        type: "tool_call",
+        toolCallId: "t",
+        toolName: "write",
+        input: { path: "/x.ts", content: "hi" },
+      },
+      makeExtCtx(),
+      0,
+    );
+    assert.ok(res && res.block === true);
+    assert.equal(sawEmpty, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // mockObserverContext
 // ---------------------------------------------------------------------------
 
@@ -1034,8 +1339,10 @@ describe("getAppendedEntries", () => {
       cwd: "/",
       tool: "bash",
       input: { tool: "bash", command: "" },
+      command: commandFromInput({ tool: "bash", command: "" }),
       agentLoopIndex: 0,
       exec: () => Promise.resolve({ stdout: "", stderr: "", exitCode: 0 }),
+      readFile: async () => null,
       appendEntry: () => {},
       findEntries: () => [],
     };
@@ -1240,21 +1547,26 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   const blockAllRule: Rule = {
     name: "block-all",
     tool: "bash",
-    field: "command",
-    pattern: /.*/,
+    command: ["x", "y", "z", "anything", "git", "npm"],
     reason: "test block",
     noOverride: true,
   };
 
   it("expectBlocks returns result on block", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     const result = await expectBlocks(harness, { command: "anything" });
     assert.ok(result);
     assert.equal(result.block, true);
   });
 
   it("expectBlocks throws AssertionError on allow", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     await assert.rejects(
       () => expectBlocks(harness, { command: "anything" }),
       /expected block, got allow/,
@@ -1262,7 +1574,10 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   });
 
   it("expectBlocks { rule } asserts rule name match", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     await expectBlocks(harness, { command: "x" }, { rule: "block-all" });
     await assert.rejects(
       () => expectBlocks(harness, { command: "x" }, { rule: "other-rule" }),
@@ -1270,8 +1585,39 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
     );
   });
 
+  it("expectBlocks { rule } resolves through the reason preamble (N4)", async () => {
+    // The rule-fired block reason now carries the engine preamble;
+    // `extractRuleName` must strip it before matching the tag, and
+    // `expected.reason` matching must run against the stripped
+    // (rule-authored) portion — both the string-equality branch
+    // (below) and the RegExp branch (a `^`-anchored pattern that
+    // would fail against the raw preamble-prefixed reason).
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
+    const result = await expectBlocks(
+      harness,
+      { command: "x" },
+      { rule: "block-all", reason: "[steering:block-all@user] test block" },
+    );
+    assert.ok(
+      result.reason?.startsWith(
+        `${BLOCK_REASON_PREAMBLE}\n\n[steering:block-all@user]`,
+      ),
+    );
+    await expectBlocks(
+      harness,
+      { command: "x" },
+      { rule: "block-all", reason: /^\[steering:block-all@user\] test block/ },
+    );
+  });
+
   it("expectBlocks { reason: RegExp } asserts reason match", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     await expectBlocks(harness, { command: "x" }, { reason: /test block/ });
     await assert.rejects(
       () => expectBlocks(harness, { command: "x" }, { reason: /wrong reason/ }),
@@ -1280,12 +1626,18 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   });
 
   it("expectAllows succeeds on no block", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     await expectAllows(harness, { command: "anything" });
   });
 
   it("expectAllows throws on block", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     await assert.rejects(
       () => expectAllows(harness, { command: "x" }),
       /expected allow, got block/,
@@ -1293,7 +1645,10 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
   });
 
   it("expectRuleFires delegates to expectBlocks { rule }", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     await expectRuleFires(harness, { command: "x" }, "block-all");
     await assert.rejects(
       () => expectRuleFires(harness, { command: "x" }, "nope"),
@@ -1310,7 +1665,10 @@ describe("expectBlocks / expectAllows / expectRuleFires", () => {
       reason: "no",
       noOverride: true,
     };
-    const harness = loadHarness({ config: { rules: [writeBlock] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [writeBlock] },
+    });
     await expectBlocks(harness, {
       write: { path: "f.txt", content: "forbidden content" },
     });
@@ -1324,14 +1682,16 @@ describe("runMatrix / formatMatrix", () => {
   const blockAllRule: Rule = {
     name: "block-all",
     tool: "bash",
-    field: "command",
-    pattern: /.*/,
+    command: ["x", "y", "z", "anything", "git", "npm"],
     reason: "test block",
     noOverride: true,
   };
 
   it("tallies pass / fail counts", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     const result = await runMatrix(harness, [
       { name: "a", event: { command: "x" }, expect: "block" },
       {
@@ -1357,20 +1717,21 @@ describe("runMatrix / formatMatrix", () => {
     const r1: Rule = {
       name: "rule-one",
       tool: "bash",
-      field: "command",
-      pattern: /^x/,
+      command: "x",
       reason: "r1",
       noOverride: true,
     };
     const r2: Rule = {
       name: "rule-two",
       tool: "bash",
-      field: "command",
-      pattern: /^y/,
+      command: "y",
       reason: "r2",
       noOverride: true,
     };
-    const harness = loadHarness({ config: { rules: [r1, r2] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [r1, r2] },
+    });
     const result = await runMatrix(harness, [
       {
         name: "wrong-rule",
@@ -1387,7 +1748,10 @@ describe("runMatrix / formatMatrix", () => {
   });
 
   it("never throws — failures appear in the result", async () => {
-    const harness = loadHarness({ config: { rules: [] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { rules: [] },
+    });
     // All cases will fail.
     const result = await runMatrix(harness, [
       { name: "f1", event: { command: "x" }, expect: "block" },
@@ -1398,7 +1762,10 @@ describe("runMatrix / formatMatrix", () => {
   });
 
   it("formatMatrix renders a readable report", async () => {
-    const harness = loadHarness({ config: { rules: [blockAllRule] } });
+    const harness = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [TEST_STRICT_FACTS], rules: [blockAllRule] },
+    });
     const result = await runMatrix(harness, [
       { name: "case-a", event: { command: "x" }, expect: "block" },
       { name: "case-b", event: { command: "y" }, expect: "allow" },
@@ -1551,14 +1918,13 @@ describe("mockExtensionContext", () => {
     const rule: Rule = {
       name: "needs-mark",
       tool: "bash",
-      field: "command",
-      pattern: /^git pu/,
+      command: "git",
       reason: "needs mark",
       noOverride: true,
       when: {
-        // Default `when.happened` semantic: fires when the type has
+        // Default `when.missing` semantic: fires when the type has
         // NOT been written in the scope (ADR §5).
-        happened: { event: "test-passed", in: "agent_loop" },
+        missing: { event: "test-passed", in: "agent_loop" },
       },
     };
     const observer: Observer = {
@@ -1572,7 +1938,12 @@ describe("mockExtensionContext", () => {
     const host = createRecordingHost();
     const ctx = mockExtensionContext("/repo", host.entries);
     const harness = loadHarness({
-      config: { rules: [rule], observers: [observer] },
+      allowInvalidConfig: true,
+      config: {
+        plugins: [TEST_STRICT_FACTS],
+        rules: [rule],
+        observers: [observer],
+      },
       host,
     });
 
@@ -1692,5 +2063,200 @@ describe("priorEntry", () => {
     const hits = ctx.findEntries<{ _agentLoopIndex: number }>("ws-sync-done");
     assert.equal(hits.length, 1);
     assert.equal(hits[0]?.data._agentLoopIndex, 5);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #54 — harness parity for plugin env trackers
+// ---------------------------------------------------------------------------
+//
+// testObserver gains a `walkRegistry` option so plugin authors can pin
+// the resolved-form watches production dispatch uses. loadHarness's
+// dispatch is production-parity by construction (it shares the real
+// builder), so plugin env trackers resolve there without any harness
+// option.
+
+describe("issue #54: harness parity for plugin env trackers", () => {
+  const PROBE = "PI_STEERING_PARITY_PROBE_FOO" as const;
+
+  function pluginEnvTracker(): Tracker<EnvState> {
+    return {
+      initial: new Map([[PROBE, "plugin-only"]]),
+      unknown: new Map(),
+      modifiers: {},
+      subshellSemantics: "isolated",
+    };
+  }
+
+  const resolved = resolvePlugins(
+    [{ name: "env-owner", trackers: { env: pluginEnvTracker() } }],
+    {},
+    EVALUATOR_BUILTIN_TRACKERS,
+  );
+
+  it("testObserver walkRegistry option: resolved-form watch fires, raw ref-text form does NOT", async () => {
+    const event = {
+      toolName: "bash",
+      input: { command: `echo "$PI_STEERING_PARITY_PROBE_FOO"` },
+      output: {},
+      exitCode: 0,
+    };
+    const resolvedObs: Observer = {
+      name: "resolved-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo plugin-only/ },
+      },
+      onResult: () => {},
+    };
+    const rawObs: Observer = {
+      name: "raw-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo \$PI_STEERING_PARITY_PROBE_FOO/ },
+      },
+      onResult: () => {},
+    };
+
+    const viaOption = await testObserver(resolvedObs, event, {
+      walkRegistry: buildWalkRegistry(resolved),
+    });
+    assert.equal(
+      viaOption.watchMatched,
+      true,
+      "resolved-form watch fires when the plugin walk registry is supplied",
+    );
+
+    const rawViaOption = await testObserver(rawObs, event, {
+      walkRegistry: buildWalkRegistry(resolved),
+    });
+    assert.equal(
+      rawViaOption.watchMatched,
+      false,
+      "raw ref-text form does NOT fire — fail-open direction pinned at the harness level",
+    );
+  });
+
+  it("testObserver default (no option) keeps builtin-only resolution (blind spot documented)", async () => {
+    // Without the option, the lightweight path cannot resolve the
+    // plugin's env — the resolved-form watch misses. This is the
+    // verification-tool blind spot the walkRegistry option closes;
+    // the default stays backward-compatible.
+    const resolvedObs: Observer = {
+      name: "resolved-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo plugin-only/ },
+      },
+      onResult: () => {},
+    };
+    const res = await testObserver(resolvedObs, {
+      toolName: "bash",
+      input: { command: `echo "$PI_STEERING_PARITY_PROBE_FOO"` },
+      output: {},
+      exitCode: 0,
+    });
+    assert.equal(
+      res.watchMatched,
+      false,
+      "default walk (builtin env only) cannot match the plugin-resolved form",
+    );
+  });
+
+  it("loadHarness dispatch resolves plugin env trackers (production-parity by construction)", async () => {
+    const plugin: Plugin = {
+      name: "env-owner",
+      trackers: { env: pluginEnvTracker() },
+    };
+    let fired = 0;
+    const obs: Observer = {
+      name: "resolved-watcher",
+      watch: {
+        toolName: "bash",
+        inputMatches: { command: /echo plugin-only/ },
+      },
+      onResult: () => {
+        fired++;
+      },
+    };
+    const h = loadHarness({
+      allowInvalidConfig: true,
+      config: { plugins: [plugin], observers: [obs] },
+    });
+    await h.dispatch(
+      {
+        type: "tool_result",
+        toolCallId: "t",
+        toolName: "bash",
+        input: { command: `echo "$PI_STEERING_PARITY_PROBE_FOO"` },
+        content: [{ type: "text", text: "" }],
+        isError: false,
+        details: { exitCode: 0 },
+      } as unknown as Parameters<typeof h.dispatch>[0],
+      makeExtCtx("/repo"),
+      0,
+    );
+    assert.equal(
+      fired,
+      1,
+      "loadHarness dispatch threads the plugin-composed registry — resolved watch fires",
+    );
+  });
+});
+
+describe("mockContext binding symmetry (issue #110)", () => {
+  it("with descriptors → derived arity (glued gh -Rfoo TRUE through the mock facade)", async () => {
+    const { mockContext } = await import("./index.ts");
+    const W = (value: string) => ({
+      value,
+      text: value,
+      pos: 0,
+      end: value.length,
+    });
+    const ctx = mockContext({
+      input: {
+        tool: "bash",
+        command: "gh -Rfoo pr list",
+        basename: "gh",
+        args: [W("-Rfoo")],
+      } as never,
+      descriptors: {
+        gh: {
+          flags: { repo: { aliases: ["-R", "--repo"], takesValue: true } },
+        },
+      },
+    });
+    assert.equal(
+      ctx.command.hasFlag({ aliases: ["-R"], takesValue: true }),
+      true,
+    );
+  });
+
+  it("omitted descriptors + defined basename → THROWS MissingDescriptorError (matches engine)", async () => {
+    const { mockContext } = await import("./index.ts");
+    const { MissingDescriptorError } = await import("../arity.ts");
+    assert.throws(
+      () =>
+        mockContext({
+          input: {
+            tool: "bash",
+            command: "gh pr list",
+            basename: "gh",
+            args: [],
+          } as never,
+        }),
+      MissingDescriptorError,
+    );
+  });
+
+  it("nameless → silent strict (never throws)", async () => {
+    const { mockContext } = await import("./index.ts");
+    const ctx = mockContext({
+      input: { tool: "bash", command: "VAR=x" } as never,
+    });
+    assert.equal(
+      ctx.command.hasFlag({ aliases: ["-R"], takesValue: true }),
+      false,
+    );
   });
 });

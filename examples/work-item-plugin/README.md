@@ -37,9 +37,9 @@ examples/work-item-plugin/
 | --- | --- |
 | `predicates/work-item-format.ts` | `definePredicate<T>` for typed arg shapes. Quote-aware `input.args` access (ADR §9). |
 | `observers/npm-test-tracker.ts` | Observer encapsulation convention (ADR §14): export `<EVENT>_EVENT` + `mark<Event>(ctx)` helper + the observer. |
-| `observers/retest-required-tracker.ts` | Invalidation-sentinel observer for the `happened.since` pattern. Writes `RETEST_REQUIRED_EVENT` on every successful `git pull`. |
+| `observers/retest-required-tracker.ts` | Invalidation-sentinel observer for the `missing.since` pattern. Writes `RETEST_REQUIRED_EVENT` on every successful `git pull`. |
 | `rules/commit-requires-work-item.ts` | Plugin predicate consumed from `when.<key>`. `not:` inversion. |
-| `rules/push-requires-tests.ts` | Observer → rule coupling via shared event constants. `when.happened: { in: "agent_loop", since: ... }` with temporal invalidation. Also demonstrates `&&`-chain speculative allow for `npm test && git push`. |
+| `rules/push-requires-tests.ts` | Observer → rule coupling via shared event constants. `when.missing: { in: "agent_loop", since: ... }` with temporal invalidation. Also demonstrates `&&`-chain speculative allow for `npm test && git push`. |
 | `rules/commit-description-check.ts` | Self-marking rule with `Rule.onFire` (ADR §6). Constant + helper co-located with the rule when no observer corresponds (ADR §14). |
 | `index.ts` | `as const satisfies Plugin` to preserve literal types for `defineConfig`'s compile-time cross-reference checking (ADR §7). |
 
@@ -59,27 +59,31 @@ The canonical references for every pattern this plugin demonstrates live in the 
 ```sh
 # From the repo root:
 pnpm install
+pnpm build
 pnpm --filter @examples/work-item-plugin test
 ```
 
-The `pretest` script builds `@cad0p/pi-steering` first, so the example resolves
-the package through its emitted `dist/` exports. On a fresh clone this
-adds a few seconds on the first run; subsequent runs skip the rebuild if
-nothing changed.
+The example resolves `@cad0p/pi-steering` through its emitted `dist/`
+exports, so build the root package first (`pnpm install` also builds it,
+through `prepare`). Rebuild after changing `src/`.
 
-Or `pnpm -r test` runs all packages' suites including this one.
+Or `pnpm test:examples` cleans and builds the root package once, then runs
+every example's suite, including this one.
 
 ## Consuming this plugin from your own config
 
 ```ts
 // .pi/steering/index.ts
 import { defineConfig } from "@cad0p/pi-steering";
+import gitPlugin from "@cad0p/pi-steering/plugins/git";
 import workItemPlugin from "@examples/work-item-plugin";
 
 export default defineConfig({
-  plugins: [workItemPlugin],
+  plugins: [workItemPlugin, gitPlugin],
 });
 ```
+
+`gitPlugin` is not decoration: all three rules here route on `command: "git"`, and a rule may only route on a basename some plugin declares (since #150 the config refuses to load otherwise). The git plugin owns git's argv facts; this plugin deliberately ships none.
 
 In a real project, you'd replace `@examples/work-item-plugin` with your own published plugin that follows this same layout.
 
@@ -91,13 +95,13 @@ In a real project, you'd replace `@examples/work-item-plugin` with your own publ
 
   - `npm-test-tracker` writes `TEST_PASSED_EVENT` on every successful `npm test`.
   - `retest-required-tracker` writes `RETEST_REQUIRED_EVENT` on every successful `git pull`.
-  - The rule gates via `when.happened: { event: TEST_PASSED_EVENT, in: "agent_loop", since: RETEST_REQUIRED_EVENT }` — fires when tests haven't passed at all in this loop, OR the latest test entry is older than the latest pull entry.
+  - The rule gates via `when.missing: { event: TEST_PASSED_EVENT, in: "agent_loop", since: RETEST_REQUIRED_EVENT }` — fires when tests haven't passed at all in this loop, OR the latest test entry is older than the latest pull entry.
   - Chain-aware: `npm test && git push` is speculatively allowed pre-execution. `&&` short-circuits on test failure, so the push is guarded without forcing a round-trip through the observer.
 
-**`commit-description-check`** — self-marking reminder. First `git commit` per agent loop blocks with a "re-read your description" message and self-marks via `onFire`. Second `git commit` in the same loop passes (the self-mark satisfies `when.happened`). A new agent loop resets the reminder.
+**`commit-description-check`** — self-marking reminder. First `git commit` per agent loop blocks with a "re-read your description" message and self-marks via `onFire`. Second `git commit` in the same loop passes (the self-mark satisfies `when.missing`). A new agent loop resets the reminder.
 
 ## What's intentionally missing
 
 - **A `Tracker`** — the git plugin (`src/plugins/git/`) is the canonical reference for tracker + trackerExtension authoring. This plugin keeps the surface minimal.
 - **Production-grade regexes** — the `[PROJ-N]` pattern is a placeholder. Real adopters replace with their project's actual ticket format (e.g. `JIRA-\d+`, `AWF-\d+`).
-- **Override customization** — each rule uses the engine defaults around `noOverride`. See the main README's "Authoring rules" section for how overrides work.
+- **Override customization** — each rule inherits the plugin-level `defaultNoOverride` policy (fail-closed unless the plugin opts out). See the main README's "Authoring rules" section for how overrides work.

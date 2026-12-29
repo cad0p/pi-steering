@@ -20,18 +20,20 @@ The loader walks up from `cwd` to the nearest `.pi/` dir, falling back to `~/.pi
 | User says | You do |
 |---|---|
 | "block X" | Add a `Rule` with `tool`, `field`, and `pattern` to the `rules` array. |
+| "block everything except git" | `command: { any: true, except: ["git"] }` — the match-all arm routes on every bash ref minus the `except` basenames (exact equality, never regexes; no declaration needed, a typo only makes the rule stricter). Prefer it over enumerating basenames: an enumeration fails OPEN on the binary you forgot. **Wrapper refs are refs** — `cd repo && git status` matches through `cd` too, `sudo git status` through `sudo`, `sh -c '...'` through `sh`, so the unexcepted outer ref still fires; except the wrapper explicitly (`except: ["cd", "git"]`) if the wrapper form must pass, and note `bash -lc '<anything>'` is a single `bash` ref. No ARGV: `when.subcommand` / `when.flag` are refused at load on such a rule AND on an exemption targeting it (its refs carry `EMPTY_ARITY`); `when.cwd`, `condition:`/`not:`/`when.missing`/plugin predicates/reason fn stay available but read strict-empty `ctx.command` — use `ctx.input.args` when argv matters. |
 | "block X only in dir Y" | Add `when: { cwd: /Y/ }` to the rule. The walker resolves `cd "$WS/pkg"`-style dynamic targets through `envTracker`; intractable targets (unknown `$VAR`, command substitution) surface as `"unknown"` and fire `onUnknown: "block"` by default. |
 | "block X unless on branch Z" | `when: { not: { branch: /Z/ } }` — requires the git plugin. |
 | "block X unless `--flag`" | `unless: /--flag\b/`. |
-| "require Y before X" | Observer that `appendEntry`s a marker, plus a rule whose `when.happened` gates on it (`{ event, in: "agent_loop" }`). Prefer this to hand-rolled `findEntries` + `agentLoopIndex` comparisons — same semantics, less code. |
-| "require Y in a **prior** tool_call, not same-chain" | `when: { happened: { event, in: "agent_loop", notIn: "tool_call" } }`. `notIn` is scope subtraction — it removes the narrower scope from the broader one, so `&&`-chain bypass is blocked. Distinct from clause-level `not` (boolean negation). |
-| "invalidate Y when Z happens" | `when: { happened: { event: Y_EVENT, in: "agent_loop", since: Z_EVENT } }`. Y only counts if its latest entry is newer than Z's latest entry in scope. If Z never happened, the clause degrades to a simple presence check. |
-| "put runtime state in the block message" | `reason: (ctx) => \`blocked at \${ctx.walkerState?.cwd}\`` — `Rule.reason` accepts a sync or async function. The engine awaits it and prefixes with `[steering:name@source]` like a string reason. If it throws, a fail-safe fallback text fires and the error is logged to `console.warn`; the block still fires. |
+| "require Y before X" | Observer that `appendEntry`s a marker, plus a rule whose `when.missing` gates on it (`{ event, in: "agent_loop" }`). Prefer this to hand-rolled `findEntries` + `agentLoopIndex` comparisons — same semantics, less code. Observer `watch.inputMatches.command` resolves the same walk registry (incl. plugin `env` trackers) as rules — match what the command resolves to, not the raw `$VAR`. |
+| "require Y in a **prior** tool_call, not same-chain" | `when: { missing: { event, in: "agent_loop", notIn: "tool_call" } }`. `notIn` is scope subtraction — it removes the narrower scope from the broader one, so `&&`-chain bypass is blocked. Distinct from clause-level `not` (boolean negation). |
+| "invalidate Y when Z happens" | `when: { missing: { event: Y_EVENT, in: "agent_loop", since: Z_EVENT } }`. Y only counts if its latest entry is newer than Z's latest entry in scope. If Z never occurred, the clause degrades to a simple presence check. |
+| "put runtime state in the block message" | `reason: (ctx) => \`blocked at \${ctx.walkerState?.cwd}\`` — `Rule.reason` accepts a sync or async function. The engine awaits it and prefixes with `[steering:name@source]` like a string reason (after the fixed preamble `This tool call was not executed; blocked by a steering rule:` that leads every block message). If it throws, a fail-safe fallback text fires and the error is logged to `console.warn`; the block still fires. |
 | "add a custom check" | Write a plugin in `.pi/steering/plugins/`, import it into `index.ts`, register it in `plugins: [...]`. |
-| "change the reason on a built-in rule" | Import the original rule from its plugin, spread it with `{ ...original, name: "new-name", reason: "..." }`, and use `disabledRules: ["original-name"]` + add the replacement. Preserves pattern / when / observer. |
+| "add a one-off check to a single rule" | Name it with `definePredicate`, register it on an inline plugin literal (`declare global` augmentation + `predicates: { mySignal }`, consumed as `when: { mySignal: true }`) — never inline `condition:`, never wire through `requires:` (`condition:` is forbidden in examples and function-valued `requires:`/`unless:` are CI-pinned; the fn slots are one-off escape hatches only). See `examples/force-push-strict/steering.ts`. |
+| "change the reason on a built-in rule" | Import the original rule from its plugin, spread it with `{ ...original, name: "new-name", reason: "..." }`, and use `disabledRules: ["original-name"]` + add the replacement. Preserves command / when / observer. |
 | "test this rule" | Create `steering.test.ts` using `expectBlocks` / `expectAllows` / `loadHarness`. |
 | "convert my JSON config to TypeScript" | Run `pi-steering import-json .pi/steering.json -o .pi/steering.ts`. Plugins, observers, and function predicates don't round-trip — author those directly in TS. |
-| "publish a pi-steering plugin" | Package as `pi-steering-<domain>` (unscoped) with `keywords: ["pi-package", "pi-steering-package"]` in package.json. peerDep on `@cad0p/pi-steering`. |
+| "publish a pi-steering plugin" | Package as `pi-steering-<domain>` (unscoped) with `keywords: ["pi-package", "pi-steering-package"]` in package.json. peerDep on `@cad0p/pi-steering`. No direct dep on `@cad0p/unbash-walker` — reuse the package-root walker re-exports (see README "Writing plugins › Dependency rule"). |
 
 ## Minimal config
 
@@ -39,19 +41,19 @@ The loader walks up from `cwd` to the nearest `.pi/` dir, falling back to `~/.pi
 import { defineConfig } from "@cad0p/pi-steering";
 
 export default defineConfig({
+  plugins: [{ name: "facts", cliDescriptors: { "dangerous-command": {} } }],
   rules: [
     {
       name: "no-dangerous-command",
       tool: "bash",
-      field: "command",
-      pattern: /^dangerous-command\b/,
+      command: "dangerous-command",
       reason: "don't run this",
     },
   ],
 });
 ```
 
-`DEFAULT_RULES` (e.g. `no-force-push`, `no-rm-rf-slash`) are included automatically. `DEFAULT_PLUGINS` is empty by design — plugins are opt-in (declare `plugins: [gitPlugin]`), which keeps `defineConfig`'s type unions (typo-checking on `disabledRules` / `disabledPlugins`) in sync with what's actually loaded. Disable defaults via `disabledRules: ["name"]` or opt out entirely with `disableDefaults: true`.
+There are NO engine-shipped default rules (issue #72): every rail lives in an opt-in domain plugin — declare `plugins: [gitPlugin, rmPlugin]` to get `no-force-push` / `no-hard-reset` and `no-rm-rf-slash`. Declaring a plugin is also what feeds its rule / plugin names into `defineConfig`'s type unions (typo-checking on `disabledRules` / `disabledPlugins`), keeping the types in sync with what's actually loaded. Disable individual rules via `disabledRules: ["name"]`; simply don't declare a plugin you don't want.
 
 ## Git plugin (branch / upstream / commits-ahead predicates)
 
@@ -65,9 +67,8 @@ export default defineConfig({
     {
       name: "no-main-push",
       tool: "bash",
-      field: "command",
-      pattern: /^git\s+push\b/,
-      when: { branch: /^(main|master|mainline|trunk)$/ },
+      command: "git",
+      when: { subcommand: "push", branch: /^(main|master|mainline|trunk)$/ },
       reason: "don't push from main",
     },
   ],
@@ -83,7 +84,9 @@ import { expectAllows, expectBlocks, loadHarness } from "@cad0p/pi-steering/test
 import config from "./index.ts";
 
 describe("my steering config", () => {
-  const harness = loadHarness({ config, includeDefaults: true });
+  // The old defaults-injection harness flag is gone (#72): declare
+  // plugins in the config itself when you want their rails under test.
+  const harness = loadHarness({ config });
 
   it("blocks dangerous-command", async () => {
     await expectBlocks(harness, { command: "dangerous-command run" });
@@ -95,7 +98,7 @@ describe("my steering config", () => {
 });
 ```
 
-Run with `node --test --experimental-strip-types '.pi/steering/**/*.test.ts'`.
+Run with `node --test '.pi/steering/**/*.test.ts'`.
 
 ## Details
 

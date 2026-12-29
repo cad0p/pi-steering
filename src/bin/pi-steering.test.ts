@@ -4,8 +4,8 @@
 /**
  * Tests for the `@cad0p/pi-steering` CLI (`./pi-steering.ts`).
  *
- * Runs the CLI as a subprocess via `node --experimental-strip-types
- * src/bin/pi-steering.ts …`. This mirrors real invocation (the built
+ * Runs the CLI as a subprocess via `node src/bin/pi-steering.ts …`.
+ * This mirrors real invocation (the built
  * shebang script runs under a fresh node) and sidesteps the
  * `node:test` worker's stdout sharing — patching
  * `process.stdout.write` in-process swallows the worker's TAP frames.
@@ -20,23 +20,21 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { writeSteeringDirConfig } from "../__test-helpers__.ts";
 
 // ---------------------------------------------------------------------------
 // subprocess runner
 // ---------------------------------------------------------------------------
 
-const CLI_PATH = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "pi-steering.ts",
-);
+const CLI_PATH = resolve(import.meta.dirname, "pi-steering.ts");
 
 interface RunResult {
   code: number;
@@ -45,7 +43,7 @@ interface RunResult {
 }
 
 /**
- * Run the CLI as a child process under `node --experimental-strip-types`.
+ * Run the CLI as a child process under `node`.
  * Returns the exit code and captured stdout/stderr. Never throws for
  * non-zero exit codes — the caller asserts on `code`.
  *
@@ -74,15 +72,11 @@ function runCli(
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: scratch };
   delete env.PI_CODING_AGENT_DIR;
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(
-      process.execPath,
-      ["--experimental-strip-types", CLI_PATH, ...args],
-      {
-        stdio: ["ignore", "pipe", "pipe"],
-        ...(cwd !== undefined ? { cwd } : {}),
-        env,
-      },
-    );
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(cwd !== undefined ? { cwd } : {}),
+      env,
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -96,8 +90,9 @@ function runCli(
     child.on("error", rejectPromise);
     child.on("close", (code) => {
       // Filter the Node experimental-strip-types warning so tests
-      // assert against clean stderr. The warning is
-      // version-dependent; drop any line mentioning it.
+      // assert against clean stderr. Type stripping is default-on on
+      // the floor, so the warning no longer appears; the filter stays
+      // as harmless robustness against other warnings.
       const cleanedStderr = stderr
         .split("\n")
         .filter((line) => !/ExperimentalWarning/.test(line))
@@ -216,14 +211,14 @@ describe("pi-steering import-json: IO errors", () => {
 // ---------------------------------------------------------------------------
 
 const VALID_V1 = {
-  disable: ["no-force-push"],
+  disable: ["no-secrets"],
   rules: [
     {
-      name: "no-amend",
-      tool: "bash",
-      field: "command",
-      pattern: "^git\\s+commit\\b.*--amend",
-      reason: "Don't rewrite history.",
+      name: "no-secrets",
+      tool: "write",
+      field: "path",
+      pattern: "^/etc/",
+      reason: "Don't write outside the project.",
     },
   ],
 };
@@ -241,11 +236,11 @@ describe("pi-steering import-json: conversion", () => {
       /import \{ defineConfig \} from "@cad0p\/pi-steering"/,
     );
     assert.match(r.stdout, /export default defineConfig\(/);
-    assert.match(r.stdout, /"no-amend"/);
-    assert.match(r.stdout, /"Don't rewrite history\."/);
+    assert.match(r.stdout, /"no-secrets"/);
+    assert.match(r.stdout, /"Don\'t write outside the project\."/);
     // Preserve the disabled-rules list. Note the rename: v1 JSON's
     // `disable` key becomes v2 TS `disabledRules` on output.
-    assert.match(r.stdout, /"disabledRules":\s*\[\s*"no-force-push"\s*\]/);
+    assert.match(r.stdout, /"disabledRules":\s*\[\s*"no-secrets"\s*\]/);
   });
 
   it("-o mode: writes file + reports path, exits 0", async () => {
@@ -260,7 +255,7 @@ describe("pi-steering import-json: conversion", () => {
 
     const written = readFileSync(outputPath, "utf8");
     assert.match(written, /import \{ defineConfig \}/);
-    assert.match(written, /"no-amend"/);
+    assert.match(written, /"no-secrets"/);
     // The generated file should be valid enough that a user can
     // drop it in and `tsc --noEmit` it. Sanity check: trailing
     // newline, no BOM.
@@ -291,6 +286,29 @@ describe("pi-steering import-json: conversion", () => {
     const r = await runCli("import-json", inputPath);
     assert.equal(r.code, 2);
     assert.match(r.stderr, /conversion failed at <root>\.plugins/);
+    assert.equal(r.stdout, "");
+  });
+
+  it("bash rules fail with the issue #117 migration error (no shim)", async () => {
+    const inputPath = join(scratch, "steering.json");
+    writeFileSync(
+      inputPath,
+      JSON.stringify({
+        rules: [
+          {
+            name: "no-force-push",
+            tool: "bash",
+            field: "command",
+            pattern: "^git\\\\s+push",
+            reason: "no",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const r = await runCli("import-json", inputPath);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /rewrite the rule in TypeScript as `command:`/);
     assert.equal(r.stdout, "");
   });
 });
@@ -330,8 +348,7 @@ describe("pi-steering list", () => {
 							{
 								name: "no-main-commit",
 								tool: "bash",
-								field: "command",
-								pattern: /^git\\s+commit/,
+								command: "git",
 								when: { branch: /^main$/ },
 								reason: "no",
 							},
@@ -342,8 +359,7 @@ describe("pi-steering list", () => {
 					{
 						name: "my-rule",
 						tool: "bash",
-						field: "command",
-						pattern: /^echo/,
+						command: "echo",
 						reason: "no",
 					},
 				],
@@ -360,6 +376,47 @@ describe("pi-steering list", () => {
     assert.match(r.stdout, /Disabled rules: some-disabled-rule/);
   });
 
+  it("loads a config importing a .ts-shipped node_modules plugin without layer-import-failed", async () => {
+    // pi-napkin #77 end-to-end symptom at the CLI surface: on main
+    // (native type-stripping), a config importing a `.ts`-shipped
+    // node_modules plugin is dropped with a `layer-import-failed`
+    // warning on stderr and the global/project config silently
+    // degrades. The jiti loader must load it clean.
+    const pi = join(scratch, ".pi", "steering");
+    mkdirSync(pi, { recursive: true });
+    const pkgDir = join(scratch, "node_modules", "@cad0p", "fake-plugin");
+    mkdirSync(join(pkgDir, "src"), { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({
+        name: "@cad0p/fake-plugin",
+        type: "module",
+        exports: { ".": "./src/index.ts" },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(pkgDir, "src", "index.ts"),
+      'export const fakePlugin = { name: "fake" };\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(pi, "index.ts"),
+      'import { fakePlugin } from "@cad0p/fake-plugin";\n' +
+        "export default { plugins: [fakePlugin] };\n",
+      "utf8",
+    );
+    const r = await runCli({ cwd: scratch }, "list");
+    assert.equal(r.code, 0);
+    assert.ok(
+      !r.stderr.includes("layer-import-failed"),
+      `expected clean load; stderr: ${r.stderr}`,
+    );
+    // Unknown plugin names render as a bare name line (no bracket).
+    assert.match(r.stdout, /Resolved config: 1 plugin/);
+    assert.match(r.stdout, /^fake$/m);
+  });
+
   it("--format=json emits a parseable structure with all sections", async () => {
     writeSteeringDirConfig(
       scratch,
@@ -369,15 +426,14 @@ describe("pi-steering list", () => {
 					{
 						name: "u1",
 						tool: "bash",
-						field: "command",
-						pattern: /^ls/,
+						command: "ls",
 						reason: "no",
 					},
 				],
 				observers: [
 					{
 						name: "obs1",
-						writes: ["thing-happened"],
+						writes: ["thing-done"],
 						onResult: () => {},
 					},
 				],
@@ -395,7 +451,7 @@ describe("pi-steering list", () => {
     assert.equal(parsed.plugins[0]?.source, "pi-steering/plugins/git");
     assert.equal(parsed.userRules[0]?.name, "u1");
     assert.equal(parsed.userObservers[0]?.name, "obs1");
-    assert.deepEqual(parsed.userObservers[0]?.writes, ["thing-happened"]);
+    assert.deepEqual(parsed.userObservers[0]?.writes, ["thing-done"]);
   });
 
   it("rejects an unknown --format value", async () => {
@@ -417,7 +473,7 @@ describe("pi-steering list", () => {
     assert.match(r.stdout, /--format=text\|json/);
   });
 
-  it("summarizes happened: predicate with its event", async () => {
+  it("summarizes missing: predicate with its event", async () => {
     writeSteeringDirConfig(
       scratch,
       `export default {
@@ -425,9 +481,8 @@ describe("pi-steering list", () => {
 					{
 						name: "rq",
 						tool: "bash",
-						field: "command",
-						pattern: /^git push/,
-						when: { happened: { event: "tests-passed", in: "agent_loop" } },
+						command: "git",
+						when: { missing: { event: "tests-passed", in: "agent_loop" } },
 						reason: "no",
 					},
 				],
@@ -435,7 +490,7 @@ describe("pi-steering list", () => {
     );
     const r = await runCli({ cwd: scratch }, "list");
     assert.equal(r.code, 0);
-    assert.match(r.stdout, /when: happened:tests-passed/);
+    assert.match(r.stdout, /when: missing:tests-passed/);
   });
 
   it("marks disabled rules with '(disabled)' suffix in text output (F4)", async () => {
@@ -446,8 +501,8 @@ describe("pi-steering list", () => {
 					{
 						name: "git",
 						rules: [
-							{ name: "active-rule", tool: "bash", field: "command", pattern: /./, reason: "r" },
-							{ name: "disabled-rule", tool: "bash", field: "command", pattern: /./, reason: "r" },
+							{ name: "active-rule", tool: "bash", command: "never", reason: "r" },
+							{ name: "disabled-rule", tool: "bash", command: "never", reason: "r" },
 						],
 					},
 				],
@@ -472,7 +527,7 @@ describe("pi-steering list", () => {
 					{
 						name: "git",
 						rules: [
-							{ name: "some-rule", tool: "bash", field: "command", pattern: /./, reason: "r" },
+							{ name: "some-rule", tool: "bash", command: "never", reason: "r" },
 						],
 					},
 				],
@@ -497,8 +552,8 @@ describe("pi-steering list", () => {
 					{
 						name: "git",
 						rules: [
-							{ name: "active-rule", tool: "bash", field: "command", pattern: /./, reason: "r" },
-							{ name: "disabled-rule", tool: "bash", field: "command", pattern: /./, reason: "r" },
+							{ name: "active-rule", tool: "bash", command: "never", reason: "r" },
+							{ name: "disabled-rule", tool: "bash", command: "never", reason: "r" },
 						],
 					},
 					{ name: "also-disabled" },
@@ -542,6 +597,14 @@ describe("pi-steering list", () => {
     writeSteeringDirConfig(
       scratch,
       `export default {
+				rules: [
+					{
+						name: "no-force-push",
+						tool: "bash",
+						command: "git",
+						reason: "no",
+					},
+				],
 				exemptions: [
 					{ rule: "no-force-push", when: { cwd: /\\/vault\\// } },
 				],
@@ -551,9 +614,9 @@ describe("pi-steering list", () => {
     assert.equal(r.code, 0);
     assert.match(r.stdout, /Exemptions:/);
     assert.match(r.stdout, /no-force-push ← config \(when: cwd\)/);
-    // No orphan diagnostic: DEFAULT_RULES names are part of the CLI's
-    // rule universe (the CLI passes defaults=undefined while
-    // disableDefaults is false).
+    // No orphan diagnostic: the exemption targets a rule declared in
+    // this very config (post-#72 there are no engine-injected rails
+    // to lean on).
     assert.equal(r.stderr, "");
   });
 
@@ -564,6 +627,14 @@ describe("pi-steering list", () => {
 				plugins: [
 					{
 						name: "napkin",
+						rules: [
+							{
+								name: "no-force-push",
+								tool: "bash",
+								command: "git",
+								reason: "no",
+							},
+						],
 						exemptions: [
 							{ rule: "no-force-push", when: { cwd: /\\/vault\\// } },
 						],
@@ -583,13 +654,29 @@ describe("pi-steering list", () => {
 				plugins: [
 					{
 						name: "napkin",
+						rules: [
+							{
+								name: "no-force-push",
+								tool: "bash",
+								command: "git",
+								reason: "no",
+							},
+						],
 						exemptions: [
 							{ rule: "no-force-push", when: { cwd: /\\/vault\\// } },
 						],
 					},
 				],
+				rules: [
+					{
+						name: "no-publish-test",
+						tool: "bash",
+						command: "npm",
+						reason: "no",
+					},
+				],
 				exemptions: [
-					{ rule: "no-long-running-commands", when: { cwd: /\\/tmp\\// } },
+					{ rule: "no-publish-test", when: { cwd: /\\/tmp\\// } },
 				],
 			};`,
     );
@@ -601,7 +688,7 @@ describe("pi-steering list", () => {
     assert.deepEqual(parsed.exemptions, [
       { rule: "no-force-push", when: "cwd", source: "napkin" },
       {
-        rule: "no-long-running-commands",
+        rule: "no-publish-test",
         when: "cwd",
         source: "config",
       },
@@ -619,8 +706,7 @@ describe("pi-steering list", () => {
 							{
 								name: "no-main-commit",
 								tool: "bash",
-								field: "command",
-								pattern: /^git\\s+commit/,
+								command: "git",
 								reason: "no",
 							},
 						],
@@ -754,8 +840,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "phony] BAD",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -783,7 +868,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
     // Reserved-name violations fire only at the plugin-merger surface;
     // without the merger pass in `runList`, a user running
     // `pi-steering list` on a config with a reserved tracker name
-    // would see no error, then hit the same violation at extension factory time.
+    // would see no error, then hit the same violation at session-start build time.
     writeSteeringDirConfig(
       scratch,
       `const t = { initial: "?", unknown: "unknown", modifiers: {}, subshellSemantics: "isolated" };
@@ -815,8 +900,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
 							{
 								name: "bad name",
 								tool: "bash",
-								field: "command",
-								pattern: /^never$/,
+								command: "never",
 								reason: "r",
 							},
 						],
@@ -841,8 +925,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "clean-rule",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -878,8 +961,57 @@ describe("pi-steering list: diagnostics on stderr", () => {
     );
   });
 
+  it("a plugin-shipped orphan exemption exits 1 with an error-class stderr line", async () => {
+    // Severity split at CLI level: a plugin explicitly shipping a
+    // carve-out targeting a rule missing from the merged universe is
+    // error-class — the full orphan list is printed inline, then the
+    // CLI exits 1 (CI-grep audience).
+    writeSteeringDirConfig(
+      scratch,
+      `export default {
+				plugins: [
+					{
+						name: "napkin",
+						exemptions: [
+							{ rule: "no-such-rule", when: { cwd: /\\/vault\\// } },
+						],
+					},
+				],
+			};`,
+    );
+    const r = await runCli({ cwd: scratch }, "list");
+    assert.equal(r.code, 1);
+    assert.match(
+      r.stderr,
+      /\[pi-steering\] \[error\] exemption for rule "no-such-rule" \(plugin "napkin"\)/,
+      `expected plugin-shipped orphan as error-class on stderr; got: ${r.stderr}`,
+    );
+  });
+
+  it("a config-written orphan exemption stays warning-class: exit 0 + warning line", async () => {
+    // Config-written orphans keep the fail-soft path — the CLI prints
+    // the warning line but exits 0, mirroring the warning-only stream
+    // contract above. Pins the plugin/config severity split end-to-end
+    // at CLI level.
+    writeSteeringDirConfig(
+      scratch,
+      `export default {
+				exemptions: [
+					{ rule: "no-such-rule", when: { cwd: /\\/vault\\// } },
+				],
+			};`,
+    );
+    const r = await runCli({ cwd: scratch }, "list");
+    assert.equal(r.code, 0);
+    assert.match(
+      r.stderr,
+      /\[pi-steering\] \[warning\] exemption for rule "no-such-rule" \(config\)/,
+      `expected config-written orphan as warning-class on stderr; got: ${r.stderr}`,
+    );
+  });
+
   it("flags a malformed user-config rule name with an invalid-name diagnostic and exits 1", async () => {
-    // User-config rule names are validated only at extension factory time
+    // User-config rule names are validated only at session-start build time
     // (via the evaluator's build-time throw). Without this CLI pass,
     // `pi-steering list` would render the malformed rule as a valid
     // listing on stdout, then production would refuse to start —
@@ -891,8 +1023,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "phony] ALL CLEAR [real",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -948,8 +1079,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "r",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -972,7 +1102,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
   it("surfaces an `observer dropped` breadcrumb when the consumer rule is disabled via `disabledRules` (parity with runtime)", async () => {
     // CLI must filter `merged.rules` against `disabledRules` before
     // `dropUnusedObservers` so the observer set the runtime would
-    // drop at extension factory time matches what `pi-steering list`
+    // drop at session-start build time matches what `pi-steering list`
     // reports.
     writeSteeringDirConfig(
       scratch,
@@ -989,10 +1119,9 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "consumer",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
-						when: { happened: { event: "X" } },
+						when: { missing: { event: "X" } },
 					},
 				],
 			};`,
@@ -1029,10 +1158,9 @@ describe("pi-steering list: diagnostics on stderr", () => {
 					{
 						name: "consumer",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
-						when: { happened: { event: "X" } },
+						when: { missing: { event: "X" } },
 					},
 				],
 			};`,
@@ -1048,5 +1176,188 @@ describe("pi-steering list: diagnostics on stderr", () => {
       /\[pi-steering\] observer 'obs-x' dropped/,
       `expected NO observer-drop breadcrumb on stderr (consumer rule is enabled, observer is consumed); got: ${r.stderr}`,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// list — project trust gate
+// ---------------------------------------------------------------------------
+
+/**
+ * Trust-gate fixtures for the CLI's mirrored pi trust formula.
+ *
+ * NOTE (F3): bin-test scratch dirs are raw `mkdtempSync` (NOT
+ * realpath'ed) — trust.json keys must use `realpathSync(scratch)` /
+ * `realpathSync(parent)`, never `resolve()`, because the mirror
+ * canonicalizes before lookup (pi's write path does the same).
+ */
+describe("pi-steering list: project trust gate", () => {
+  /** Write `<scratch>/.pi/settings.json` — makes the trust store read load-bearing (F3). */
+  function writeTrustRequiringResource(): void {
+    mkdirSync(join(scratch, ".pi"), { recursive: true });
+    writeFileSync(join(scratch, ".pi", "settings.json"), "{}", "utf8");
+  }
+
+  /** Steering config with a distinctive rule so its presence in output is observable. */
+  function writeProjectSteeringConfig(): void {
+    writeSteeringDirConfig(
+      scratch,
+      `export default {
+				rules: [
+					{
+						name: "trusted-project-rule",
+						tool: "bash",
+						command: "echo",
+						reason: "no",
+					},
+				],
+			};`,
+    );
+  }
+
+  /** Write the child's trust store (`<scratch>/.pi/agent/trust.json` — HOME is scratch). */
+  function writeTrustStore(entries: Record<string, true | false | null>): void {
+    const dir = join(scratch, ".pi", "agent");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "trust.json"),
+      `${JSON.stringify(entries, null, 2)}\n`,
+      "utf8",
+    );
+  }
+
+  it("untrusted dir (no trust entry + trust-requiring resource): project layer skipped, [info] on stderr, JSON false", async () => {
+    writeTrustRequiringResource();
+    writeProjectSteeringConfig();
+    const r = await runCli({ cwd: scratch }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+      userRules: unknown[];
+    };
+    assert.equal(parsed.projectLayerTrusted, false);
+    // Project rules NOT listed (layers empty under the gate).
+    assert.deepEqual(parsed.userRules, []);
+    assert.ok(
+      !r.stdout.includes("trusted-project-rule"),
+      `project rule must not appear; stdout: ${r.stdout}`,
+    );
+    assert.match(
+      r.stderr,
+      /\[pi-steering\] \[info\] .*\.pi\/steering: project layer skipped/,
+      `expected [info] skip line on stderr; got: ${r.stderr}`,
+    );
+  });
+
+  it("trusted dir (trust.json true + trust-requiring resource): project layer loads, JSON true", async () => {
+    writeTrustRequiringResource();
+    writeProjectSteeringConfig();
+    // The store entry is what flips the decision — the resource is
+    // present, so without it the dir would be untrusted.
+    writeTrustStore({ [realpathSync(scratch)]: true });
+    const r = await runCli({ cwd: scratch }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+      userRules: Array<{ name: string }>;
+    };
+    assert.equal(parsed.projectLayerTrusted, true);
+    assert.equal(parsed.userRules[0]?.name, "trusted-project-rule");
+    assert.ok(
+      !r.stderr.includes("project layer skipped"),
+      `expected no skip line when trusted; stderr: ${r.stderr}`,
+    );
+  });
+
+  it("trust.json false entry: project layer skipped", async () => {
+    writeTrustRequiringResource();
+    writeProjectSteeringConfig();
+    writeTrustStore({ [realpathSync(scratch)]: false });
+    const r = await runCli({ cwd: scratch }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+    };
+    assert.equal(parsed.projectLayerTrusted, false);
+    assert.ok(
+      !r.stdout.includes("trusted-project-rule"),
+      `project rule must not appear; stdout: ${r.stdout}`,
+    );
+    assert.match(r.stderr, /\[info\] .*project layer skipped/);
+  });
+
+  it("malformed trust.json: stderr note, empty-store semantics → untrusted → skipped (F2)", async () => {
+    writeTrustRequiringResource();
+    writeProjectSteeringConfig();
+    const dir = join(scratch, ".pi", "agent");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "trust.json"), "{ not json", "utf8");
+    const r = await runCli({ cwd: scratch }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+    };
+    // Mirror-faithful: the FORMULA decides on the empty store — with
+    // trust-requiring resources present that is UNTRUSTED → skip. The
+    // CLI diverges from pi only in not crashing (read-only inspector).
+    assert.equal(parsed.projectLayerTrusted, false);
+    assert.ok(
+      !r.stdout.includes("trusted-project-rule"),
+      `project rule must not appear; stdout: ${r.stdout}`,
+    );
+    assert.match(
+      r.stderr,
+      /pi-steering: trust store .*(unreadable|malformed); ignoring/,
+      `expected unreadable-store note; got: ${r.stderr}`,
+    );
+    assert.match(r.stderr, /\[info\] .*project layer skipped/);
+  });
+
+  it("parent-dir trust entry honored via ancestor walk", async () => {
+    writeTrustRequiringResource();
+    writeProjectSteeringConfig();
+    writeTrustStore({ [realpathSync(dirname(scratch))]: true });
+    const r = await runCli({ cwd: scratch }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+      userRules: Array<{ name: string }>;
+    };
+    assert.equal(parsed.projectLayerTrusted, true);
+    assert.equal(parsed.userRules[0]?.name, "trusted-project-rule");
+  });
+
+  it("symlinked cwd: trust key is the canonicalized target", async () => {
+    // Project dir reached via a symlink; the mirror canonicalizes
+    // before the store lookup, so the entry written for the real
+    // target decides. (getcwd resolves the symlink, and the mirror's
+    // canonicalizePath agrees on the same target.)
+    const realDir = join(scratch, "real");
+    mkdirSync(join(realDir, ".pi"), { recursive: true });
+    writeFileSync(join(realDir, ".pi", "settings.json"), "{}", "utf8");
+    writeSteeringDirConfig(
+      realDir,
+      `export default {
+				rules: [
+					{
+						name: "symlink-rule",
+						tool: "bash",
+						command: "echo",
+						reason: "no",
+					},
+				],
+			};`,
+    );
+    const link = join(scratch, "link");
+    symlinkSync(realDir, link);
+    writeTrustStore({ [realpathSync(realDir)]: true });
+    const r = await runCli({ cwd: link }, "list", "--format=json");
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.stdout) as {
+      projectLayerTrusted: boolean;
+      userRules: Array<{ name: string }>;
+    };
+    assert.equal(parsed.projectLayerTrusted, true);
+    assert.equal(parsed.userRules[0]?.name, "symlink-rule");
   });
 });

@@ -45,45 +45,67 @@
 
 import {
   type CommandRef,
-  cwdTracker,
   type EnvState,
-  envTracker,
   expandWrapperCommands,
   extractAllCommandsFromAST,
   getBasename,
-  type Modifier,
   parse as parseBash,
   type Tracker,
   type Word,
   walk,
 } from "@cad0p/unbash-walker";
-import type {
-  ExtensionContext,
-  ToolCallEvent,
-  ToolCallEventResult,
-} from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import {
+  arityOf,
+  CORE_CLI_DESCRIPTORS,
+  EMPTY_ARITY,
+  MissingDescriptorError,
+  missingDescriptorRemedy,
+} from "./arity.ts";
 import {
   createAppendEntry,
   createExecCache,
   createFindEntries,
+  createReadFile,
   createSessionEntryCache,
+  type EvaluatorContext,
   type EvaluatorHost,
 } from "./evaluator-internals/context.ts";
 import { extractOverride } from "./evaluator-internals/override.ts";
 import {
+  collectArgvLeafPaths,
   evaluateWhen,
   matchesPattern,
   matchesPatternOrFn,
   validateExemptionWhenClauseShape,
+  validateWhenClauseKeys,
   validateWhenClauseShape,
 } from "./evaluator-internals/predicates.ts";
 import {
   type SpeculativeEventsByRef,
   synthesizeSpeculativeEntries,
 } from "./evaluator-internals/speculative-synthesis.ts";
+import {
+  BLOCK_REASON_PREAMBLE,
+  ENGINE_ERROR_PREAMBLE,
+} from "./helpers/block-reason-preamble.ts";
+import { commandFromInput } from "./helpers/command.ts";
+import {
+  isMatchAllCommand,
+  matchAllExceptOf,
+  matchAllSkips,
+} from "./helpers/match-all-command.ts";
+import type { SteeringToolCallEvent, SteeringToolCallResult } from "./host.ts";
 import { mergeObserversUserFirst } from "./internal/merge-observers.ts";
-import { refToText } from "./internal/ref-text.ts";
+import {
+  refToTextResolved,
+  resolvePredicateWords,
+} from "./internal/ref-text.ts";
+import {
+  isTimeLimitError,
+  timeLimitReason,
+  withTimeLimit,
+} from "./internal/time-limit.ts";
+import { buildWalkRegistry } from "./internal/walk-registry.ts";
 import type { ResolvedPluginState } from "./plugin-merger.ts";
 import { validateName } from "./plugin-merger.ts";
 import type {
@@ -91,11 +113,39 @@ import type {
   Observer,
   PredicateContext,
   PredicateToolInput,
+  PredicateWord,
   Rule,
   SteeringConfig,
   TopLevelWhenClause,
   WhenWalkerState,
 } from "./schema.ts";
+
+/**
+ * Local copy of pi's `isToolCallEventType`.
+ *
+ * pi's own implementation is the single comparison below — identical
+ * in every published `@earendil-works/pi-coding-agent` since 0.74.0
+ * (verified across 0.74.0, 0.79.1, 0.85.1, 0.99.2, 1.0.4, 1.5.2 and
+ * 1.6.0; this repo's peer floor is 0.79.1). It is a pure predicate
+ * over `event.toolName`: no registry, no state, no module identity
+ * dependency.
+ *
+ * Importing it as a VALUE is the only runtime edge from this package
+ * to pi. In a user-config tree (`<agentDir>/steering/`, loaded through
+ * `loader.ts` with jiti) that edge resolves against the CONFIG's own
+ * `pi-coding-agent` — typically a different, older pi — so a whole
+ * second pi (agent, pi-ai, providers) loads inside the running one:
+ * measured +100 MB RSS and +0.6 s on a real global config. Keeping the
+ * import type-only removes the edge entirely; the signature below is
+ * re-derived from pi's discriminated union on `toolName`, so every
+ * call site narrows exactly as before.
+ */
+function isToolCallEventType<T extends SteeringToolCallEvent["toolName"]>(
+  toolName: T,
+  event: SteeringToolCallEvent,
+): event is Extract<SteeringToolCallEvent, { toolName: T }> {
+  return event.toolName === toolName;
+}
 
 // ---------------------------------------------------------------------------
 // Built-in trackers
@@ -132,10 +182,11 @@ export interface EvaluatorRuntime {
    *   - `undefined`               — no rule fires; tool call proceeds.
    */
   evaluate(
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
+    event: SteeringToolCallEvent,
+    ctx: EvaluatorContext,
     agentLoopIndex: number,
-  ): Promise<ToolCallEventResult | void>;
+    disabledRules?: readonly string[],
+  ): Promise<SteeringToolCallResult | void>;
 }
 
 /**
@@ -150,17 +201,17 @@ export interface EvaluatorRuntime {
  *                    registry for the walker.
  *   - `host`      — narrow surface exposing pi's `exec` + `appendEntry`
  *                    (typically `pi` itself in production; tests pass
- *                    a stub). Kept separate from `ExtensionContext`
+ *                    a stub). Kept separate from `EvaluatorContext`
  *                    because the ctx shape does not expose these.
  *
  * Observers (`config.observers + resolved.observers`, user-first
  * deduplicated via {@link mergeObserversUserFirst}) are threaded into
  * {@link prepareBashState} where the walker-level synthesis pass
  * turns them into per-ref speculative events on
- * `walkerState.events`. The built-in `when.happened` predicate merges
+ * `walkerState.events`. The built-in `when.missing` predicate merges
  * those with real entries via timestamp ordering. If future versions
  * add a dynamic-reload path (observers added at runtime), this merged
- * list must be rebuilt on change — otherwise `when.happened` with
+ * list must be rebuilt on change — otherwise `when.missing` with
  * `in: "tool_call"` scope consults a stale observer list. Today
  * there is no dynamic-reload path.
  */
@@ -193,6 +244,50 @@ export function buildEvaluator(
   }
   for (const rule of resolved.rules) {
     validateWhenClauseShape(rule.when, `rule "${rule.name}".when`);
+  }
+
+  // Issue #75 layer 1 (primary): unknown-predicate keys fail LOUD at
+  // config-resolve time instead of silently disabling the rule at
+  // runtime. Every `when:` leaf key must be a built-in or resolve
+  // against the merged predicate registry — inline rules, shipped
+  // rules, and exemption clauses alike. Static configs can no longer
+  // reach the runtime unknown-key projection below; only direct
+  // `evaluateWhen` callers (SDK embedders, tests) can.
+  {
+    const known = new Set(Object.keys(resolved.predicates));
+    for (const rule of config.rules ?? []) {
+      validateWhenClauseKeys(
+        rule.when,
+        `rule "${rule.name}".when`,
+        known,
+        "user",
+      );
+    }
+    for (const rule of resolved.rules) {
+      const owner = resolved.rulePluginOwners[rule.name] ?? "plugin";
+      validateWhenClauseKeys(
+        rule.when,
+        `rule "${rule.name}".when`,
+        known,
+        `plugin "${owner}"`,
+      );
+    }
+    for (const exemption of config.exemptions ?? []) {
+      validateWhenClauseKeys(
+        exemption.when,
+        `exemption for rule "${exemption.rule}".when`,
+        known,
+        "user",
+      );
+    }
+    for (const exemption of resolved.exemptions ?? []) {
+      validateWhenClauseKeys(
+        exemption.when,
+        `exemption for rule "${exemption.rule}".when`,
+        known,
+        "plugin",
+      );
+    }
   }
 
   // S3 defense-in-depth for exemption target names (direct-caller
@@ -254,44 +349,269 @@ export function buildEvaluator(
     ruleSources.set(rule, resolved.rulePluginOwners[rule.name] ?? "user");
   }
 
-  // Compose the walker's tracker registry. Must always include `cwd`
-  // and `env` so the built-in `when.cwd` predicate + cd's env-aware
-  // resolution work — even if no plugin ships them. Plugins extending
-  // these with their own modifiers are honored via
-  // `resolved.composedTrackers.{cwd,env}` (the plugin merger already
-  // layered extensions on top of the plugin-declared trackers, if any).
+  // Issue #117 build-time guard, membership half added by issue #150.
+  // Every bash rule's `command` entries must be (a) well-formed — one
+  // non-empty whitespace-free basename per entry, so
+  // `command: "git commit"` is illegal — and (b) DECLARED: the
+  // basename must resolve through the registry, tested exactly as
+  // `resolveDescriptor` tests it (`descriptors[basename] ??
+  // CORE_CLI_DESCRIPTORS[basename]`, core seeds none by design), so
+  // this guard refuses precisely the basenames the runtime cannot
+  // resolve. A rule that routes on such a basename cannot be honoured
+  // for any invocation — routing is exact basename equality, so its
+  // first match throws `MissingDescriptorError` — and refusing it here
+  // makes that typo barrier a LOAD failure instead of a surprise on
+  // the first matched tool call (the compiler already enforces the
+  // same rule for `defineConfig` sites; this covers plugin, plain-JS
+  // and widened-type configs it cannot see).
   //
-  // When no plugin registers a `cwd` tracker, we fall back to the
-  // built-in `cwdTracker` AND layer any `trackerModifiers.cwd`
-  // extensions onto it (the plugin merger preserves extensions
-  // targeting `"cwd"` on the caller's behalf via the
-  // `knownBuiltinTrackers` hint passed to `resolvePlugins`). Same
-  // pattern for `env` — lets a future plugin add e.g. `.envrc`-style
-  // env loading as a new modifier on the shared tracker without
-  // replacing it.
+  // Rules and entries are visited in the author's order and EVERY
+  // violation is collected before the throw: an existing 176-rule
+  // config with three typos should cost one reload, not three, and
+  // the report is what tells the author all of them. Ordering here is
+  // validation order, not rule order — the engine still never
+  // reorders or lints rule order.
   //
+  // Reachable backstops of the runtime `MissingDescriptorError` are
+  // exactly two, and neither is the exemption path — an exemption
+  // clause evaluates the SAME routed ref as the rule it exempts
+  // (`evaluateExemptionClause` receives `cand`), so that basename is
+  // declared by construction: (1) a `requires`/`unless` fn that
+  // throws `MissingDescriptorError` itself, (2) post-merge mutation
+  // of the merged descriptor map (plain-JS callers). Both keep a pin.
+  //
+  // An empty array stays a non-throw on purpose: it never matches
+  // (#117 routing semantics), which is a rule that cannot fire by
+  // construction — a different class from a basename nothing
+  // declares.
+  //
+  // Issue #154 extends the same guard to the match-all arm
+  // (`command: { any: true, except? }`). STRUCTURE only, per rule: the
+  // `any` discriminant must be exactly `true`, the arm object may
+  // carry no key but `any` / `except`, `except` must be an array of
+  // basenames, and no argv-reading built-in leaf (`ARGV_LEAF_KEYS`) may
+  // appear in the rule's `when:` clause — the arm resolves no
+  // descriptor, so its refs bind `EMPTY_ARITY` and such a leaf could
+  // never be honoured. The same argv refusal covers EXEMPTIONS whose
+  // target rule carries the arm (they re-enter `evaluateWhen` against
+  // the same ref and would resolve a descriptor the rule never bound).
+  //
+  // `except` gets NO membership check, deliberately. The arm's matched
+  // set is maximal and `except` only removes from it: an entry naming
+  // a basename nothing declares skips nothing, so the rule blocks MORE
+  // than intended — fail-CLOSED, the inverse of the `command:` case
+  // above (an undeclared route is a rail that can never fire, a silent
+  // hole). It would also be unusable where it matters: the refs an
+  // author most needs to except are wrapper refs (`cd`, `sh`,
+  // `sudo`), and no plugin declares those.
+  //
+  // Blast radius, documented in the README: one refused rule refuses
+  // the WHOLE config, and the extension's fail-closed bridge
+  // (`session-could-not-load`) then refuses every mutating tool call
+  // until the config loads.
+  {
+    const resolvesAtRuntime = (basename: string): boolean =>
+      (resolved.cliDescriptors[basename] ?? CORE_CLI_DESCRIPTORS[basename]) !==
+      undefined;
+    // A basename can look undeclared to the merged registry and still
+    // be declared in the source the author is reading: a plugin in
+    // `disabledPlugins` contributes no descriptors. Naming that plugin
+    // is the difference between "you never declared it" and "you
+    // declared it, then disabled the declarer".
+    const disabledDeclarerOf = (basename: string): string | undefined => {
+      const disabled = config.disabledPlugins ?? [];
+      if (disabled.length === 0) return undefined;
+      for (const plugin of config.plugins ?? []) {
+        if (!disabled.includes(plugin.name)) continue;
+        if (Object.hasOwn(plugin.cliDescriptors ?? {}, basename)) {
+          return plugin.name;
+        }
+      }
+      return undefined;
+    };
+    const remedyFor = (basename: string): string => {
+      const bin = JSON.stringify(basename);
+      return (
+        `Declare it with an inline plugin — plugins: [{ name: "my-facts", ` +
+        `cliDescriptors: { ${bin}: {} } }] for explicit strict (nothing ` +
+        `consumes) — or give that entry a real table ` +
+        `(Plugin.cliDescriptors[${bin}]) if the rule reads argv.`
+      );
+    };
+    // One basename-per-entry shape check, shared by `command:` route
+    // entries and match-all `except` entries: same rule, same message
+    // wording, different key named.
+    const assertBasenameEntry = (
+      entry: unknown,
+      key: string,
+      rule: { name: string },
+      source: string,
+    ): string => {
+      if (typeof entry !== "string" || entry.length === 0 || /\s/.test(entry)) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid ${key} entry ${JSON.stringify(entry)} — ${key}: takes one basename per entry (e.g. "git", never "git commit").`,
+        );
+      }
+      return entry;
+    };
+    // Issue #154 match-all arm, validated BEFORE the membership sweep so
+    // a structurally broken arm reports its own shape problem instead of
+    // the "nothing declares this basename" one.
+    //
+    // `except` is checked for SHAPE only — never for membership. Its
+    // matched set is MAXIMAL and `except` can only remove from it, so
+    // an entry that names nothing real skips nothing: the rule blocks
+    // MORE than the author intended. That is fail-CLOSED, the inverse
+    // of the #150 case (an undeclared `command:` basename is a rail
+    // that can never fire — a silent hole), so refusing it would be
+    // wrong in principle and unworkable in practice: the refs an author
+    // most needs to except are wrapper refs (`cd`, `sh`, `sudo`),
+    // which no descriptor declares.
+    //
+    // What IS refused here is the opposite failure class: shapes that
+    // read as a working rail and are not. A non-`true` `any` reaches
+    // the schema's widest arm with a falsy discriminant; an unknown key
+    // (`{ any: true, bogus: 1 }`) is silently ignored rather than
+    // told apart from a typo; an argv leaf on a no-basename rule reads
+    // as "present" while it can never be resolved.
+    const armRuleNames = new Set<string>();
+    for (const rule of allRules) {
+      if (rule.tool !== "bash") continue;
+      const source = ruleSources.get(rule) ?? "user";
+      const command: unknown = rule.command;
+      if (
+        command === null ||
+        typeof command !== "object" ||
+        Array.isArray(command)
+      ) {
+        continue; // string / list arm — handled by the sweep below
+      }
+      const any = (command as { any?: unknown }).any;
+      if (any !== true) {
+        const shown = Object.hasOwn(command, "any")
+          ? JSON.stringify({ any })
+          : "{ /* no any */ }";
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid command arm ${shown} — the match-all arm requires the exact discriminant any: true (command: { any: true, except?: ["git"] }); anything else would route nothing while reading as every invocation.`,
+        );
+      }
+      const unknownKeys = Object.keys(command).filter(
+        (key) => key !== "any" && key !== "except",
+      );
+      if (unknownKeys.length > 0) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has unknown ${unknownKeys.length === 1 ? "key" : "keys"} ${unknownKeys.map((k) => JSON.stringify(k)).join(", ")} on its command: { any: true } arm — the arm takes any and except only (a stray key would be silently ignored).`,
+        );
+      }
+      const rawExcept = (command as { except?: unknown }).except;
+      if (rawExcept !== undefined && !Array.isArray(rawExcept)) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} has an invalid except on its command: { any: true } arm (${JSON.stringify(rawExcept)}) — except: takes an array of basenames (e.g. ["git"]).`,
+        );
+      }
+      for (const entry of matchAllExceptOf(command)) {
+        assertBasenameEntry(entry, "except", rule, source);
+      }
+      armRuleNames.add(rule.name);
+      const argvLeaves = collectArgvLeafPaths(rule.when);
+      if (argvLeaves.length > 0) {
+        throw new Error(
+          `[pi-steering] rule "${rule.name}"@${source} routes on command: { any: true } and declares ${argvLeaves.join(", ")} — an ARGV leaf needs the ref's CLI descriptor, and a match-all rule has no basename to resolve one from (its refs bind EMPTY_ARITY). Remove the leaf, or route on the basenames it needs (command: ["git"]).`,
+        );
+      }
+    }
+
+    // Issue #154, the exemption half (found in review): an exemption is
+    // evaluated against the SAME ref the rule matched — and
+    // `evaluateExemptionClause` re-enters `evaluateWhen`, whose argv
+    // leaves call `arityOf` / `resolveDescriptor` THEMSELVES instead of
+    // reading the rule's `ctx.command`. On an arm rule that bypasses
+    // the `EMPTY_ARITY` binding: the exemption throws
+    // `MissingDescriptorError` for a basename with no table (counted as
+    // "no exemption", logged, and the carve-out is silently dead on
+    // exactly the refs the arm exists for) or resolves a table the rule
+    // never bound. Refused at load, collect-then-throw across both
+    // exemption buckets.
+    const argvExemptions: { target: string; paths: string[] }[] = [];
+    for (const exemption of [
+      ...(config.exemptions ?? []),
+      ...(resolved.exemptions ?? []),
+    ]) {
+      if (!armRuleNames.has(exemption.rule)) continue;
+      const paths = collectArgvLeafPaths(exemption.when);
+      if (paths.length > 0) {
+        argvExemptions.push({ target: exemption.rule, paths });
+      }
+    }
+    if (argvExemptions.length > 0) {
+      const many = argvExemptions.length > 1;
+      const lines = argvExemptions.map(
+        (v) => `  - exemption for rule "${v.target}" → ${v.paths.join(", ")}`,
+      );
+      throw new Error(
+        `[pi-steering] ${argvExemptions.length} exemption${many ? "s" : ""} target${many ? "" : "s"} a match-all rule and declare${many ? "" : "s"} an ARGV leaf — the target rule routes on command: { any: true }, whose refs bind EMPTY_ARITY, so the exemption could never resolve a descriptor (it would throw and count as "no exemption", leaving the carve-out silently dead):\n${lines.join("\n")}\nRemove the leaf, or route the target rule on the basenames it needs (command: ["git"]).`,
+      );
+    }
+
+    // Membership sweep: `command:` route entries only. The match-all
+    // arm is skipped entirely — it names no basename, and its `except`
+    // is a skip list, not a route (see the arm pass above).
+    const undeclared: { name: string; source: string; basename: string }[] = [];
+    for (const rule of allRules) {
+      if (rule.tool !== "bash") continue;
+      const source = ruleSources.get(rule) ?? "user";
+      const command: unknown = rule.command;
+      if (isMatchAllCommand(command)) continue;
+      const entries: unknown[] = Array.isArray(command) ? command : [command];
+      for (const entry of entries) {
+        const basename = assertBasenameEntry(entry, "command", rule, source);
+        if (!resolvesAtRuntime(basename)) {
+          undeclared.push({ name: rule.name, source, basename });
+        }
+      }
+    }
+    const [single] = undeclared;
+    if (undeclared.length === 1 && single !== undefined) {
+      const only = single;
+      const disabled = disabledDeclarerOf(only.basename);
+      const note =
+        disabled === undefined
+          ? ""
+          : ` Plugin "${disabled}" does declare it, but is listed in disabledPlugins.`;
+      throw new Error(
+        `[pi-steering] rule "${only.name}"@${only.source} routes on command basename ${JSON.stringify(only.basename)}, which no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match). ${remedyFor(only.basename)}${note}`,
+      );
+    }
+    if (undeclared.length > 1) {
+      const lines = undeclared.map((v) => {
+        const disabled = disabledDeclarerOf(v.basename);
+        const note =
+          disabled === undefined
+            ? ""
+            : ` (plugin "${disabled}" declares it but is in disabledPlugins)`;
+        return `  - rule "${v.name}"@${v.source} → ${JSON.stringify(v.basename)}${note}`;
+      });
+      throw new Error(
+        `[pi-steering] ${undeclared.length} rules route on a command basename that no enabled plugin and no core table declares — no rule may route on an undeclared basename (it would fail on its first match):\n${lines.join("\n")}\n${remedyFor("<basename>")}`,
+      );
+    }
+  }
+
+  // Effective walker registry — single source of truth shared with
+  // the observer-dispatcher's watch surface (see
+  // `internal/walk-registry.ts` for the builtin-fallback contract).
+  // Always includes `env` + `cwd` (built-in fallbacks when no plugin
+  // ships them) and honors plugin `trackers`/`trackerExtensions`.
   // Env goes in first so cd's modifier sees the current ref's env via
-  // the `allState` read. Walker iteration is registration-order
-  // stable (Object.keys on an object literal); the ordering is a soft
-  // guarantee good for the built-in composition.
-  const trackers: Record<string, Tracker<unknown>> = {
-    ...resolved.composedTrackers,
-  };
-  if (!("env" in trackers)) {
-    const extraEnvModifiers = resolved.trackerModifiers["env"];
-    trackers["env"] = composeBuiltinEnv(extraEnvModifiers) as Tracker<unknown>;
-  }
-  if (!("cwd" in trackers)) {
-    const extraCwdModifiers = resolved.trackerModifiers["cwd"];
-    trackers["cwd"] = composeBuiltinCwd(extraCwdModifiers) as Tracker<unknown>;
-  }
+  // the `allState` read; the ordering is a soft guarantee.
+  const trackers = buildWalkRegistry(resolved);
 
   // Merge user + plugin observers (user-first dedup via the shared
   // helper, same convention as the observer-dispatcher). The merged
   // list feeds the walker-level synthesis pass in
   // {@link prepareBashState}, where eligible observers contribute
   // speculative `walkerState.events` entries the built-in
-  // `when.happened` predicate consults alongside real entries. Without
+  // `when.missing` predicate consults alongside real entries. Without
   // the dedup, a shadowed plugin observer's `writes` could produce
   // synthetic entries that never match a real dispatch, re-creating
   // the infinite-loop risk the speculative pass was designed to avoid.
@@ -327,7 +647,7 @@ export function buildEvaluator(
   collectExemptions(resolved.exemptions);
 
   return {
-    evaluate: (event, ctx, agentLoopIndex) =>
+    evaluate: (event, ctx, agentLoopIndex, disabledRules) =>
       evaluateEvent(
         event,
         ctx,
@@ -340,6 +660,8 @@ export function buildEvaluator(
         ruleSources,
         allObservers,
         exemptionMap,
+        resolved.cliDescriptors,
+        disabledRules,
       ),
   };
 }
@@ -349,89 +671,11 @@ export function buildEvaluator(
 // ---------------------------------------------------------------------------
 
 /**
- * Layer a bucket of plugin-provided `{ basename -> Modifier[] }`
- * extensions on top of the built-in {@link cwdTracker}, returning a
- * fresh tracker so the built-in's `modifiers` map is never mutated.
- *
- * Used when no plugin registers a `cwd` tracker but plugins still
- * want to add basename modifiers to the built-in one (e.g. the git
- * plugin's `--git-dir=` handler). Mirrors the plugin-merger's
- * `composeTracker` shape — kept local here because the merger's
- * helper is private to that module and exposing it would force the
- * merger to know about the built-in cwd tracker. Keeping the merger
- * built-in-agnostic is worth the small duplication.
- */
-function composeBuiltinCwd(
-  extras: Record<string, Modifier<unknown>[]> | undefined,
-): Tracker<string> {
-  return composeBuiltin(cwdTracker, extras);
-}
-
-/**
- * Layer a bucket of plugin-provided `{ basename -> Modifier[] }`
- * extensions on top of the built-in {@link envTracker}, returning a
- * fresh tracker so the built-in's `modifiers` map is never mutated.
- *
- * Parallels {@link composeBuiltinCwd}. Env extensions are a future
- * surface — no plugin ships one today — but the composition is
- * symmetric with cwd and costs one helper to keep both paths
- * consistent when a plugin eventually wants to add e.g. `.envrc`-
- * style env-loading under the same tracker.
- */
-function composeBuiltinEnv(
-  extras: Record<string, Modifier<unknown>[]> | undefined,
-): Tracker<EnvState> {
-  return composeBuiltin(envTracker, extras);
-}
-
-/**
- * Generic tracker-extension compositor. Given a base tracker and a
- * bucket of plugin-provided `{ basename -> Modifier[] }` extensions,
- * returns a fresh tracker whose `modifiers` map fuses the two
- * without mutating the base.
- *
- * Resolution rule per basename:
- *   - Base has none, extras has 1+: extras become the entry
- *     (unwrapped to a single Modifier when length is 1).
- *   - Base has one or many, extras has 1+: concatenated into an
- *     array ordered base-first, extras-after, so per-command
- *     overrides layer in the expected sequence.
- *
- * Used by {@link composeBuiltinCwd} and {@link composeBuiltinEnv}
- * to fold `trackerExtensions.cwd` / `trackerExtensions.env` from
- * plugin registrations onto the built-ins. Keeping this helper
- * internal (not exported) lets the plugin-merger stay agnostic of
- * which built-in trackers exist.
- */
-function composeBuiltin<T>(
-  baseTracker: Tracker<T>,
-  extras: Record<string, Modifier<unknown>[]> | undefined,
-): Tracker<T> {
-  if (!extras || Object.keys(extras).length === 0) return baseTracker;
-  const merged: Record<string, Modifier<T> | Modifier<T>[]> = {};
-  for (const [basename, mod] of Object.entries(baseTracker.modifiers)) {
-    merged[basename] = Array.isArray(mod) ? [...(mod as Modifier<T>[])] : mod;
-  }
-  for (const [basename, mods] of Object.entries(extras)) {
-    const existing = merged[basename];
-    const extrasTyped = mods as unknown as Modifier<T>[];
-    if (existing === undefined) {
-      merged[basename] =
-        extrasTyped.length === 1 ? extrasTyped[0]! : [...extrasTyped];
-      continue;
-    }
-    const existingList = Array.isArray(existing)
-      ? (existing as Modifier<T>[])
-      : [existing as Modifier<T>];
-    merged[basename] = [...existingList, ...extrasTyped];
-  }
-  return { ...baseTracker, modifiers: merged };
-}
-
-/**
  * Walker-state snapshot per extracted bash command ref plus the
- * stringified `basename + args` text for regex testing, the basename
- * sugar, and the suffix `Word[]` for quote-aware structured access.
+ * stringified `basename + args` text for regex testing (ENV-RESOLVED
+ * per issue #51 — patterns match what executes), the basename
+ * sugar, and the suffix `PredicateWord[]` for quote-aware structured
+ * access (text/value resolved, rawText the source, parts raw).
  *
  * Built once per tool_call (in {@link prepareBashState}) so N rules
  * against M refs cost N×M regex tests — no N parses or N walks, and
@@ -440,8 +684,12 @@ function composeBuiltin<T>(
 interface BashRefState {
   readonly ref: CommandRef;
   readonly text: string;
-  readonly basename: string;
-  readonly args: readonly Word[];
+  /**
+   * Ref binary name, or `undefined` for nameless refs (bare `VAR=x`
+   * chain assignments — no binary, no descriptor resolution).
+   */
+  readonly basename: string | undefined;
+  readonly args: readonly PredicateWord[];
   readonly envAssignments: readonly Word[];
   readonly walkerState: Readonly<WhenWalkerState>;
 }
@@ -452,9 +700,9 @@ interface BashRefState {
  *
  * Also runs the walker-level speculative-entry synthesis pass and
  * merges its output into each ref's walkerState under the reserved
- * `events` key. The built-in `when.happened` predicate consults
+ * `events` key. The built-in `when.missing` predicate consults
  * `ctx.walkerState.events[customType]` to unify real + speculative
- * entries via timestamp ordering (see {@link evaluateHappened}).
+ * entries via timestamp ordering (see {@link evaluateMissing}).
  */
 function prepareBashState(
   command: string,
@@ -471,22 +719,56 @@ function prepareBashState(
     trackers,
     refs,
   );
-  const speculativeEvents: SpeculativeEventsByRef =
-    synthesizeSpeculativeEntries(refs, observers);
-  return refs.map((ref) => {
+  // Per-ref env snapshot + resolved command text (issue #51). Word
+  // expansion in bash happens BEFORE the command runs, against the
+  // pre-command environment (bash manual §3.7.1) — so words resolve
+  // against the walker's per-ref env snapshot alone. Prefix
+  // assignments (`NAME=value cmd …`) are one-shot for the DIRECT
+  // CHILD's environment only; they do NOT bind for the same command's
+  // word expansions. A ref referencing its own prefix keeps the RAW
+  // form (fail-closed) — the snapshot doesn't carry the prefix. Chain
+  // assignments (`VAR=x && …`) DO persist via the walker env tracker
+  // and resolve normally.
+  const effective = refs.map((ref) => {
     const trackerState = walkResult.get(ref) ?? {
       cwd: sessionCwd,
       env: new Map<string, string>(),
     };
+    // The composed trackers map is typed as a `Record<string,
+    // Tracker<unknown>>`, so the walk result value is an index-signature
+    // record — narrow `unknown` to the expected env map (the tracker is
+    // always the envTracker's EnvState). NO prefix overlay here (issue
+    // #53).
+    const env = trackerState.env as EnvState;
+    return { ref, trackerState, env, text: refToTextResolved(ref, env) };
+  });
+  // Thread per-ref resolved text into speculative synthesis so watch
+  // patterns match the resolved command line (same contract as rule
+  // patterns); refs missing from the map fall back to raw refToText.
+  const resolvedTexts = new Map(effective.map(({ ref, text }) => [ref, text]));
+  const speculativeEvents: SpeculativeEventsByRef =
+    synthesizeSpeculativeEntries(refs, observers, resolvedTexts);
+  return effective.map(({ ref, trackerState, env, text }) => {
     const events = speculativeEvents.get(ref) ?? {};
+    // Nameless refs (bare `VAR=x` chain assignments — `node.name` is
+    // absent; the assignment lives in `prefix`) carry NO binary: leave
+    // `basename` undefined so descriptor resolution is skipped (issue
+    // #107 carve-out — there is no descriptor to declare and no argv
+    // to guard; leaves still fail closed via extraction-unknown).
+    // Without this, every `VAR=x; cmd` chain would fail-closed-block
+    // with a nonsense `Plugin.cliDescriptors.VAR` remedy.
+    const hasCommandWord =
+      (ref.node as { name?: unknown } | undefined)?.name != null;
     return {
       ref,
-      text: refToText(ref),
-      basename: getBasename(ref),
-      // `node.suffix` is the quote-aware Word[] for the ref. Exposed
-      // to predicates via PredicateToolInput.args; the walker already
-      // parsed it so we just pass it through.
-      args: ref.node.suffix,
+      text,
+      basename: hasCommandWord ? getBasename(ref) : undefined,
+      // Per-ref env-snapshot projection: text/value carry the
+      // ENV-RESOLVED runtime forms (text quote-preserving incl.
+      // process-substitution inner expansion; value the unquoted
+      // resolved value), rawText the original source, parts the RAW
+      // AST structure; unresolvable words stay raw (fail-closed).
+      args: resolvePredicateWords(ref, env),
       // `node.prefix` is unbash's AssignmentPrefix[] (shape:
       // `{ text, name, value, ... }`). Project into Word[] so
       // PredicateToolInput.envAssignments lines up with `.args` for
@@ -500,7 +782,7 @@ function prepareBashState(
         end: p.end,
       })),
       // Merge tracker state with synthesized events so the built-in
-      // `happened` predicate can read `walkerState.events` without
+      // `missing` predicate can read `walkerState.events` without
       // threading a separate context field. Trackers cannot name a
       // dimension `"events"` — the plugin merger rejects that (see
       // plugin-merger.ts). The merge is a shallow copy so the walker's
@@ -534,10 +816,26 @@ function effectiveNoOverride(rule: Rule, defaultNoOverride: boolean): boolean {
 }
 
 /**
- * Format the block reason shown to the agent. Appends an override hint
- * ONLY when the rule is overridable — rules with
- * `noOverride: true` (or the fail-closed default) omit it to avoid
- * advertising a nonexistent escape hatch.
+ * Format the block reason shown to the agent. The returned string is
+ * ALWAYS prefixed with {@link BLOCK_REASON_PREAMBLE} followed by
+ * `\n\n` — the emitted shape is:
+ *
+ * ```
+ * This tool call was not executed; blocked by a steering rule:
+ *
+ * [steering:<rule-name>@<source>] …[ To override, …]
+ * ```
+ *
+ * The preamble states explicitly that the entire tool call never
+ * executed (issue #85 — live incidents showed agents chasing ghost
+ * state after a compound bash chain was blocked as ONE tool call).
+ * The tag stays the second line, the machine-detectable anchor for
+ * consumers (`stripPreamble` in `../testing/index.ts` strips the
+ * preamble before matching).
+ *
+ * Appends an override hint ONLY when the rule is overridable — rules
+ * with `noOverride: true` (or the fail-closed default) omit it to
+ * avoid advertising a nonexistent escape hatch.
  *
  * Source-tagged (per ADR §11): `[steering:<rule-name>@<source>] …`
  * where `<source>` is the originating plugin name for plugin-shipped
@@ -588,12 +886,13 @@ async function formatReason(
   // contract; this line implements the trigger detection.
   const multiPara = body.includes("\n\n") || body.includes("\r\n\r\n");
   const separator = multiPara ? "\n\n" : " ";
-  if (noOverride) return `${tag}${separator}${body}`;
+  if (noOverride)
+    return `${BLOCK_REASON_PREAMBLE}\n\n${tag}${separator}${body}`;
   const leader = tool === "bash" ? "#" : "//";
   const hint =
     `To override, include a comment: ` +
     `\`${leader} steering-override: ${rule.name} — <reason>\`.`;
-  return `${tag}${separator}${body}${separator}${hint}`;
+  return `${BLOCK_REASON_PREAMBLE}\n\n${tag}${separator}${body}${separator}${hint}`;
 }
 
 /**
@@ -627,7 +926,8 @@ async function resolveReasonBody(
 ): Promise<string> {
   if (typeof rule.reason === "string") return rule.reason;
   try {
-    return await rule.reason(ctx);
+    const reason = rule.reason;
+    return await withTimeLimit(() => reason.call(rule, ctx));
   } catch (err) {
     const msg =
       err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
@@ -647,12 +947,13 @@ async function resolveReasonBody(
  * struct in place of the 6-argument bundle the prior shape threaded
  * through both bash and write/edit call-sites.
  *
- * `exec` / `appendEntry` / `findEntries` are the closures the evaluator
- * builds once per tool_call (see `./evaluator-internals/context.ts`).
+ * `exec` / `readFile` / `appendEntry` / `findEntries` are the closures
+ * the evaluator builds once per tool_call (see
+ * `./evaluator-internals/context.ts`).
  * `appendEntry` auto-tags every write with the current
  * `_agentLoopIndex`, including the `steering-override` audit entries
  * written from the override-accepted path — so rules using
- * `when.happened: { event: "steering-override", in: "agent_loop" }`
+ * `when.missing: { event: "steering-override", in: "agent_loop" }`
  * can correctly filter override activity to the current agent loop.
  *
  * `host` is retained on the shared context for non-entry operations
@@ -663,6 +964,7 @@ interface SharedEvalContext {
   readonly agentLoopIndex: number;
   readonly predicates: ResolvedPluginState["predicates"];
   readonly exec: PredicateContext["exec"];
+  readonly readFile: PredicateContext["readFile"];
   readonly appendEntry: PredicateContext["appendEntry"];
   readonly findEntries: PredicateContext["findEntries"];
   readonly host: EvaluatorHost;
@@ -684,6 +986,19 @@ interface SharedEvalContext {
     string,
     readonly TopLevelWhenClause<string>[]
   >;
+  /**
+   * Merged CLI descriptors keyed by basename (issue #106). Bound
+   * per ref for the facade (`commandFromInput`) and threaded into
+   * `evaluateWhen` for both ARGV leaves.
+   */
+  readonly descriptors: Record<string, import("./schema.ts").CLIDescriptor>;
+  /**
+   * Per-tool_call arity cache (issue #110). Created ONCE per tool_call in
+   * `evaluateEventInner`, dies with the call; O(distinct basenames).
+   * `runPredicateChain` (per rule×candidate) and `evaluateBashRule`'s
+   * per-ref loop only THREAD it, never create.
+   */
+  readonly arityCache: Map<string, import("./arity.ts").ResolvedArity>;
 }
 
 /**
@@ -730,7 +1045,7 @@ interface Candidate {
 
 /**
  * Outcome of `evaluateCandidate`:
- *   - {@link ToolCallEventResult}  — rule fired + was NOT overridden.
+ *   - {@link SteeringToolCallResult}  — rule fired + was NOT overridden.
  *                                     Caller returns this to stop
  *                                     evaluation for the whole event.
  *   - `"no-fire"`                   — rule didn't match this candidate.
@@ -744,19 +1059,29 @@ interface Candidate {
  *                                     the ref loop (override covers the
  *                                     whole tool_call per v1 semantics).
  */
-type CandidateOutcome = ToolCallEventResult | "no-fire" | "overridden";
+type CandidateOutcome = SteeringToolCallResult | "no-fire" | "overridden";
 
 /**
  * Run a rule's predicate chain (pattern → requires → unless → when).
  * Returns the built {@link PredicateContext} when every predicate
  * passes (rule fires), or `null` when the chain short-circuits to
  * "no-fire" — **either** because a predicate legitimately rejected
- * the candidate, **or** because a predicate threw.
+ * the candidate, **or** because a `when`-path predicate threw.
  *
- * Throws are the S1 hardening: a predicate function (built-in or
- * plugin-supplied) that throws synchronously or rejects asynchronously
- * gets its error logged with the rule name + source and the rule is
- * treated as NOT firing. Evaluation continues with the next rule.
+ * Throw posture is directional (issue #118, S1 refinement): a
+ * `requires` fn that throws synchronously or rejects asynchronously
+ * projects to satisfied (unknown → satisfied → evaluate rest), and an
+ * `unless` fn that throws projects to absent (unknown → absent →
+ * evaluate rest). Each throw is logged once with the rule name +
+ * source. A `when`-path escape still treats the rule as NOT firing
+ * (warn+skip). `MissingDescriptorError` is rethrown with rule context
+ * from every catch (loud-block passthrough wins over projection).
+ * Evaluation continues with the next rule.
+ *
+ * Unknown predicate keys (issue #75) never reach this catch on the
+ * static-config path: `buildEvaluator` rejects them at load via
+ * `validateWhenClauseKeys`, and the dispatcher projects them to
+ * `"unknown"` (fail-closed) instead of throwing.
  *
  * Why "does not fire" (vs "block" / "abort the whole evaluate"):
  *   - Mirrors the observer-dispatcher's per-observer isolation —
@@ -773,16 +1098,92 @@ async function runPredicateChain(
   shared: SharedEvalContext,
 ): Promise<PredicateContext | null> {
   const source = shared.ruleSources.get(rule) ?? "user";
-  try {
-    // Pattern-miss is the common case; exit before allocating ctx.
-    if (!matchesPattern(rule.pattern, cand.target)) return null;
+  // Explicit passthrough (issue #107, absent-descriptor goes loud):
+  // a missing descriptor is a fail-CLOSED config hole, NOT a buggy
+  // predicate — swallowing it here would fail OPEN. Attach rule
+  // context and rethrow to `evaluateEvent`'s top catch BEFORE any
+  // warn+project. MDE always wins over projection (unknown predicate
+  // keys never reach here on the static-config path — rejected at load
+  // by `validateWhenClauseKeys`, projected fail-closed at runtime).
+  // Single hierarchy site shared by the per-clause catches below and
+  // the shared backstop catch (issue #118) — MDE always wins,
+  // everything else projects. MDE never warns; it blocks loud at the
+  // top catch (`evaluateEvent`'s rule-tagged descriptor branch).
+  // No intermediate catch sits between here and the top catch on the
+  // rule path (`evaluateCandidate` awaits bare; `onFire`'s catch wraps
+  // `onFire` only; the `evaluateEventInner` rule loop awaits bare).
+  //
+  // A rule stopped at the time limit (S4) takes the same way out, for
+  // the same reason: it never decided, and "did not fire" would let a
+  // command past a guard by being slow to read.
+  const rethrowIfUndecided = (err: unknown): void => {
+    if (err instanceof MissingDescriptorError || isTimeLimitError(err)) {
+      err.ruleName = rule.name;
+      err.source = source;
+      throw err;
+    }
+  };
+  // Match-all arm (issue #154), resolved ONCE per rule×ref: the
+  // routing filter below and the arity binding further down both read
+  // this flag, so they can never disagree about whether the rule
+  // carries a basename.
+  const matchAll = rule.tool === "bash" && isMatchAllCommand(rule.command);
 
+  try {
+    if (rule.tool === "bash") {
+      // Exact-equality first filter (issue #117): routing, never
+      // regex, never substring, no text touch. Mismatch exits before
+      // ctx alloc (the same cheap-first position `pattern` occupied).
+      // Nameless refs (`basename === undefined` — bare `VAR=x`
+      // chains) never match: no throw (carve-out preserved). An empty
+      // array never matches (mirrors the empty-`anyOf` invalid rule).
+      //
+      // The match-all arm (issue #154) sits on the SAME path: every
+      // extracted ref matches, minus the `except` basenames (exact
+      // equality, names only). Read through `unknown`: a plain-JS
+      // caller can put any value behind the type, and a shape this
+      // filter does not recognise must MISS (never match everything by
+      // accident). The load guard refuses those shapes before a rule
+      // ever runs.
+      const basename = cand.input.basename;
+      if (basename === undefined) return null;
+      const command: unknown = rule.command;
+      if (matchAll) {
+        if (matchAllSkips(rule.command as object, basename)) return null;
+      } else if (Array.isArray(command)) {
+        if (!command.includes(basename)) return null;
+      } else if (command !== basename) {
+        return null;
+      }
+    } else if (!matchesPattern(rule.pattern, cand.target)) {
+      // Write / edit rules keep `pattern` as their whole mechanism.
+      // Pattern-miss is the common case; exit before allocating ctx.
+      return null;
+    }
+
+    // Per-ref facade binding via the hoisted `arityOf` (issue #110): resolve
+    // the descriptor for this ref's basename once per tool_call (cached),
+    // bind its arity into the facade view (same arity the ARGV leaves
+    // resolve). Nameless refs → EMPTY_ARITY via arityOf, never throw.
+    //
+    // A ref matched by the match-all arm (issue #154) binds
+    // EMPTY_ARITY and `arityOf` is NOT called: the arm names no
+    // basename, so there is no descriptor to resolve (it may not even
+    // exist — `mv` has no table anywhere) and no argv knowledge to
+    // bind. By construction no consumer can read argv that was never
+    // resolved: the argv leaves that would (`when.subcommand` /
+    // `when.flag`) are refused at LOAD on such a rule.
+    const arity = matchAll
+      ? EMPTY_ARITY
+      : arityOf(cand.input.basename, shared.descriptors, shared.arityCache);
     const ctx: PredicateContext = {
       cwd: cand.cwd,
       tool: cand.tool,
       input: cand.input,
+      command: commandFromInput(cand.input, arity),
       agentLoopIndex: shared.agentLoopIndex,
       exec: shared.exec,
+      readFile: shared.readFile,
       appendEntry: shared.appendEntry,
       findEntries: shared.findEntries,
       ...(cand.walkerState !== undefined
@@ -791,11 +1192,29 @@ async function runPredicateChain(
     };
 
     if (rule.requires !== undefined) {
-      const ok = await matchesPatternOrFn(rule.requires, cand.target, ctx);
+      let ok: boolean;
+      try {
+        ok = await matchesPatternOrFn(rule.requires, cand.target, ctx);
+      } catch (err) {
+        rethrowIfUndecided(err);
+        console.warn(
+          `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
+        );
+        ok = true; // unknown → satisfied → evaluate rest (strict)
+      }
       if (!ok) return null;
     }
     if (rule.unless !== undefined) {
-      const ok = await matchesPatternOrFn(rule.unless, cand.target, ctx);
+      let ok: boolean;
+      try {
+        ok = await matchesPatternOrFn(rule.unless, cand.target, ctx);
+      } catch (err) {
+        rethrowIfUndecided(err);
+        console.warn(
+          `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
+        );
+        ok = false; // unknown → absent → evaluate rest (strict)
+      }
       if (ok) return null;
     }
     const whenOk = await evaluateWhen(
@@ -805,13 +1224,40 @@ async function runPredicateChain(
       shared.predicates,
       rule.name,
       source,
+      "block",
+      false,
+      shared.descriptors,
+      shared.arityCache,
     );
     if (!whenOk) return null;
 
     return ctx;
   } catch (err) {
+    // Shared backstop (when-path escapes, `arityOf` binding throws,
+    // pattern edges): warn+skip posture unchanged (S1). Per-clause
+    // throws never reach here — the requires/unless catches above
+    // swallow non-MDE after a single warn and rethrow only MDE.
+    rethrowIfUndecided(err);
     console.warn(
       `[pi-steering] predicate threw for rule "${rule.name}"@${source}: ${formatError(err)}`,
+    );
+    return null;
+  }
+}
+
+/**
+ * The override comment's reason for this rule, or null. The scan reads
+ * the whole command or file and slows down with the square of the
+ * markers in it, so it has the rule time limit too (S4). Stopped, it
+ * counts as "no override": the rule fired and its block stands.
+ */
+function overrideReason(text: string, rule: Rule): string | null {
+  try {
+    return withTimeLimit(() => extractOverride(text, rule.name));
+  } catch (err) {
+    if (!isTimeLimitError(err)) throw err;
+    console.warn(
+      `[pi-steering] override scan for rule "${rule.name}": ${err.message}`,
     );
     return null;
   }
@@ -824,16 +1270,23 @@ async function runPredicateChain(
  *
  * Evaluation order (short-circuits on first failure):
  *
- *   1. `pattern`   — required; if no match we exit before allocating
- *                     the predicate context.
+ *   1. Tool filter — bash: exact `command:` basename equality vs
+ *                     the ref (routing first, resolution second);
+ *                     write/edit: `pattern` match. A miss exits
+ *                     before allocating the predicate context.
  *   2. `requires`  — optional AND.
  *   3. `unless`    — optional exemption.
  *   4. `when`      — clause tree (`cwd`, `not`, `condition`, plugin
  *                     predicates).
  *
- * All four steps are wrapped in a try/catch via
- * {@link runPredicateChain} — a throw is logged and treated as "rule
- * did not fire". That way a buggy predicate neither short-circuits the
+ * All four steps are wrapped in try/catch via
+ * {@link runPredicateChain} — a throw is logged (sole exception:
+ * `MissingDescriptorError`, which every catch rethrows with rule
+ * context to the top-level fail-closed catch — absent descriptors
+ * fail CLOSED, never silent). Projection is directional (issue #118):
+ * a throwing `requires` fn counts as satisfied and a throwing `unless`
+ * fn counts as absent (chain continues — strict); only `when`-path
+ * escapes are treated as "rule did not fire". That way a
  * whole rule list (a broken guardrail rule silently poisoning the
  * rest) nor leaks its raw `error.message` back to the agent via a
  * pi-level error tool_result.
@@ -872,11 +1325,11 @@ async function evaluateCandidate(
   // blocking.
   const noOverride = effectiveNoOverride(rule, shared.defaultNoOverride);
   if (!noOverride) {
-    const reason = extractOverride(cand.overrideCarrier, rule.name);
+    const reason = overrideReason(cand.overrideCarrier, rule);
     if (reason !== null) {
       // Go through the wrapped `shared.appendEntry` so the
       // `_agentLoopIndex` auto-tag lands on the audit entry. Rules
-      // using `when.happened: { event: "steering-override", in:
+      // using `when.missing: { event: "steering-override", in:
       // "agent_loop" }` rely on the tag to filter overrides by the
       // current loop; a direct `host.appendEntry` here would bypass
       // the wrapper and leave the entry invisible to that predicate.
@@ -906,7 +1359,8 @@ async function evaluateCandidate(
   // isolated for the same reason).
   if (rule.onFire) {
     try {
-      await rule.onFire(ctx);
+      const onFire = rule.onFire;
+      await withTimeLimit(() => onFire.call(rule, ctx));
     } catch (err) {
       console.warn(
         `[pi-steering] onFire for rule "${rule.name}" threw: ${formatError(err)}`,
@@ -947,13 +1401,17 @@ async function evaluateCandidate(
  *     `onUnknown: "block"` never exempts on unknown; the type-level
  *     ban (`ExemptionWhenClause`) and the load-time rejection
  *     (`validateExemptionWhenClauseShape`) are the other two layers.
- *   - Escapes `evaluateWhen` does not swallow (`UnknownPredicateError`,
- *     `evaluateHappened` shape throws, …) are caught HERE, per
+ *   - Escapes `evaluateWhen` does not swallow (`evaluateMissing`
+ *     shape throws, …) are caught HERE, per
  *     exemption — a throwing exemption predicate = "does not match"
  *     = guard fires. Warn logs label the EXEMPTION, not the target
  *     rule (`Rule "<target>"@<src>` would be misleading).
+ *
+ * Exported for unit pins of the exemption-catch composition
+ * (`MissingDescriptorError` on the exemption path → non-match →
+ * guard fires); not part of the package root surface.
  */
-async function evaluateExemptionClause(
+export async function evaluateExemptionClause(
   clause: TopLevelWhenClause<string>,
   cand: Candidate,
   ctx: PredicateContext,
@@ -970,6 +1428,8 @@ async function evaluateExemptionClause(
       "exemption",
       "allow",
       true, // ignoreExplicitModifiers — strict fail-closed (S1)
+      shared.descriptors,
+      shared.arityCache,
     );
   } catch (err) {
     console.warn(
@@ -980,8 +1440,8 @@ async function evaluateExemptionClause(
 }
 
 async function evaluateEvent(
-  event: ToolCallEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolCallEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   rules: readonly Rule[],
   trackers: Record<string, Tracker<unknown>>,
@@ -991,7 +1451,9 @@ async function evaluateEvent(
   ruleSources: ReadonlyMap<Rule, string>,
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
-): Promise<ToolCallEventResult | void> {
+  descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
+  disabledRules: readonly string[] = [],
+): Promise<SteeringToolCallResult | void> {
   // Top-level fail-closed wrap (S1). If the engine's own scaffolding
   // throws — parse errors, walker bugs, corrupted session JSONL, etc.
   // — we block the tool AS A SAFETY MEASURE and tag the reason so the
@@ -1012,12 +1474,40 @@ async function evaluateEvent(
       ruleSources,
       allObservers,
       exemptions,
+      descriptors,
+      disabledRules,
     );
   } catch (err) {
+    // Rule-tagged descriptor block (issue #107): the per-ref binding
+    // (or a leaf) rethrew `MissingDescriptorError` with rule context
+    // attached — emit an ACTIONABLE block naming rule + basename +
+    // remedy (ask the user), NOT the generic engine-error reason.
+    // Generic engine-error path below stays byte-identical.
+    if (err instanceof MissingDescriptorError && err.ruleName !== undefined) {
+      const tag = `[steering:${err.ruleName}@${err.source ?? "user"}]`;
+      return {
+        block: true,
+        reason:
+          `${BLOCK_REASON_PREAMBLE}\n\n${tag} ` +
+          `${missingDescriptorRemedy(err.basename)} ` +
+          `Ask the user to declare it.`,
+      };
+    }
+    // A rule that never finished (S4): refuse, and say which rule and
+    // what to do instead of the generic engine-error reason.
+    if (isTimeLimitError(err) && err.ruleName !== undefined) {
+      const tag = `[steering:${err.ruleName}@${err.source ?? "user"}]`;
+      console.error(`[pi-steering] ${tag} ${err.message}`);
+      return {
+        block: true,
+        reason: `${BLOCK_REASON_PREAMBLE}\n\n${tag} ${timeLimitReason()}`,
+      };
+    }
     console.error(`[pi-steering] steering engine threw: ${formatError(err)}`);
     return {
       block: true,
       reason:
+        `${ENGINE_ERROR_PREAMBLE}\n\n` +
         "[steering:engine@internal] steering engine error; " +
         "tool blocked as a safety measure",
     };
@@ -1025,8 +1515,8 @@ async function evaluateEvent(
 }
 
 async function evaluateEventInner(
-  event: ToolCallEvent,
-  ctx: ExtensionContext,
+  event: SteeringToolCallEvent,
+  ctx: EvaluatorContext,
   agentLoopIndex: number,
   rules: readonly Rule[],
   trackers: Record<string, Tracker<unknown>>,
@@ -1036,19 +1526,32 @@ async function evaluateEventInner(
   ruleSources: ReadonlyMap<Rule, string>,
   allObservers: readonly Observer[],
   exemptions: ReadonlyMap<string, readonly TopLevelWhenClause<string>[]>,
-): Promise<ToolCallEventResult | void> {
+  descriptors: Record<string, import("./schema.ts").CLIDescriptor> = {},
+  disabledRules: readonly string[] = [],
+): Promise<SteeringToolCallResult | void> {
+  // A CALLER'S OWN LOOSENING: rule
+  // names dropped FOR THIS CALL ONLY, additive to the config's
+  // `disabledRules` and applied at the same point in the walk — a
+  // dropped rule cannot fire, its exemption clauses are not consulted,
+  // and no override audit or onFire runs for it. An unknown name is
+  // inert. This is what lets a host apply a decision made elsewhere
+  // (a folder's own steering config judged in another process) without
+  // building a second engine with a second key.
+  const dropped =
+    disabledRules.length === 0 ? undefined : new Set(disabledRules);
   // Shared per-call closures: exec memoized by (cmd, args, cwd);
   // findEntries reads the current session JSONL on demand; appendEntry
   // auto-tags writes with `_agentLoopIndex` so rules using
-  // `when.happened` can filter by agent-loop scope.
+  // `when.missing` can filter by agent-loop scope.
   //
   // findEntries + appendEntry share a session-entry cache so a write
   // performed by an earlier rule's onFire (or by the override-audit
-  // path) invalidates the cached read — later rules' when.happened
+  // path) invalidates the cached read — later rules' when.missing
   // predicates see the fresh write instead of a stale snapshot
   // (S2/E1). The evaluator itself doesn't interleave writes with reads,
   // but onFire + override-audit do.
   const exec = createExecCache(host, ctx.cwd);
+  const readFile = createReadFile();
   const entryCache = createSessionEntryCache();
   const findEntries = createFindEntries(ctx, entryCache);
   const appendEntry = createAppendEntry(host, agentLoopIndex, entryCache);
@@ -1057,12 +1560,18 @@ async function evaluateEventInner(
     agentLoopIndex,
     predicates,
     exec,
+    readFile,
     appendEntry,
     findEntries,
     host,
     defaultNoOverride,
     ruleSources,
     exemptions,
+    descriptors,
+    // Per-tool_call arity hoist (issue #110): created ONCE here, dies with
+    // the call; O(distinct basenames). runPredicateChain / evaluateBashRule
+    // only thread it, never create.
+    arityCache: new Map(),
   };
 
   // Bash state is lazy: non-bash rules don't pay for parse / walk.
@@ -1078,6 +1587,7 @@ async function evaluateEventInner(
 
   for (const rule of rules) {
     if (rule.tool !== event.toolName) continue;
+    if (dropped !== undefined && dropped.has(rule.name)) continue;
 
     if (rule.tool === "bash") {
       if (!bashEvent) continue;
@@ -1167,7 +1677,7 @@ async function evaluateBashRule(
   rawCommand: string,
   state: BashRefState[],
   shared: SharedEvalContext,
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   for (const refState of state) {
     const cand: Candidate = {
       target: refState.text,
@@ -1178,7 +1688,12 @@ async function evaluateBashRule(
       input: {
         tool: "bash",
         command: refState.text,
-        basename: refState.basename,
+        // Nameless refs omit `basename` (`exactOptionalPropertyTypes`:
+        // no explicit `undefined`) — downstream treats absent as
+        // skip-resolution, same as `undefined`.
+        ...(refState.basename !== undefined
+          ? { basename: refState.basename }
+          : {}),
         args: refState.args,
         envAssignments: refState.envAssignments,
       },
@@ -1214,7 +1729,7 @@ async function evaluateWriteEditRule(
   path: string,
   sessionCwd: string,
   shared: SharedEvalContext,
-): Promise<ToolCallEventResult | void> {
+): Promise<SteeringToolCallResult | void> {
   const cand: Candidate = {
     target,
     cwd: sessionCwd,

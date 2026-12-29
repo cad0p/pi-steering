@@ -3,7 +3,7 @@
 // Part of pi-steering.
 
 /**
- * `@cad0p/pi-steering` CLI. Two subcommands:
+ * `@cad0p/pi-steering` CLI. Subcommands:
  *
  *   pi-steering import-json <input.json> [-o <output.ts>]
  *     Convert a v1 JSON config to the v2 TS config shape.
@@ -11,16 +11,30 @@
  *   pi-steering list [--format=text|json]
  *     Resolve the two-layer config (project `<cwd>/.pi/steering/` +
  *     global `<agentDir>/steering/`) from the CWD and print the
- *     effective plugins / rules / observers / disables.
+ *     effective plugins / rules / observers / disables. The project
+ *     layer is gated on pi's project-trust formula (mirrored here,
+ *     non-UI: trust.json / no trust-requiring resources → trusted);
+ *     the global layer always loads. The mirror is cross-checked
+ *     against pi's real trust machinery by a live-oracle fidelity
+ *     test + a weekly upstream drift workflow that files `[drift]`
+ *     issues on any mismatch (see the mirror section below).
+ *
+ *   pi-steering update [--undo | --auto [on|off] | --if-auto]
+ *     Bring the newest global rules in, or leave the old ones untouched
+ *     (see src/update.ts).
  *
  * Exit codes:
  *   0 - success
  *   1 - invalid arguments / file read / parse error / `list`
  *       surfaced one or more error-class diagnostics (CI-lint signal)
  *   2 - import-json conversion error ({@link FromJSONError})
+ *   3 - `update` refused the new rules; the old ones are still there
  */
 
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { FromJSONError, fromJSON } from "../compat.ts";
 import { EVALUATOR_BUILTIN_TRACKERS } from "../evaluator.ts";
 import { finalizePluginState } from "../internal/finalize-plugin-state.ts";
@@ -28,7 +42,7 @@ import {
   formatSingleLineDiagnostic,
   runMergerPipeline,
 } from "../internal/session-runtime.ts";
-import { loadConfigs } from "../loader.ts";
+import { loadConfigs, resolveAgentDir } from "../loader.ts";
 import type {
   Exemption,
   Observer,
@@ -37,6 +51,16 @@ import type {
   SteeringDiagnostic,
   TopLevelWhenClause,
 } from "../schema.ts";
+import {
+  runUpdate,
+  setAutoUpdate,
+  undoUpdate,
+  updateIfAuto,
+} from "../update.ts";
+
+// `import.meta.main` (Node >=22.18, inside the 22.19.0 engines floor)
+// is typed by @types/node from 22.18.0 on — at or below our `^22.19.0`
+// types floor, so no augmentation needed here.
 
 /**
  * CLI entrypoint. Exported (not just `void main(...)` at module top)
@@ -58,10 +82,47 @@ export async function main(argv: string[]): Promise<number> {
   if (subcommand === "list") {
     return runList(rest);
   }
+  if (subcommand === "update") {
+    return runUpdateCommand(rest);
+  }
 
   process.stderr.write(`pi-steering: unknown subcommand "${subcommand}"\n\n`);
   printHelp();
   return 1;
+}
+
+function runUpdateCommand(args: string[]): number {
+  const agentDir = resolveAgentDir();
+  const say = (line: string) => process.stdout.write(`${line}\n`);
+  const tell = ({ status, message }: ReturnType<typeof runUpdate>) => {
+    process[status === "done" ? "stdout" : "stderr"].write(`${message}\n`);
+    return { done: 0, refused: 3, unavailable: 1 }[status];
+  };
+
+  switch (args.join(" ")) {
+    case "":
+      return tell(runUpdate({ agentDir, say }));
+    case "--undo":
+      return tell(undoUpdate({ agentDir, say }));
+    case "--auto":
+      return tell(setAutoUpdate(agentDir));
+    case "--auto off":
+      return tell(setAutoUpdate(agentDir, false));
+    case "--auto on":
+      return (
+        tell(setAutoUpdate(agentDir, true)) ||
+        tell(runUpdate({ agentDir, say }))
+      );
+    case "--if-auto": {
+      const result = updateIfAuto({ agentDir, say });
+      return result === undefined ? 0 : tell(result);
+    }
+    default:
+      process.stderr.write(
+        "pi-steering: update takes --undo, --auto, --auto on, --auto off or --if-auto\n",
+      );
+      return 1;
+  }
 }
 
 function printHelp(): void {
@@ -82,7 +143,26 @@ SUBCOMMANDS
       <agentDir>/steering/) and print the resolved plugins, rules,
       and observers, grouped by source. Useful for answering "which
       rules are active here?" without reading the config files by
-      hand.
+      hand. The project layer loads only when the current directory
+      is trusted per pi's project-trust formula (trust.json entries
+      under <agentDir>/trust.json, or no trust-requiring resources
+      present); the global layer always loads.
+
+  update
+      Bring in the newest rules for <agentDir>/steering/ from the git
+      branch it follows, with the packages they need. The whole git
+      checkout moves forward, as with a git pull. The new rules are
+      tested in a private copy first; if anything fails, the old ones
+      stay on, unchanged. Your own files and edits are kept. Open pi
+      sessions keep the old rules until they are restarted.
+
+  update --undo
+      Put back the rules, packages and files from before the last update.
+
+  update --auto [on|off]
+      Say whether "pi update" brings new rules in too, or change it. "on"
+      also updates now. It needs a pi launcher that runs
+      "pi-steering update --if-auto" first; see the README.
 
 OPTIONS
   -h, --help    Show this help.
@@ -219,13 +299,21 @@ async function runList(args: string[]): Promise<number> {
   }
 
   // Load project layer (cwd) + global layer (agent dir) and merge.
-  // CLI deliberately omits DEFAULT_PLUGINS / DEFAULT_RULES; runtime
-  // injects them.
+  // The CLI loads exactly what the configs declare — there are no
+  // engine-injected default plugins or rules (issue #72), so `list`
+  // output is fully truthful (every rule has a declared provenance).
+  // The project layer is gated on pi's project-trust
+  // formula (mirrored in `resolveCliProjectTrust` below); info-class
+  // diagnostics (the trust skip) flow through `recordDiagnostic` to
+  // stderr like every other severity.
   let layers: readonly SteeringConfig[];
   let loaderDiagnostics: readonly SteeringDiagnostic[] = [];
+  let projectLayerTrusted = true;
   try {
+    projectLayerTrusted = resolveCliProjectTrust(process.cwd());
     ({ layers, diagnostics: loaderDiagnostics } = await loadConfigs(
       process.cwd(),
+      { projectLayerTrusted },
     ));
   } catch (err) {
     process.stderr.write(
@@ -259,7 +347,9 @@ async function runList(args: string[]): Promise<number> {
 
   if (layers.length === 0) {
     if (format === "json") {
-      process.stdout.write(`${JSON.stringify(emptyListJSON(), null, 2)}\n`);
+      process.stdout.write(
+        `${JSON.stringify(emptyListJSON(projectLayerTrusted), null, 2)}\n`,
+      );
     } else {
       process.stdout.write("No steering config found.\n");
     }
@@ -274,12 +364,168 @@ async function runList(args: string[]): Promise<number> {
 
   if (format === "json") {
     process.stdout.write(
-      `${JSON.stringify(renderListJSON(config), null, 2)}\n`,
+      `${JSON.stringify(renderListJSON(config, projectLayerTrusted), null, 2)}\n`,
     );
   } else {
     process.stdout.write(renderListText(config));
   }
   return sawError ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Project-trust resolution (CLI mirror of pi's non-UI formula)
+// ---------------------------------------------------------------------------
+
+/**
+ * Resources that force a project-trust decision when present under
+ * `<dir>/.pi/`. Mirrors pi's `TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES`
+ * (trust-manager.js) — the CLI reimplements pi's non-UI trust formula
+ * because pi's `exports` map blocks deep imports of its internals.
+ * The mirror is cross-checked against pi's REAL trust machinery by
+ * the live-oracle fidelity test (`src/bin/mirror-fidelity.test.ts`,
+ * always-on in CI) and by the weekly upstream drift workflow
+ * (`.github/workflows/drift-check.yml` — bumps pi, runs the full
+ * suite, files a `[drift]` issue on any mismatch).
+ * Scope note: fixed to pi's default `.pi` config dir — pi's
+ * configurable `pkg.piConfig.configDir` is out of scope (the loader
+ * itself is `.pi`-fixed, so the mirror and the loader stay in sync).
+ */
+const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES = [
+  "settings.json",
+  "extensions",
+  "skills",
+  "prompts",
+  "themes",
+  "SYSTEM.md",
+  "APPEND_SYSTEM.md",
+];
+
+/**
+ * Canonicalize a path like pi's `canonicalizePath` (paths.js):
+ * `realpathSync`, falling back to the raw path when the target
+ * doesn't exist (deleted cwd safe). Trust keys are canonicalized so
+ * symlinked directories resolve to the same entry pi would consult.
+ */
+function canonicalizePath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * CLI mirror of pi's `hasTrustRequiringProjectResources`
+ * (trust-manager.js): true when `<dir>/.pi/` holds any trust-requiring
+ * resource at the canonicalized cwd, or when any ancestor (cwd
+ * included) has an `.agents/skills` dir other than the user's own
+ * canonicalized `$HOME/.agents/skills`. Ancestor walk stops at root.
+ *
+ * Canonicalizes the cwd INTERNALLY (line-for-line pi's
+ * `canonicalizePath(resolvePath(cwd))`, trust-manager.js) so the
+ * standalone export behaves identically to pi on raw paths — the
+ * fidelity test feeds RAW paths to both sides, and the symlinked-cwd
+ * row exercises this parity.
+ */
+export function hasTrustRequiringProjectResourcesMirror(cwd: string): boolean {
+  const homeDir = canonicalizePath(resolve(process.env.HOME || homedir()));
+  const userAgentsSkillsDir = join(homeDir, ".agents", "skills");
+  let currentDir = canonicalizePath(resolve(cwd));
+  if (
+    TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.some((entry) =>
+      existsSync(join(currentDir, ".pi", entry)),
+    )
+  ) {
+    return true;
+  }
+  while (true) {
+    const agentsSkillsDir = join(currentDir, ".agents", "skills");
+    if (
+      agentsSkillsDir !== userAgentsSkillsDir &&
+      existsSync(agentsSkillsDir)
+    ) {
+      return true;
+    }
+    const parentDir = dirname(currentDir);
+    if (parentDir === currentDir) return false;
+    currentDir = parentDir;
+  }
+}
+
+/**
+ * Read `<agentDir>/trust.json` and resolve the nearest entry for
+ * `cwd` — ancestor walk, first true/false wins, null skipped,
+ * root-stop. Mirrors pi's `ProjectTrustStore.get` (trust-manager.js).
+ *
+ * Divergence (deliberate, O3): pi's `readTrustFile` THROWS on a
+ * malformed store (pi would crash at startup); the CLI is a read-only
+ * inspector and must not crash — it treats the store as EMPTY and
+ * writes a `pi-steering: trust store <path> …; ignoring` note to
+ * stderr ("unreadable" for read/parse failures, "malformed" for
+ * structurally invalid contents). The formula then proceeds on the
+ * empty store: with trust-requiring resources present the decision is
+ * UNTRUSTED and the project layer is skipped (mirror-faithful, no
+ * fail-open fallback). The malformed-store DIVERGENCE from pi (which
+ * throws) is asserted deliberately in the fidelity test.
+ */
+export function trustStoreGetMirror(cwd: string): boolean | null {
+  const agentDir = resolveAgentDir();
+  const trustPath = join(agentDir, "trust.json");
+  let parsed: unknown;
+  try {
+    const raw = readFileSync(trustPath, "utf8");
+    parsed = JSON.parse(raw);
+  } catch {
+    // Missing store = empty store (pi's readTrustFile returns {} for
+    // a nonexistent file). Unreadable / malformed JSON: same empty
+    // store, but noted on stderr so the skip that follows is
+    // explainable.
+    if (existsSync(trustPath)) {
+      process.stderr.write(
+        `pi-steering: trust store ${trustPath} unreadable; ignoring\n`,
+      );
+    }
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    process.stderr.write(
+      `pi-steering: trust store ${trustPath} malformed; ignoring\n`,
+    );
+    return null;
+  }
+  const store = parsed as Record<string, unknown>;
+  for (const value of Object.values(store)) {
+    if (value !== true && value !== false && value !== null) {
+      process.stderr.write(
+        `pi-steering: trust store ${trustPath} malformed; ignoring\n`,
+      );
+      return null;
+    }
+  }
+  // Ancestor walk: first true/false wins, null skipped, root-stop.
+  let currentDir = canonicalizePath(resolve(cwd));
+  while (true) {
+    const value = store[currentDir];
+    if (value === true || value === false) return value;
+    const parentDir = dirname(currentDir);
+    if (parentDir === currentDir) return null;
+    currentDir = parentDir;
+  }
+}
+
+/**
+ * CLI mirror of pi's non-UI project-trust formula (main.js):
+ * `trusted = !hasTrustRequiringProjectResources(cwd) ||
+ * trustStore.get(cwd) === true`. No override, no prompt — the CLI is
+ * a read-only inspector and adopts the resolved store decision.
+ * Cross-checked against pi's real formula by the fidelity test.
+ */
+export function resolveCliProjectTrust(cwd: string): boolean {
+  // Pre-canonicalization is now redundant (the mirror canonicalizes
+  // internally, like pi) — kept so CLI behavior stays byte-identical.
+  const resolvedCwd = canonicalizePath(resolve(cwd));
+  if (!hasTrustRequiringProjectResourcesMirror(resolvedCwd)) return true;
+  return trustStoreGetMirror(resolvedCwd) === true;
 }
 
 /**
@@ -302,7 +548,6 @@ function runCliMergeWithInfoCapture(layers: readonly SteeringConfig[]): {
   try {
     const { merged, resolved, diagnostics } = runMergerPipeline(
       layers,
-      undefined,
       EVALUATOR_BUILTIN_TRACKERS,
     );
     // Skipped on merge short-circuit; without resolved we can't
@@ -344,7 +589,10 @@ USAGE
 Loads the project layer (<cwd>/.pi/steering/) and the global layer
 (~/.pi/agent/steering/, or $PI_CODING_AGENT_DIR/steering) and prints
 the effective plugins, rules, and observers. Project layer wins on
-rule-name collision.
+rule-name collision. The project layer loads only when the current
+directory is trusted per pi's project-trust formula (trust.json
+entries, or no trust-requiring resources present); the global layer
+always loads.
 
 FLAGS
   --format=text   (default) human-readable grouped output
@@ -373,6 +621,7 @@ EXAMPLES
  */
 const KNOWN_PLUGIN_SOURCES: Record<string, string> = {
   git: "pi-steering/plugins/git",
+  rm: "pi-steering/plugins/rm",
 };
 
 /**
@@ -385,10 +634,13 @@ const KNOWN_PLUGIN_SOURCES: Record<string, string> = {
  *     userObservers: [{ name, writes }],
  *     disabled: { rules: [...], plugins: [...] },
  *     defaultNoOverride: bool|null,
- *     disableDefaults: bool|null
+ *     projectLayerTrusted: bool
  *   }
  */
-function renderListJSON(config: SteeringConfig): unknown {
+function renderListJSON(
+  config: SteeringConfig,
+  projectLayerTrusted: boolean,
+): unknown {
   const disabledSet = new Set(config.disabledRules ?? []);
   const disabledPluginsSet = new Set(config.disabledPlugins ?? []);
   const plugins = (config.plugins ?? []).map((p) => ({
@@ -419,11 +671,11 @@ function renderListJSON(config: SteeringConfig): unknown {
       plugins: config.disabledPlugins ?? [],
     },
     defaultNoOverride: config.defaultNoOverride ?? null,
-    disableDefaults: config.disableDefaults ?? null,
+    projectLayerTrusted,
   };
 }
 
-function emptyListJSON(): unknown {
+function emptyListJSON(projectLayerTrusted: boolean): unknown {
   return {
     plugins: [],
     userRules: [],
@@ -431,7 +683,7 @@ function emptyListJSON(): unknown {
     exemptions: [],
     disabled: { rules: [], plugins: [] },
     defaultNoOverride: null,
-    disableDefaults: null,
+    projectLayerTrusted,
   };
 }
 
@@ -594,7 +846,7 @@ function renderExemptionLines(
  * Compact summary of a `TopLevelWhenClause`. Returns a comma-separated list
  * of keys (e.g. `branch, cwd`). Built-in keys get special labels so
  * the output is informative without dumping full predicate values:
- *   - `happened` becomes `happened:<event>`
+ *   - `missing` becomes `missing:<event>`
  *   - `not` becomes `not:...`
  *   - `condition` stays `condition`
  *   - plugin predicates just show the key name (`branch`, `upstream`, …).
@@ -602,12 +854,12 @@ function renderExemptionLines(
 function whenSummaryKeys(when: TopLevelWhenClause<string>): string {
   const parts: string[] = [];
   for (const key of Object.keys(when)) {
-    if (key === "happened") {
-      const happened = when.happened;
-      if (happened !== undefined) {
-        parts.push(`happened:${happened.event}`);
+    if (key === "missing") {
+      const missing = when.missing;
+      if (missing !== undefined) {
+        parts.push(`missing:${missing.event}`);
       } else {
-        parts.push("happened");
+        parts.push("missing");
       }
     } else if (key === "not") {
       parts.push("not:...");
@@ -626,10 +878,14 @@ function plural(word: string, n: number): string {
 }
 
 // Bootstrap: only invoke `main` when this module is the entry point,
-// not when imported for testing. `import.meta.url` matches `argv[1]`
-// when run as `node pi-steering.js`.
-const entry = process.argv[1];
-if (entry !== undefined && import.meta.url === `file://${entry}`) {
+// not when imported for testing.
+//
+// The previous check (`process.argv[1]` compared against
+// `file://${entry}`) had two failure modes: symlink invocation
+// (argv[1] is the symlink path, import.meta.url the realpath) and
+// non-URL-encoded interpolation (a space or `#` in the path breaks
+// the match). `import.meta.main` is correct in all cases.
+if (import.meta.main) {
   void main(process.argv).then((code) => {
     process.exit(code);
   });

@@ -21,10 +21,9 @@
  *   - config.disabledRules / config.disabledPlugins — filter rules and
  *     whole plugins by name. Disabled entries are surfaced via
  *     `console.info` breadcrumbs (NOT diagnostics, since disabling is
- *     by-design behavior). `config.disableDefaults` is the caller's
- *     problem:
- *     the caller chooses whether to include DEFAULT_PLUGINS in the input
- *     list (handled upstream by the extension runtime).
+ *     by-design behavior). The caller composes the plugin list that
+ *     reaches this module — there are no engine-injected default
+ *     plugins to account for (issue #72).
  *
  * The composed trackers map returned here is what the runtime passes to
  * `walk()`; the raw `trackers` map from individual plugins is kept on
@@ -32,11 +31,13 @@
  */
 
 import type { Modifier, Tracker } from "@cad0p/unbash-walker";
+import { CORE_CLI_DESCRIPTORS } from "./arity.ts";
 import {
   isReservedPredicateKey,
   RESERVED_PREDICATE_KEYS,
 } from "./evaluator-internals/predicates.ts";
 import type {
+  CLIDescriptor,
   Exemption,
   Observer,
   OperatorField,
@@ -143,7 +144,7 @@ export function validateName(
  * Validate the `name` field on every user-config rule and observer.
  * Plugin-shipped rule / observer / plugin names are validated inside
  * {@link resolvePlugins}; user-config rules and observers reach
- * {@link validateName} only at factory time (via
+ * {@link validateName} only at session-start build time (via
  * `buildEvaluator` / `buildObserverDispatcher`'s build-time throw).
  *
  * The CLI's `pi-steering list` pre-flight surface uses this helper
@@ -153,12 +154,9 @@ export function validateName(
  * stdout, then production refuses to start on the same config.
  *
  * Operates on the raw user-authored `layers` array — NOT on the
- * post-merge `SteeringConfig`. The merged config can include
- * default rules injected by `buildConfig` (when `disableDefaults`
- * is false); validating those would attribute package-controlled
- * names to a `(user config)` source, which is a misnomer. Default
- * rule names ship in `DEFAULT_RULES` and are package-controlled —
- * they don't pass through this validator.
+ * post-merge `SteeringConfig`. Every rule reached here is
+ * user-authored; package-controlled names ship via plugins and are
+ * validated by {@link resolvePlugins} instead.
  *
  * Note: `layer.observers` covers user-authored observers only.
  * Plugin-shipped observers live under `layer.plugins[].observers`
@@ -239,6 +237,17 @@ export interface ResolvedPluginState {
   exemptions?: readonly Exemption[];
 
   /**
+   * Merged CLI descriptors keyed by command basename (`"git"`,
+   * `"gh"`). First-registered plugin entry wins on collision,
+   * except that a bare `{}` (no policy, no flags) never shadows a
+   * table that has either — it yields silently in both orders;
+   * core defaults fill absent basenames AFTER the plugin loop
+   * (pure fallback, no WARN). A plugin entry shadowing a core
+   * basename warns but still wins.
+   */
+  cliDescriptors: Record<string, CLIDescriptor>;
+
+  /**
    * Rule-name → plugin-name mapping for every rule surviving in
    * {@link rules}. Consumed by the evaluator to source-tag block
    * reasons as `[steering:<rule>@<plugin>] …`. User-defined rules
@@ -313,10 +322,9 @@ function composeTracker(
  * Merge a list of plugins together, applying the config's `disabledRules` /
  * `disabledPlugins` filters along the way.
  *
- * The caller is responsible for composing the plugin list — including
- * whether to prepend DEFAULT_PLUGINS. This function does not consult
- * `config.disableDefaults`; that decision sits one layer up in the
- * extension runtime.
+ * The caller is responsible for composing the plugin list. This
+ * function does not load or discover plugins; it only merges what it
+ * is given.
  *
  * Collision semantics per the ADR:
  *   - predicate / observer / plugin-shipped-rule name collision — first
@@ -343,6 +351,155 @@ function composeTracker(
  * means "no built-ins" — every extension must target a
  * plugin-registered tracker.
  */
+/**
+ * Valid `positionPolicy` values for CLI descriptors. Mirrors the
+ * leaf-side `VALID_POSITION_POLICIES` in
+ * `evaluator-internals/predicates.ts` — the merger validates early
+ * (skip + WARN) and the evaluator re-validates at resolution time
+ * (post-merge mutation by plain-JS callers).
+ */
+const VALID_DESCRIPTOR_POLICIES: ReadonlySet<string> = new Set([
+  "globals-anywhere",
+  "globals-before-only",
+  "globals-after-only",
+]);
+
+/**
+ * Validate one `cliDescriptors` entry. Returns the entry unchanged
+ * when well-formed, or `null` when malformed (caller skips + WARNs
+ * with `invalid-descriptor`, never throws).
+ *
+ * Malformed: non-object descriptor, invalid `positionPolicy`, non-object
+ * `flags` table. Unknown keys (including a stale `valueConsumingFlags`
+ * key from pre-#110 plugins) are simply ignored — the `flags` table is
+ * the sole arity source, so a stale key resolves as empty-strict.
+ *
+ * Per-entry malformation inside `flags` does NOT fail the whole
+ * descriptor here — the caller splits valid entries from warned ones
+ * (per-entry granularity, not per-descriptor rejection).
+ */
+function validateDescriptorValue(value: unknown): CLIDescriptor | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Partial<CLIDescriptor> & {
+    flags?: unknown;
+  };
+  if (
+    obj.positionPolicy !== undefined &&
+    (typeof obj.positionPolicy !== "string" ||
+      !VALID_DESCRIPTOR_POLICIES.has(obj.positionPolicy))
+  ) {
+    return null;
+  }
+  if (obj.flags !== undefined) {
+    if (
+      obj.flags === null ||
+      typeof obj.flags !== "object" ||
+      Array.isArray(obj.flags)
+    ) {
+      return null;
+    }
+  }
+  return obj as CLIDescriptor;
+}
+
+/**
+ * A descriptor that declares a basename and nothing else: no
+ * `positionPolicy`, no flag entries. It carries no argv facts, so it
+ * may never shadow a descriptor that does (see the CLI-descriptor merge).
+ */
+function isBareDescriptor(d: CLIDescriptor): boolean {
+  if (d.positionPolicy !== undefined) return false;
+  return d.flags === undefined || Object.keys(d.flags).length === 0;
+}
+
+/** True for `--long` / `-x` spellings (merger-side entry validation). */
+function isValidFlagAlias(spelling: unknown): spelling is string {
+  if (typeof spelling !== "string") return false;
+  if (spelling.startsWith("--")) return spelling.length > 2;
+  if (spelling.startsWith("-") && !spelling.startsWith("--")) {
+    return spelling.length === 2;
+  }
+  return false;
+}
+
+/**
+ * Split a validated descriptor's `flags` table into merged entries +
+ * per-entry diagnostics. Malformed entries (non-object, bad `aliases`,
+ * non-boolean `takesValue`) are skipped + one `invalid-descriptor` WARN
+ * each naming basename + canonical key; the rest of the table still
+ * merges. Duplicate spellings across entries in ONE table → WARN +
+ * first-entry-wins (later entry's colliding spelling ignored,
+ * non-colliding spellings still merge).
+ */
+function splitValidFlagEntries(
+  basename: string,
+  flags: Readonly<Record<string, import("./schema.ts").CLIFlag>> | undefined,
+  diagnostics: import("./schema.ts").SteeringDiagnostic[],
+  pluginName: string,
+): Readonly<Record<string, import("./schema.ts").CLIFlag>> | undefined {
+  if (flags === undefined) return undefined;
+  const out: Record<string, import("./schema.ts").CLIFlag> = {};
+  const seenSpelling = new Map<string, string>(); // spelling -> canonical key
+  for (const [key, entry] of Object.entries(flags)) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      diagnostics.push({
+        type: "warning",
+        kind: "invalid-descriptor",
+        message:
+          `invalid CLI descriptor "${basename}" flag ${JSON.stringify(key)} — ` +
+          `plugin "${pluginName}" (entry ignored); expected ` +
+          `{ aliases: ("--long"|"-x")[], takesValue: boolean }`,
+      });
+      continue;
+    }
+    const { aliases, takesValue } = entry as {
+      aliases?: unknown;
+      takesValue?: unknown;
+    };
+    if (
+      !Array.isArray(aliases) ||
+      aliases.length === 0 ||
+      !aliases.every(isValidFlagAlias) ||
+      typeof takesValue !== "boolean"
+    ) {
+      diagnostics.push({
+        type: "warning",
+        kind: "invalid-descriptor",
+        message:
+          `invalid CLI descriptor "${basename}" flag ${JSON.stringify(key)} — ` +
+          `plugin "${pluginName}" (entry ignored); expected ` +
+          `{ aliases: ("--long"|"-x")[], takesValue: boolean }`,
+      });
+      continue;
+    }
+    const keptAliases: string[] = [];
+    for (const spelling of aliases as string[]) {
+      const owner = seenSpelling.get(spelling);
+      if (owner !== undefined) {
+        diagnostics.push({
+          type: "warning",
+          kind: "invalid-descriptor",
+          message:
+            `duplicate flag spelling ${JSON.stringify(spelling)} in CLI descriptor ` +
+            `"${basename}" — plugins entry ${JSON.stringify(key)} ignored for ` +
+            `that spelling (first-entry ${JSON.stringify(owner)} wins)`,
+        });
+        continue;
+      }
+      seenSpelling.set(spelling, key);
+      keptAliases.push(spelling);
+    }
+    if (keptAliases.length === 0) continue;
+    out[key] = {
+      aliases: keptAliases,
+      takesValue: takesValue as boolean,
+    };
+  }
+  return out;
+}
+
 export function resolvePlugins(
   plugins: readonly Plugin[],
   config: SteeringConfig,
@@ -440,7 +597,7 @@ export function resolvePlugins(
             `tracker name "events" is reserved: plugin "${plugin.name}" ` +
             "registers a tracker under that name but the evaluator uses " +
             "it on `walkerState` for speculative-entry synthesis consumed " +
-            "by the built-in `when.happened` predicate. Rename the tracker.",
+            "by the built-in `when.missing` predicate. Rename the tracker.",
         });
         continue;
       }
@@ -591,6 +748,24 @@ export function resolvePlugins(
   // it again on the config side.
   const rules: Rule[] = [];
   const ruleOwner = new Map<string, string>();
+  // Cross-bucket collision universe: names declared by user-authored
+  // config rules. User rules evaluate FIRST (the runtime composes
+  // `[...userRules, ...pluginRules]`), so on a name match the
+  // user-config copy is the first-registered rule and wins — the
+  // plugin's copy would otherwise double-register under the same name,
+  // which the git-plugin README documents as a customization footgun.
+  // Since the engine no longer ships default rules (issue #72), this
+  // is also the post-cut form of the old inner-wins defaults override:
+  // same outcome (one surviving rule per name, user copy kept), but
+  // now LOUD — a warning-class `rule-collision` diagnostic instead of
+  // a silent layer-merge replacement. Disabled user rules are exempt
+  // from the check (mirroring within-layer mergeRules): a name the
+  // user already disabled isn't an authoring mistake worth flagging.
+  const userRuleNames = new Set(
+    (config.rules ?? [])
+      .map((r) => r.name)
+      .filter((name) => !disabledRules.has(name)),
+  );
   for (const plugin of activePlugins) {
     if (!plugin.rules) continue;
     for (const rule of plugin.rules) {
@@ -604,6 +779,17 @@ export function resolvePlugins(
           `[pi-steering] rule "${rule.name}" (from plugin "${plugin.name}") ` +
             `disabled via config.disabledRules`,
         );
+        continue;
+      }
+      if (userRuleNames.has(rule.name)) {
+        diagnostics.push({
+          type: "warning",
+          kind: "rule-collision",
+          message:
+            `duplicate rule "${rule.name}" — the user-config rule ` +
+            `(kept) and plugin "${plugin.name}"'s rule (ignored); ` +
+            "first-registered (user config) wins",
+        });
         continue;
       }
       const prior = ruleOwner.get(rule.name);
@@ -620,6 +806,97 @@ export function resolvePlugins(
       ruleOwner.set(rule.name, plugin.name);
       rules.push(rule);
     }
+  }
+
+  // --- CLI descriptors ---------------------------------------------------
+  // Per-binary argv knowledge keyed by basename. First-wins across
+  // plugins (post-`disabledPlugins` filter, so disabled plugins
+  // contribute nothing); core defaults fill absent basenames AFTER
+  // the loop (pure fallback, no WARN). A plugin entry shadowing a
+  // core basename warns but still wins (loudness without blocking).
+  // Malformed entries are skipped + WARNed (never throw).
+  //
+  // A BARE declaration (`{}`: no policy, no flags) only says "rules
+  // may route on this basename". It never displaces a table, whatever
+  // the registration order: a later real table replaces it silently,
+  // a later bare one is dropped silently, and it yields to a core
+  // default. Before this, an empty `{}` registered first won the
+  // basename and hid the real flag table behind it — every value flag
+  // of that binary unreadable, with only a collision warning to show.
+  const cliDescriptors: Record<string, CLIDescriptor> = {};
+  const descriptorOwner = new Map<string, string>();
+  const bareOnly = new Set<string>();
+  for (const plugin of activePlugins) {
+    if (!plugin.cliDescriptors) continue;
+    for (const [basename, descriptor] of Object.entries(
+      plugin.cliDescriptors,
+    )) {
+      const valid = validateDescriptorValue(descriptor);
+      if (valid === null) {
+        diagnostics.push({
+          type: "warning",
+          kind: "invalid-descriptor",
+          message:
+            `invalid CLI descriptor "${basename}" — plugin "${plugin.name}" ` +
+            `(ignored); expected { positionPolicy?, flags?: Record<name, ` +
+            `{ aliases, takesValue }> } with a valid policy and flag entries`,
+        });
+        continue;
+      }
+      const bare = isBareDescriptor(valid);
+      if (descriptorOwner.has(basename)) {
+        // A bare entry adds nothing to one already there; a real table
+        // replaces a bare one. Neither is a collision.
+        if (bare) continue;
+        if (bareOnly.has(basename)) {
+          bareOnly.delete(basename);
+          descriptorOwner.delete(basename);
+        }
+      }
+      const prior = descriptorOwner.get(basename);
+      if (prior !== undefined) {
+        diagnostics.push({
+          type: "warning",
+          kind: "descriptor-collision",
+          message:
+            `duplicate CLI descriptor "${basename}" — plugins "${prior}" ` +
+            `(kept) and "${plugin.name}" (ignored); first-registered wins`,
+        });
+        continue;
+      }
+      descriptorOwner.set(basename, plugin.name);
+      if (bare) bareOnly.add(basename);
+      // Per-entry split: malformed entries warn + skip, rest merges.
+      const split = splitValidFlagEntries(
+        basename,
+        valid.flags,
+        diagnostics,
+        plugin.name,
+      );
+      cliDescriptors[basename] =
+        split === undefined ? valid : { ...valid, flags: split };
+    }
+  }
+  // Core fallback fill (no WARN) + shadow loudness (WARN, plugin wins).
+  for (const [basename, coreDescriptor] of Object.entries(
+    CORE_CLI_DESCRIPTORS,
+  )) {
+    if (bareOnly.has(basename)) {
+      cliDescriptors[basename] = coreDescriptor;
+      continue;
+    }
+    if (basename in cliDescriptors) {
+      const owner = descriptorOwner.get(basename) ?? "unknown";
+      diagnostics.push({
+        type: "warning",
+        kind: "descriptor-collision",
+        message:
+          `CLI descriptor "${basename}" from plugin "${owner}" ` +
+          `shadows the core default; plugin entry wins`,
+      });
+      continue;
+    }
+    cliDescriptors[basename] = coreDescriptor;
   }
 
   // --- exemptions ---------------------------------------------------------
@@ -639,6 +916,7 @@ export function resolvePlugins(
     trackers,
     trackerModifiers,
     composedTrackers,
+    cliDescriptors,
     rules,
     rulePluginOwners: Object.fromEntries(ruleOwner),
     ...(exemptions.length > 0 ? { exemptions } : {}),

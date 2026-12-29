@@ -19,19 +19,24 @@
  *   - `observers/retest-required-tracker.ts`
  *       - Invalidation-sentinel pattern: observer writes
  *         `RETEST_REQUIRED_EVENT` on `git pull`, which stale-s
- *         prior `TEST_PASSED_EVENT` entries via `happened.since`.
+ *         prior `TEST_PASSED_EVENT` entries via `missing.since`.
  *   - `rules/commit-requires-work-item.ts`
  *       - Plugin-registered predicate consumption via `when.<key>`.
  *       - `not:` inversion in a {@link TopLevelWhenClause}.
  *   - `rules/push-requires-tests.ts`
- *       - `when.happened: { in: "agent_loop" }` gating.
+ *       - `when.missing: { in: "agent_loop" }` gating.
  *       - Observer → rule coupling via the shared EVENT constants.
- *       - Temporal invalidation via `happened.since`.
+ *       - Temporal invalidation via `missing.since`.
  *       - Chain-aware speculative allow for `npm test && git push`.
  *   - `rules/commit-description-check.ts`
  *       - Self-marking rules with `onFire`.
  *       - Constant + helper co-located with the rule when no
  *         observer corresponds (ADR §14).
+ *   - `trackers/env-loader.ts`
+ *       - `.envrc`-style env loader as a `trackerExtensions.env`
+ *         modifier on the SHARED built-in env tracker — an issue-54
+ *         parity example: the injected variable is visible to rules
+ *         AND observer watch matching via the same walk registry.
  *
  * Copy-adapt this layout. A real plugin likely ships more rules and
  * possibly a tracker too — see `src/plugins/git/`
@@ -44,7 +49,7 @@
  * import workItemPlugin from "@examples/work-item-plugin";
  *
  * export default defineConfig({
- *   plugins: [workItemPlugin],
+ *   plugins: [workItemPlugin, gitPlugin],
  * });
  * ```
  */
@@ -66,6 +71,11 @@ import {
 } from "./rules/commit-description-check.ts";
 import { commitRequiresWorkItem } from "./rules/commit-requires-work-item.ts";
 import { pushRequiresTests } from "./rules/push-requires-tests.ts";
+import {
+  LOADED_VALUE,
+  LOADED_VAR,
+  sourceEnvLoader,
+} from "./trackers/env-loader.ts";
 
 declare global {
   /**
@@ -90,7 +100,7 @@ export { DESCRIPTION_REVIEWED_EVENT, RETEST_REQUIRED_EVENT, TEST_PASSED_EVENT };
 /**
  * The plugin. `as const satisfies Plugin` preserves the literal
  * `name: "work-item"` and the `writes` tuples from rules/observers
- * so `defineConfig` can cross-reference `when.happened.event` usages
+ * so `defineConfig` can cross-reference `when.missing.event` usages
  * against this plugin's declared writes. See the ADR §7 footgun
  * about bare `: Plugin` annotations.
  */
@@ -99,6 +109,13 @@ const workItemPlugin = {
   predicates: { workItemFormat },
   rules: [commitRequiresWorkItem, pushRequiresTests, commitDescriptionCheck],
   observers: [npmTestTracker, retestRequiredTracker],
+  // `.envrc`-style env loader composed onto the shared built-in `env`
+  // tracker (see `trackers/env-loader.ts`). Demonstrates the issue-54
+  // parity contract: rules and observer watch matching resolve the
+  // injected var through the SAME walk registry.
+  trackerExtensions: {
+    env: { "source-env": sourceEnvLoader() },
+  },
 } as const satisfies Plugin;
 
 export default workItemPlugin;
@@ -120,3 +137,8 @@ export {
 } from "./rules/commit-description-check.ts";
 export { commitRequiresWorkItem } from "./rules/commit-requires-work-item.ts";
 export { pushRequiresTests } from "./rules/push-requires-tests.ts";
+export {
+  LOADED_VALUE,
+  LOADED_VAR,
+  sourceEnvLoader,
+} from "./trackers/env-loader.ts";

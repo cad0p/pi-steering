@@ -25,7 +25,14 @@
  * only defines shapes. Evaluation is Phase 3's concern.
  */
 
-import type { EnvState, Tracker, Word } from "@cad0p/unbash-walker";
+import type {
+  EnvState,
+  PositionPolicy,
+  Tracker,
+  Word,
+} from "@cad0p/unbash-walker";
+import type { SteeringCommand } from "./helpers/command.ts";
+import type { ReadRegularFileOptions } from "./helpers/read-regular-file.ts";
 
 // ---------------------------------------------------------------------------
 // Primitive predicate types
@@ -91,6 +98,13 @@ export type PredicateFn = (ctx: PredicateContext) => boolean | Promise<boolean>;
  * replaced with a fail-safe fallback (`(reason failed to format;
  * see log)`) so a broken reason doesn't leak its raw error message
  * to the LLM.
+ *
+ * The engine additionally prepends a fixed preamble
+ * (`BLOCK_REASON_PREAMBLE` — "This tool call was not executed; blocked by a steering rule:")
+ * before the source tag on every rule-fired block reason (issue
+ * #85); see {@link formatReason} in `../evaluator.ts`. The engine-
+ * error path uses a distinct preamble
+ * (`ENGINE_ERROR_PREAMBLE`).
  *
  * Use the function form when the block's human-readable context
  * depends on runtime state — e.g. "Could not verify upstream at
@@ -378,22 +392,185 @@ export type InnerValue<K extends PluginPredicateKey> =
   | PiSteeringPredicates[K]["spreadBase"];
 
 /**
+ * A single subcommand pattern for {@link SubcommandLeaf} /
+ * {@link SubcommandLeafInner}.
+ *
+ * NOTE the deliberate deviation from {@link Pattern}: a bare `string`
+ * here is EXACT equality (`"push"` ≠ `"pushback"`), NOT a regex
+ * source. `RegExp` members test against the extracted word. Typed
+ * separately so authors don't carry `cwd:`'s regex-source intuition
+ * across.
+ */
+export type SubcommandPattern = string | RegExp;
+
+/**
+ * Spread form shared by {@link SubcommandLeaf} (outer) and
+ * {@link SubcommandLeafInner} (inner): `{ anyOf }` — the explicit OR,
+ * mirroring the {@link FlagSpreadBase} leaf. Each member is a single
+ * {@link SubcommandPattern} (one-word match) or a positional sequence
+ * of them (`["pr", "create"]` matches `gh pr create ...` — the
+ * member's length IS the extraction width, inferred per member).
+ *
+ * There is deliberately NO `depth` key: arrays always mean positional
+ * sequence, so the width is never declared twice. `{ anyOf: ["pr",
+ * "push"] }` fires on either one-word subcommand; `{ anyOf:
+ * [["pr", "create"], ["repo", "create"]] }` fires on either
+ * two-word sequence. Members may mix widths.
+ */
+export interface SubcommandSpreadBase {
+  /**
+   * OR over members: each a single pattern or a positional sequence.
+   * Non-empty; every member a `string | RegExp` or a non-empty
+   * all-`string | RegExp` array.
+   */
+  anyOf: readonly (SubcommandPattern | readonly SubcommandPattern[])[];
+  /**
+   * Arity resolves ONLY via the CLI-descriptor registry by basename
+   * (issue #107): flags that consume the following token (`-C`, `-c`,
+   * `-R`, `--repo`, `--profile`, …) so values never read as
+   * subcommands. No descriptor → the engine throws `MissingDescriptorError`
+   * (loud block naming the missing facts; issue #150 refuses a rule that
+   * routes on an undeclared basename at load, so the throw survives as the
+   * backstop for a map mutated after the merge and for a
+   * `requires`/`unless` fn that throws it — never for an exemption
+   * clause, which evaluates the same routed ref the rule routed);
+   * `{<bin>: {}}` present-empty is explicit strict. The walker stays
+   * arity-ignorant.
+   */
+}
+
+/**
+ * Rule-level (`when:`) `subcommand:` leaf: bare pattern(s) or the
+ * spread form with leaf-level `onUnknown?:` (default `"block"` =
+ * fail-CLOSED).
+ *
+ * @see SubcommandPattern for the bare-string exactness contract.
+ */
+export type SubcommandLeaf =
+  | SubcommandPattern
+  | SubcommandPattern[]
+  | (SubcommandSpreadBase & { onUnknown?: "allow" | "block" });
+
+/**
+ * `not:`-block `subcommand:` leaf: same as {@link SubcommandLeaf}
+ * but the spread form drops `onUnknown?:` — modifiers live at the
+ * not-block level via `& PredicateModifiers`.
+ */
+export type SubcommandLeafInner =
+  | SubcommandPattern
+  | SubcommandPattern[]
+  | SubcommandSpreadBase;
+
+/**
+ * Spread form shared by {@link FlagLeaf} (outer) and
+ * {@link FlagLeafInner} (inner): `{ anyOf }`.
+ * `flag:` has no bare form.
+ */
+export interface FlagSpreadBase {
+  /**
+   * Flag entries to scan for. OR over entries; each entry ORs aliases.
+   * Longs (`--force`) match the exact token or the attached `--force=x`
+   * form; single-char shorts (`-f`) match the exact token, inside
+   * bundles (`-uf` always matches `-u` / `-f` — longs never
+   * bundle-match), or glued (`-Rfoo` matches `-R` iff the table derives
+   * glue for `R`). Bundle matching derives from the descriptor table via
+   * the lead-letter rule (first table-declared value-taking letter glues
+   * the remainder; undeclared letters never glue — fail-closed, add a
+   * table row). Each entry must be a well-formed `CLIFlag` (`aliases`
+   * non-empty `--long` / `-x` spellings, `takesValue` boolean); malformed
+   * entries fail-skip → leaf `false` (rule skips, NOT unknown). Empty
+   * `anyOf` is likewise invalid → `false`.
+   */
+  anyOf: readonly CLIFlag[];
+  /**
+   * Arity resolves via the entries + descriptor table (issue #110):
+   * consumption derives from the entries + registry-by-basename table.
+   * No descriptor → the engine throws `MissingDescriptorError` (loud
+   * block; a rule that routes on an undeclared basename is refused at
+   * load instead, #150); `{<bin>: {}}` present-empty is explicit strict.
+   */
+}
+
+/**
+ * Rule-level (`when:`) `flag:` leaf: the spread form with leaf-level
+ * `onUnknown?:` (default `"block"` = fail-CLOSED; only reachable
+ * on non-bash tools with no `args` — otherwise presence is
+ * definite).
+ */
+export type FlagLeaf = FlagSpreadBase & {
+  onUnknown?: "allow" | "block";
+};
+
+/**
+ * `not:`-block `flag:` leaf: same as {@link FlagLeaf} but drops
+ * `onUnknown?:` — modifiers live at the not-block level via
+ * `& PredicateModifiers`.
+ */
+export type FlagLeafInner = FlagSpreadBase;
+
+/**
+ * Canonical per-flag fact (issue #110). Key in the table is the canonical
+ * name (e.g. `repo`); matching is ALWAYS over `aliases`, never the key.
+ */
+export interface CLIFlag {
+  /** Spellings, e.g. ["-R", "--repo"]. Non-empty; each "--long" or "-x". */
+  readonly aliases: readonly string[];
+  /**
+   * Separate (-R x, --repo x) + attached (--repo=x) + glued (-Rx, shorts
+   * only) consumption. Longs never glue; attached needs no declaration.
+   */
+  readonly takesValue: boolean;
+}
+
+/**
+ * Per-binary argv knowledge for one command basename (issues #106/#110).
+ *
+ * A `CLIDescriptor` supplies `positionPolicy` + flag arity to both ARGV
+ * leaves (`when.subcommand` / `when.flag`) and to the bound
+ * `SteeringCommand` facade — the ONLY arity channel (issue #107,
+ * registry-only: no inline declaration). Resolution: registry entry
+ * (present-empty `{<bin>: {}}` = explicit strict: nothing consumes, policy
+ * table fallback) else throw `MissingDescriptorError` (loud block on the
+ * rule path, non-match on the exemption path — both reachable only
+ * through a map mutated after the merge or a `requires`/`unless` fn
+ * that throws it, because issue #150 refuses a rule that routes on an
+ * undeclared basename at load; the throw is the backstop, never the
+ * normal case). Registry `positionPolicy` always overrides the table
+ * fallback.
+ *
+ * Flag arity lives in the `flags` table (issue #110):
+ * `flags?: Record<canonical-name, CLIFlag>`. Glue DERIVES (`takesValue` +
+ * single-char-short alias ⇒ glues; longs never glue).
+ *
+ * Keyed by command basename (`"git"`, `"gh"`) in
+ * {@link Plugin.cliDescriptors} and the merged
+ * `ResolvedPluginState.cliDescriptors`.
+ */
+export interface CLIDescriptor {
+  /** Walker half (cf. `DEFAULT_POSITION_POLICIES`). */
+  positionPolicy?: PositionPolicy;
+  /** Per-binary flag facts, keyed by canonical name (e.g. `repo`). */
+  flags?: Readonly<Record<string, CLIFlag>>;
+}
+
+/**
  * Built-in non-registry leaves attached to a {@link Rule.when}
- * clause — outer flavor.
+ * clause — outer flavor. All leaves present in this block are
+ * ANDed — the clause fires only when every leaf fires.
  *
  * These predicates ship with the engine itself (not via a plugin),
  * so they aren't in {@link PiSteeringPredicates} but DO need to
  * surface on {@link TopLevelWhenClause} as typed fields.
  *
  * The `Writes` generic threads through {@link defineConfig} so that
- * `when.happened.event` / `when.happened.since` references are
+ * `when.missing.event` / `when.missing.since` references are
  * compile-time-checked against the union of declared `writes`
  * arrays across plugins + observers.
  *
- * Currently three non-registry leaves: `happened?:`, `condition?:`,
- * `cwd?:`. The shape is pinned in tests (a future widening — e.g.,
- * adding a new built-in `tool?:` leaf — fails the type-pin and
- * forces a deliberate decision).
+ * Currently five non-registry leaves: `missing?:`, `condition?:`,
+ * `cwd?:`, `subcommand?:`, `flag?:`. The shape is pinned in tests (a
+ * future widening — e.g., adding a new built-in `tool?:` leaf — fails
+ * the type-pin and forces a deliberate decision).
  *
  * ## Outer / Inner split
  *
@@ -417,14 +594,25 @@ export type InnerValue<K extends PluginPredicateKey> =
  * `onUnknown:` honored at the outer when-level via `evaluateCwd` /
  * `projectVerdict`).
  *
+ *
+ * ## ARGV leaves (`subcommand:` / `flag:`)
+ *
+ * The spread forms differ the same way (`subcommand:`'s
+ * `{ anyOf, onUnknown? }` and `flag:`'s
+ * `{ anyOf, onUnknown? }` drop
+ * `onUnknown?:` inside `not:`). Named leaf types below keep the
+ * Outer/Inner declarations in lockstep: {@link SubcommandLeaf} /
+ * {@link SubcommandLeafInner} and {@link FlagLeaf} /
+ * {@link FlagLeafInner}.
+ *
  * @see BuiltInWhenLeavesInner for the parallel inner-flavor type
  *      used inside `not:`.
  */
 export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
   /**
-   * Rule fires when the given `event` has NOT happened in the given
-   * scope. Typical usage: "block `cr` unless sync has happened" -
-   * `happened: { event: "rds-ws-sync-done", in: "agent_loop" }`.
+   * Rule fires while the given `event` is MISSING in the given
+   * scope. Typical usage: "block `cr` while sync is missing" -
+   * `missing: { event: "rds-ws-sync-done", in: "agent_loop" }`.
    *
    * Scopes:
    *   - `"agent_loop"` - filter session entries by
@@ -443,26 +631,26 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
    *     observer writes the event.
    *
    * Inversion: place inside `not` to flip the clause-level boolean -
-   * `not: { happened: { event, in } }` fires when the event HAS
-   * happened. See ADR §5.
+   * `not: { missing: { event, in } }` fires when the event IS
+   * PRESENT. See ADR §5.
    *
    * Optional `since` sentinel (temporal ordering): when present,
-   * `event` is considered "happened" only if its most-recent entry
+   * `event` counts as present only if its most-recent entry
    * in scope is newer than the most-recent `since` entry in scope.
    * If `since` has never been written, the clause behaves as if
    * `since` were absent (simple presence check on `event`).
    *
-   * Use for invalidation semantics: "rule fires when sync has not
-   * happened in this agent_loop, OR the last sync is older than the
+   * Use for invalidation semantics: "rule fires while sync is
+   * missing from this agent_loop, OR the last sync is older than the
    * last upstream-fail." Pattern:
-   *   `happened: { event: SYNC_DONE_EVENT, in: "agent_loop",
+   *   `missing: { event: SYNC_DONE_EVENT, in: "agent_loop",
    *                since: UPSTREAM_FAILED_EVENT }`.
    *
    * Optional `notIn` (set subtraction over scopes): when present,
    * entries in `notIn` scope are excluded from the `in`-scoped entry
    * stream BEFORE the `ts_max` comparison runs. Typical use:
-   * `happened: { event, in: "agent_loop", notIn: "tool_call" }` -
-   * "happened in a prior tool_call in this agent loop". Excludes
+   * `missing: { event, in: "agent_loop", notIn: "tool_call" }` -
+   * "recorded in a prior tool_call in this agent loop". Excludes
    * same-tool_call speculative entries so `someCmd && guardedCmd`
    * can't bypass the rule via tool_call-scope speculative synthesis.
    *
@@ -484,7 +672,7 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
    * `defineConfig` the `Writes` parameter defaults to `string` so the
    * check is skipped.
    */
-  happened?: {
+  missing?: {
     event: Writes;
     in: "agent_loop" | "session" | "tool_call";
     since?: Writes;
@@ -492,9 +680,15 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
   };
 
   /**
-   * Escape-hatch predicate for one-off logic. Prefer plugin-registered
-   * predicates when the logic is reusable; use `condition` for
-   * genuinely local checks that don't warrant a plugin.
+   * Escape-hatch predicate for one-off logic. FORBIDDEN in examples
+   * (CI-pinned: no `condition:` key under `examples/`, any depth) —
+   * example rules compose built-in leaves and registered predicates
+   * instead (see the `force-push-strict` pack for the blessed
+   * inline-plugin registered-predicate shape). Leaf-inexpressible or reused logic gets a named
+   * `definePredicate` per ADR §13 (precedents: the rm plugin's
+   * `hasRecursiveForce`, the git plugin's `isForcePush`) — a name
+   * carries its own unit tests and a registry entry, an inline
+   * closure carries neither.
    *
    * Throws (sync or rejected promise) are caught and treated as
    * `"unknown"`. Outer-level `condition:` is bare-`PredicateFn`-typed
@@ -543,18 +737,119 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
     | Pattern
     | Pattern[]
     | { pattern: Pattern | Pattern[]; onUnknown?: "allow" | "block" };
+
+  /**
+   * Constrain the rule to commands invoking a given subcommand.
+   * The engine extracts the subcommand run structurally via the walker's
+   * `locateSubcommandRun` (projected from `PredicateWord[]` —
+   * so no regex, no index math in rules) and matches it against the declared pattern(s).
+   *
+   * Bare `string` = EXACT equality (`"push"` does NOT match
+   * `"pushback"`) — deliberately NOT the regex-source semantics of
+   * {@link Pattern}-typed leaves like `cwd:`. `RegExp` = test
+   * against the extracted word. Bare array = positional sequence
+   * (`["pr", "create"]` matches `gh pr create ...` — length IS
+   * the extraction width, inferred). Spread form `{ anyOf,
+   * onUnknown? }` is the explicit OR, mirroring the `flag:` leaf:
+   * `{ anyOf: ["pr", "push"] }` fires on either one-word
+   * subcommand; `{ anyOf: [["pr", "create"], ["repo",
+   * "create"]] }` fires on either two-word sequence (members may
+   * mix widths; extraction width is per-member). Malformed leaves
+   * (empty array, empty `anyOf`, non-`string | RegExp` members,
+   * non-sequence `anyOf` members, missing `anyOf`, the deleted
+   * `{ pattern, depth }` shape) evaluate to `false` (rule skips,
+   * `cwd`-style fail-skip). There is no zero-width unknown shape:
+   * `command:` alone with no `subcommand:` leaf is the unfiltered form.
+   *
+   * Consuming-flag arity resolves ONLY via the CLI-descriptor registry
+   * by basename (issue #107): `git -C DIR` / `-c <key>=<value>` skip
+   * via the git plugin's declared descriptor, so `git -c KEY=VAL push`
+   * extracts `push` (without a registered descriptor it would read
+   * `KEY=VAL` and the rule would silently SKIP — fail-open for guard
+   * rules; prefer import-plugin + `disabledRules` over going without).
+   * The walker stays arity-ignorant; per-binary lists are
+   * plugin-declared. Attached `--flag=value` forms consume without
+   * declaration (single token by construction). No descriptor → the engine
+   * throws `MissingDescriptorError` (loud block; a rule that routes on an
+   * undeclared basename is refused at load instead, #150;
+   * `{<bin>: {}}` present-empty is explicit strict).
+   *
+   * Position policy resolves from the walker's
+   * `DEFAULT_POSITION_POLICIES` table keyed on the ref basename
+   * (`git` → globals-before-only), falling back to
+   * `"globals-anywhere"`.
+   *
+   * TWO TRUTHS, and only one of them is `"unknown"` (2026-12-22):
+   *   - NO SUBCOMMAND — every word before the slot is a flag, or a DECLARED
+   *     flag's value (`git --version`, `git --help`, bare `git`) — answers
+   *     `false`: there is no subcommand, so a leaf naming one is decisively
+   *     not about this call.
+   *   - UNREADABLE — an operand exists but an UNDECLARED flag may have
+   *     consumed it (`git --attr-source HEAD commit`), or the operand itself
+   *     is not statically resolvable (`git $CMD commit`) — answers
+   *     `"unknown"`, which `onUnknown:` (default `"block"` = fail-CLOSED,
+   *     rule fires) projects.
+   * A `null` extraction that survives both (after-only invalid shapes like
+   * `go -v build`, non-bash tools with no `args`) is `"unknown"` too.
+   *
+   * Word forms are ENV-RESOLVED runtime forms (issue #51): `"$X"`
+   * with `X=--force` classifies flag-shaped (it IS what executes).
+   *
+   * @see BuiltInWhenLeavesInner.subcommand for the `not:`-block
+   *      flavor (spread drops `onUnknown?:`).
+   */
+  subcommand?: SubcommandLeaf;
+
+  /**
+   * Constrain the rule to commands carrying any of the listed flag
+   * spellings. Presence scan over the ref's resolved words:
+   * longs match the exact token or the attached `--flag=value`
+   * form; single-char shorts (`-f`) match the exact token, inside
+   * bundles (always on — `git push -uf` matches `-u` / `-f`; longs
+   * NEVER bundle-match), or glued (`-Rfoo` matches `-R` iff the table
+   * derives glue for `R`). Bundle matching derives from the descriptor
+   * table via the lead-letter rule: the first table-declared
+   * value-taking letter glues the remainder (nothing after it is
+   * present); undeclared letters never glue (strict-always,
+   * fail-closed — the remedy is a table row). Multi-char short spellings (e.g. `-ff`),
+   * empty `anyOf`, or non-string members are invalid and the leaf
+   * evaluates to `false` (rule skips, NOT unknown).
+   *
+   * Values of registry-declared consuming flags are skipped BY POSITION
+   * (`i += 2`), never by content: `gh -R --force pr` with `-R`
+   * declared (via a plugin `cliDescriptors` entry for `gh`) does NOT
+   * report `--force` present. No descriptor → the engine throws
+   * `MissingDescriptorError` (loud block; a rule that routes on an
+   * undeclared basename is refused at load instead, #150). `--`
+   * itself is a
+   * flag-shaped token; post-`--` positionals are unmodelled (walker
+   * limitation) — a `--force` after `--` still scans as present.
+   *
+   * Non-bash tools (no `args`) surface `"unknown"` → `onUnknown:`
+   * policy (default `"block"` = fail-CLOSED). Otherwise presence is
+   * definite (absent → `false`, never unknown).
+   *
+   * @see BuiltInWhenLeavesInner.flag for the `not:`-block flavor
+   *      (spread drops `onUnknown?:`).
+   */
+  flag?: FlagLeaf;
 }
 
 /**
  * Inner-flavor non-registry built-in leaves. Lives on
- * {@link TopLevelWhenClauseNoRecurse} (the body of `not:`). `cwd?:`
- * accepts `Pattern | Pattern[] | { pattern }` — NO leaf-level
- * `onUnknown?:`. Modifiers live at the not-block level via
+ * {@link TopLevelWhenClauseNoRecurse} (the body of `not:`). Leaves
+ * inside a `not:` block are ANDed too — every inner leaf must match
+ * for the combined verdict to be `true`, and `not:` inverts that
+ * combined verdict. `cwd?:` accepts `Pattern | Pattern[] |
+ * { pattern }`, `subcommand?:` its {@link SubcommandLeafInner} shape,
+ * and `flag?:` its {@link FlagLeafInner} shape — NO leaf-level
+ * `onUnknown?:` on any of them. Modifiers live at the not-block level via
  * `& PredicateModifiers`, matching the constraint registry-driven
  * inner predicates already enforce via `InnerValue<K>`.
  *
- * `happened?:` and `condition?:` are identical to
- * {@link BuiltInWhenLeavesOuter}; only `cwd:` differs. The engine
+ * `missing?:` and `condition?:` are identical to
+ * {@link BuiltInWhenLeavesOuter}; only the `cwd:` / `subcommand:` /
+ * `flag:` spreads differ (each drops `onUnknown?:`). The engine
  * reads block-level `onUnknown:` inside `not:` regardless of leaf
  * shape, so this type formalizes that constraint at the authoring
  * surface (preventing the silent fail-OPEN class where leaf-level
@@ -564,8 +859,8 @@ export interface BuiltInWhenLeavesOuter<Writes extends string = string> {
  *      Outer/Inner split, and the parallel outer-flavor type.
  */
 export interface BuiltInWhenLeavesInner<Writes extends string = string> {
-  /** Identical to {@link BuiltInWhenLeavesOuter.happened}. */
-  happened?: BuiltInWhenLeavesOuter<Writes>["happened"];
+  /** Identical to {@link BuiltInWhenLeavesOuter.missing}. */
+  missing?: BuiltInWhenLeavesOuter<Writes>["missing"];
 
   /** Identical to {@link BuiltInWhenLeavesOuter.condition}. */
   condition?: BuiltInWhenLeavesOuter<Writes>["condition"];
@@ -578,6 +873,21 @@ export interface BuiltInWhenLeavesInner<Writes extends string = string> {
    * (default `"block"` = fail-CLOSED, rule fires).
    */
   cwd?: Pattern | Pattern[] | { pattern: Pattern | Pattern[] };
+
+  /**
+   * Same `subcommand:` semantics as
+   * {@link BuiltInWhenLeavesOuter.subcommand} but the spread form's
+   * `onUnknown?:` is dropped — modifiers live at the not-block level
+   * via `& PredicateModifiers`.
+   */
+  subcommand?: SubcommandLeafInner;
+
+  /**
+   * Same `flag:` semantics as {@link BuiltInWhenLeavesOuter.flag}
+   * but the spread form's `onUnknown?:` is dropped — modifiers live
+   * at the not-block level via `& PredicateModifiers`.
+   */
+  flag?: FlagLeafInner;
 }
 
 /**
@@ -596,12 +906,15 @@ export type BuiltInWhenLeaves<Writes extends string = string> =
   BuiltInWhenLeavesOuter<Writes>;
 
 /**
- * Top-level when-clause attached to a {@link Rule}. Each
+ * Top-level when-clause attached to a {@link Rule}. All leaves
+ * present in this block are ANDed — the clause fires only when every
+ * leaf fires. An empty/undefined clause trivially matches (the rule
+ * fires regardless of `when:`). Each
  * plugin-registered predicate (filtered for reserved keys) gets a
  * leaf-level field accepting the bare or spread form. The `not?:`
  * operator allows one level of negation (no recursion).
  *
- * Generic over `Writes` so the built-in `happened?:` leaf's `event` /
+ * Generic over `Writes` so the built-in `missing?:` leaf's `event` /
  * `since` references narrow to the union of declared `writes` strings
  * threaded through by {@link defineConfig}.
  *
@@ -656,8 +969,10 @@ export type TopLevelWhenClause<Writes extends string = string> = {
  * Body of a `not:` block: predicates with their bare / spreadBase
  * forms (NO leaf-level modifiers — modifiers live at this block's top
  * level via `& PredicateModifiers`). No nested `not:` (no recursion).
+ * All leaves inside this block are ANDed — the block fires only when
+ * every leaf fires, and `not:` inverts that combined verdict.
  *
- * Generic over `Writes` so the built-in `happened?:` leaf inherits
+ * Generic over `Writes` so the built-in `missing?:` leaf inherits
  * the same compile-time event-narrowing as the outer level.
  *
  * Same homomorphic-with-filter mapping shape as
@@ -715,15 +1030,15 @@ export type ExemptionWhenClause<Writes extends string = string> = {
     ? never
     : K]?: InnerValue<K & PluginPredicateKey>;
 } & BuiltInWhenLeavesInner<Writes> & {
-    // `happened` / `condition` are re-declared to strip the
+    // `missing` / `condition` are re-declared to strip the
     // `| undefined` that `BuiltInWhenLeavesInner`'s indexed-access
-    // declarations (`BuiltInWhenLeavesOuter<Writes>["happened"]` /
+    // declarations (`BuiltInWhenLeavesOuter<Writes>["missing"]` /
     // `["condition"]`) leak under `exactOptionalPropertyTypes` —
     // the intersection of `X | undefined` (inner flavor) with `X`
     // (this declaration) resolves to `X`, keeping the type
     // assignable to {@link TopLevelWhenClause} at internal surfaces
     // (evaluator exemption map, finalizePluginState, validator).
-    happened?: Exclude<BuiltInWhenLeavesInner<Writes>["happened"], undefined>;
+    missing?: Exclude<BuiltInWhenLeavesInner<Writes>["missing"], undefined>;
     condition?: Exclude<BuiltInWhenLeavesInner<Writes>["condition"], undefined>;
     not?: Omit<TopLevelWhenClauseNoRecurse<Writes>, "onUnknown">;
   };
@@ -821,13 +1136,13 @@ export interface WhenClause<Writes extends string = string> {
     | { pattern: Pattern | Pattern[]; onUnknown?: "allow" | "block" };
 
   /**
-   * @deprecated Use {@link TopLevelWhenClause}'s `happened?:` leaf
+   * @deprecated Use {@link TopLevelWhenClause}'s `missing?:` leaf
    *             (lifted onto {@link BuiltInWhenLeaves}). Retained for
    *             v1 JSON→v2 conversion compatibility only.
-   * @see BuiltInWhenLeaves.happened for the canonical semantics
+   * @see BuiltInWhenLeaves.missing for the canonical semantics
    *      (scopes, `since`, `notIn`, runtime errors).
    */
-  happened?: {
+  missing?: {
     event: Writes;
     in: "agent_loop" | "session" | "tool_call";
     since?: Writes;
@@ -869,12 +1184,25 @@ export interface WhenClause<Writes extends string = string> {
 // ---------------------------------------------------------------------------
 
 /**
+ * The machines a rule guards: the author's own laptop, a tenant's slice,
+ * or both.
+ *
+ * ABSENT MEANS `"laptop"` (see {@link BaseRule.where}): the fail-safe
+ * default is that a rule stays where it was written, so a rule that names
+ * one person's machine — a home directory, a personal host, a vault note —
+ * can never reach another owner's slice by omission. `"both"` is the
+ * explicit decision to ship it, and a slice release carries only
+ * `"both"` and `"slice"` rules.
+ */
+export type RuleWhere = "laptop" | "slice" | "both";
+
+/**
  * Fields common to every tool-specific rule variant.
  *
  * `BaseRule` is the shared slice - everything except the `tool`
- * discriminant and the tool-specific {@link BashRule.field} /
- * {@link WriteRule.field} / {@link EditRule.field} sub-unions. The
- * exported user-facing type is {@link Rule}, the discriminated union
+ * discriminant, the bash {@link BashRule.command} first filter, and
+ * the tool-specific {@link WriteRule.field} / {@link EditRule.field}
+ * sub-unions. The exported user-facing type is {@link Rule}, the discriminated union
  * over the three tool variants; authors should reach for `Rule`
  * unless they're writing generic rule-handling code that already
  * knows the tool at its call site.
@@ -896,9 +1224,25 @@ export interface BaseRule<
   name: string;
 
   /**
-   * Main match predicate. See {@link Pattern}. The rule fires only
-   * if this matches the chosen `field` value (for bash, the
-   * AST-extracted command string per ref).
+   * The machines this rule applies to: `"laptop"`, `"slice"` or
+   * `"both"`. See {@link RuleWhere}.
+   *
+   * ABSENT MEANS `"laptop"` — fail-safe by omission. The engine filters
+   * rules per layer for the target it was built for
+   * (`LoadConfigsOptions.target`, default `"laptop"`), BEFORE the merge,
+   * so a rule dropped for a target can neither shadow a kept rule of the
+   * same name nor raise a collision diagnostic. One source of rules (the
+   * signed config) then feeds both machines: the laptop keeps every rule
+   * that is absent, `"laptop"` or `"both"`; a slice gets the `"both"`
+   * and `"slice"` ones and nothing else.
+   */
+  where?: RuleWhere;
+
+  /**
+   * Main match predicate (write / edit rules only — bash rules route
+   * on {@link BashRule.command} and carry no `pattern`). See
+   * {@link Pattern}. The rule fires only if this matches the chosen
+   * `field` value.
    */
   pattern: Pattern;
 
@@ -916,10 +1260,15 @@ export interface BaseRule<
   unless?: Pattern | PredicateFn;
 
   /**
-   * Composable predicate block. See {@link TopLevelWhenClause}.
+   * Composable predicate block. All leaves present in this block are
+   * ANDed — the clause fires only when every leaf fires. An
+   * empty/undefined clause trivially matches (the rule fires
+   * regardless of `when:`). `not:` wraps ONE inner clause and inverts
+   * its verdict (single level; no recursion). See
+   * {@link TopLevelWhenClause}.
    *
    * `Writes` is the union of session-entry event literals the rule's
-   * `when.happened.event` is allowed to reference. Threaded through by
+   * `when.missing.event` is allowed to reference. Threaded through by
    * {@link defineConfig} from all declared `writes` arrays in scope.
    *
    * The five compile-time constraints from the not-block onUnknown
@@ -953,7 +1302,12 @@ export interface BaseRule<
    * (e.g. "Use `git commit --no-verify` to bypass"). The evaluator
    * prefixes every block reason with `[steering:<rule>@<source>] `
    * so the agent sees which rule fired and where it came from
-   * (ADR §11).
+   * (ADR §11). The engine prepends a fixed preamble —
+   * "This tool call was not executed; blocked by a steering rule:"
+   * (`BLOCK_REASON_PREAMBLE`) — before the tag, so the message
+   * always states the tool call never executed (issue #85); the
+   * engine-error path uses a distinct preamble
+   * (`ENGINE_ERROR_PREAMBLE`).
    *
    * A {@link ReasonFn} is invoked with the same
    * {@link PredicateContext} the predicates saw. Use the function
@@ -962,10 +1316,17 @@ export interface BaseRule<
    * pulled from `ctx.findEntries`. The evaluator awaits the return
    * and applies the source-tag prefix identically to the string form.
    *
+   * Note: the emitted block reason is the preamble
+   * ("This tool call was not executed; blocked by a steering
+   * rule:", `BLOCK_REASON_PREAMBLE`) + `\n\n` + this source-tagged
+   * text (issue #85).
+   *
    * Fail-safe on throw: if the reason function throws synchronously
    * or its returned promise rejects, the evaluator logs the error
    * with `console.warn` and emits a fallback message
-   * (`[steering:<rule>@<source>] (reason failed to format; see log)`).
+   * (preamble + `[steering:<rule>@<source>] (reason failed to
+   * format; see log)` — same `BLOCK_REASON_PREAMBLE` prefix as any
+   * other rule-fired reason).
    * The block verdict still lands - a broken reason doesn't release
    * the rule's guard or leak raw error text to the LLM.
    *
@@ -1019,9 +1380,9 @@ export interface BaseRule<
    * **Compile-time effect (via {@link defineConfig}):** the union of
    * all `writes` literals declared across plugin rules, plugin
    * observers, user rules, and user observers constrains the `event`
-   * field of every {@link BuiltInWhenLeavesOuter.happened} inside the same config.
+   * field of every {@link BuiltInWhenLeavesOuter.missing} inside the same config.
    * Declaring a write here makes it referenceable from
-   * `when.happened.event` anywhere in that config; omitting it leaves
+   * `when.missing.event` anywhere in that config; omitting it leaves
    * the string out of the union and downstream references to it are
    * rejected as typos.
    *
@@ -1036,7 +1397,7 @@ export interface BaseRule<
    * **Footgun: bare `: Rule` / `: Observer` / `: Plugin` annotations
    * widen the literal `writes` array to `readonly string[]`. The engine
    * can no longer project string-literal members, so `AllWrites`
-   * collapses to `never` - meaning EVERY `when.happened.event`
+   * collapses to `never` - meaning EVERY `when.missing.event`
    * reference in the config is rejected as a typo, not silently
    * accepted.
    *
@@ -1047,7 +1408,7 @@ export interface BaseRule<
    * **Opt-out:** authors who build their config via
    * `satisfies SteeringConfig` instead of `defineConfig` lose the
    * compile-time check - the `SteeringConfig` shape defaults the
-   * {@link Rule} generics to `string`, so `when.happened.event` is
+   * {@link Rule} generics to `string`, so `when.missing.event` is
    * unconstrained. `defineConfig` is the entry point that enforces.
    *
    * The wider warning - "name" / "plugin" literals widening to
@@ -1065,11 +1426,12 @@ export interface BaseRule<
    * (e.g. `cr-description-check` - first attempt per agent loop blocks
    * as reminder, self-marks via `onFire` so subsequent attempts pass).
    * Anything written via `ctx.appendEntry` gets auto-tagged with the
-   * current `_agentLoopIndex` so a follow-up `when.happened:
+   * current `_agentLoopIndex` so a follow-up `when.missing:
    * { in: "agent_loop" }` check can detect it.
    *
    * Timing guarantees:
-   *   - Runs after `pattern` / `requires` / `unless` / `when` have all
+   *   - Runs after the tool filter (`command:` on bash, `pattern:`
+   *     on write/edit) / `requires` / `unless` / `when` have all
    *     evaluated favourably. If `when.cwd` or any other predicate
    *     fails, the rule doesn't fire and `onFire` doesn't run.
    *   - Runs for rules that will actually BLOCK. Rules suppressed by an
@@ -1093,28 +1455,259 @@ export interface BaseRule<
 }
 
 /**
+ * Union of CLI basenames declared by a `plugins` tuple (issue #117).
+ *
+ * Projects `keyof` each plugin's `cliDescriptors` map across the tuple —
+ * the same tuple-walking shape as {@link AllRuleNames} (see
+ * `define-config.ts`), but over descriptor keys instead of rule names.
+ * `defineConfig` threads this through as the `Cmd` parameter of
+ * {@link BashRule}, so `command: "gti"` (undeclared) is a compile
+ * error while declared basenames (plugin-shipped + inline-literal
+ * `cliDescriptors` keys in the same `plugins:` tuple) are accepted.
+ *
+ * Widening escape (same caveat family as the exemption universe): a
+ * bare `: Plugin` annotation widens `cliDescriptors` to
+ * `Record<string, CLIDescriptor>`, whose key union is `string` — the
+ * constraint goes permissive ("can't verify" means "skip", never a
+ * false-positive). The load-time backstop covers the widened path:
+ * `buildEvaluator`'s membership guard (issue #150) refuses a rule
+ * whose `command` names a basename absent from `cliDescriptors` ∪
+ * `CORE_CLI_DESCRIPTORS`, naming the rule, its source tag, the
+ * basename and both remedies.
+ *
+ * Defaults to the unconstrained (`string`) form when no facts exist:
+ * no type argument, an empty tuple, or a tuple where no plugin
+ * declares `cliDescriptors` all mean "can't verify" → skip (never a
+ * false-positive). The same load-time guard covers those paths — a
+ * descriptor-less config still fails LOUD (at build), never silent.
+ * Strict (typo-killing) exactly when the tuple contributes
+ * ≥1 descriptor key.
+ */
+type PluginBasenames<PL> = PL extends Plugin
+  ? PL["cliDescriptors"] extends infer D
+    ? [D] extends [undefined]
+      ? never
+      : Extract<keyof NonNullable<D>, string>
+    : never
+  : never;
+
+/**
+ * Mapped-type projection for the same reason as `FromPluginField` in
+ * `define-config.ts`: a `[infer First, ...infer Rest]` recursion spends
+ * one instantiation nesting level per plugin, and {@link Basename} is
+ * resolved inside `defineConfig`'s rule constraint (tens of levels
+ * deep already) — a global-scale config hit TypeScript's 100-level
+ * ceiling with room for exactly zero more plugins. Constant depth
+ * instead; `src/type-budget.test.ts` pins the behavior.
+ */
+type BasenameWalk<P extends readonly Plugin[]> = {
+  [I in keyof P]: PluginBasenames<P[I]>;
+}[number];
+
+export type Basename<P extends readonly Plugin[] = never> = [P] extends [never]
+  ? string
+  : [BasenameWalk<P>] extends [never]
+    ? string
+    : BasenameWalk<P>;
+
+/**
+ * Match-all arm of {@link BashRule.command} (issue #154).
+ *
+ * `{ any: true }` routes on EVERY bash ref the walker extracts, minus
+ * the basenames listed in {@link MatchAllCommand.except}. It exists
+ * because no other arm could say "every invocation": enumerating
+ * basenames missed `mv`, `cp`, `rm`, `perl -pi`, `tee` and
+ * `find -delete` (measured 2026-12-16: a fallback whose docblock
+ * claimed "nothing can be CHANGED" ran all of them), and throwing
+ * instead removed the `git` that repairs the checkout (measured: a
+ * 90-minute standstill, exit only through two human commands).
+ *
+ * The discriminant is the LITERAL `true`: `{ any: false }`,
+ * `{ any: "yes" }` and `{}` are compile errors, and a runtime value
+ * that is not exactly `true` is refused at load, naming the rule — the
+ * arm is the widest routing shape the schema has, so a smuggled
+ * `falsy` discriminant must never read as "some narrower rule". An
+ * unknown key on the arm object (`{ any: true, bogus: 1 }`) is refused
+ * at load too, rather than silently ignored.
+ *
+ * ## `except` narrows — it never routes
+ *
+ * The matched set is MAXIMAL and `except` can only remove from it, so
+ * an `except` entry that names nothing real skips nothing: the rule
+ * blocks MORE than the author intended, never less. That is the
+ * opposite direction from a `command:` entry, where an undeclared
+ * basename is a rail that can never fire (a silent hole, #150). So
+ * `except` takes plain basenames — no descriptor needs to exist, and
+ * none is resolved — and a typo makes the rule STRICTER. It is not a
+ * routing key, which is also why it is deliberately NOT narrowed to
+ * the declared descriptor-key union at `defineConfig` sites: the
+ * basenames an author must be able to except (wrapper refs such as
+ * `cd`, `sh`, `sudo`) are exactly the ones nothing declares.
+ *
+ * ## Wrapper refs are refs
+ *
+ * The walker descends wrappers, so `cd repo && git status` yields the
+ * refs `cd` and `git`, `sh -c 'git status'` yields `sh` and `git`,
+ * and `sudo git status` yields `sudo` and `git`. The arm matches each
+ * of them: under `except: ["git"]` the `cd` / `sh` / `sudo` ref
+ * still fires. Except the wrapper explicitly if the wrapper form must
+ * pass. This is deliberate and is what `command: "git"` already does;
+ * an engine-side wrapper ignore-list would instead let
+ * `bash -lc '<anything>'` through a fail-closed fallback, since that
+ * command yields a single ref (`bash`).
+ *
+ * ## No ARGV, by construction
+ *
+ * A ref matched by this arm carries `EMPTY_ARITY` in its `ctx.command`
+ * (`src/evaluator.ts`, `runPredicateChain`) and `arityOf` is never
+ * called for it: the arm routes on no basename, so there is no
+ * descriptor to resolve. Consequently `when.subcommand` and
+ * `when.flag` — and any argv-reading leaf added later, see
+ * `ARGV_LEAF_KEYS` — are refused at LOAD, on the rule AND on any
+ * exemption targeting it (an exemption re-enters `evaluateWhen`
+ * against the same ref, so it would resolve a descriptor the rule
+ * never bound). `when.cwd`, `condition:`, plugin predicates, `not:`,
+ * `when.missing` and the reason fn stay available — but they read the
+ * SAME strict-empty `ctx.command`: nothing consumes, so
+ * `positionals()[0]` is not necessarily the verb (`git -C /x commit`
+ * yields `-C` first). Read `ctx.input.args` or route on basenames
+ * instead. Deferred variant (argv predicates resolving lazily on such
+ * a rule): issue #149.
+ *
+ * @see BashRule.command for the routing contract and the load-time
+ * refusals.
+ */
+export interface MatchAllCommand {
+  /**
+   * Required exact discriminant: the literal `true`. Anything else —
+   * `false`, a string, an absent key — is a compile error here and a
+   * load-time refusal at `buildEvaluator`.
+   */
+  readonly any: true;
+  /**
+   * Basenames the arm does NOT match — names, exact equality, never
+   * patterns or regexes. One basename per entry: whitespace and
+   * non-strings are refused at load.
+   *
+   * NO declaration is required (and none is looked up): a skip list
+   * cannot route, so an entry that names nothing real only makes the
+   * rule stricter. That is why the type is plain `string` rather than
+   * the declared descriptor-key union — `except: ["cd"]` /
+   * `["sh"]` / `["sudo"]` (wrapper refs, which have no descriptor
+   * anywhere) must stay expressible.
+   */
+  readonly except?: readonly string[];
+}
+
+/**
  * Bash rule: gates pi's `bash` tool.
  *
- * `field` is constrained to `"command"` - the evaluator always runs
- * bash rules against the extracted command string per ref (see
- * `evaluator.ts` bash branch). There is no useful "test a bash rule
- * against a path" mode: bash has no path. `field: "path"` /
- * `field: "content"` on a bash rule silently misbehaved in the
- * previous (non-discriminated) schema; the union here makes the
- * mistake a compile error.
+ * Routing is the required `command:` first filter (issue #117) —
+ * exact basename equality vs the walker-ref basename, never regex,
+ * never substring. `field:` is gone from this variant (every bash
+ * rule tested the same `"command"` slot; the redundancy is dropped
+ * and its absence is tsc-enforced), and so is `pattern:` (its whole
+ * mechanism — write / edit rules keep `tool` / `field` / `pattern`
+ * untouched; `pattern` remains their matching surface).
+ *
+ * Wrapper-transparent structurally: `sh -c 'git push'`,
+ * `/usr/bin/git`, `git -C /x` match (the ref sees inner commands);
+ * `echo 'git push'` doesn't (opaque string arg). Nameless refs
+ * (bare `VAR=x` chains — no binary) never match.
  *
  * Inside a rule's predicates / `onFire`, the context exposes the
  * extracted command plus `args` (quote-aware `Word[]`) and
  * `basename` - those are populated per-ref by the evaluator, not by
  * the rule author.
  */
-export interface BashRule<
+export type BashRule<
   ObsName extends string = string,
   Writes extends string = string,
-> extends BaseRule<ObsName, Writes> {
+  Cmd extends string = string,
+> = Omit<BaseRule<ObsName, Writes>, "pattern"> & {
   tool: "bash";
-  field: "command";
-}
+  /**
+   * Exact basename first filter (issue #117) — routing, not matching.
+   *
+   * Required. Absorbs the old `field: "command"` (dropped as
+   * redundant — tsc rejects `field` on bash rules).
+   *
+   * Singular key, union type (schema's dominant `X | X[]` idiom): a
+   * single {@link Basename} or a `readonly` array of them (plain OR —
+   * one name = one `disabledRules` / exemption / override entry, NOT
+   * shared leaves; leaves stay per-ref AND under arrays, and a leaf
+   * meaningless for a binary never fires its refs). An empty array
+   * never matches (mirrors the empty-`anyOf` invalid rule). One
+   * basename per entry — `"git commit"` (whitespace) is rejected at
+   * evaluator build — and one DECLARED basename per entry: an entry
+   * absent from `cliDescriptors` ∪ `CORE_CLI_DESCRIPTORS` is
+   * rejected at evaluator build too (issue #150).
+   *
+   * ## Match-all arm (issue #154)
+   *
+   * The third arm is {@link MatchAllCommand}: `{ any: true, except? }`
+   * routes on EVERY bash ref the walker extracts, minus the basenames in
+   * `except` (names, exact equality — never patterns, never regexes).
+   * It is the shape a fail-closed fallback needs: the alternative
+   * (enumerate basenames) missed `mv` / `cp` / `rm` / `perl -pi` /
+   * `tee` / `find -delete` in the field, and the other alternative
+   * (throw) took away the `git` that repairs the checkout. A nameless
+   * ref (bare `VAR=x`) still never matches.
+   *
+   * `except` is a SKIP list, not a route, and it narrows in the safe
+   * direction: the matched set is maximal, so an entry that names
+   * nothing real skips nothing and the rule blocks MORE than intended —
+   * a typo makes the rule stricter, never weaker. It therefore needs no
+   * descriptor and no declaration (see {@link MatchAllCommand.except}).
+   *
+   * Wrapper refs are refs: the walker descends wrappers, so
+   * `cd repo && git status` matches through `cd` as well as `git`,
+   * `sh -c 'git status'` through `sh`, `sudo git status` through
+   * `sudo`. Under `except: ["git"]` those outer refs still fire;
+   * except the wrapper explicitly (`except: ["cd", "git"]`) if the
+   * wrapper form must pass. An engine-side wrapper ignore-list is NOT
+   * an option: `bash -lc '<anything>'` yields a single ref (`bash`),
+   * so ignoring wrapper refs would open the widest hole in the arm.
+   *
+   * What the arm cannot carry, by construction: it has no basename, so
+   * it resolves no descriptor and its refs bind `EMPTY_ARITY` in
+   * `ctx.command` (`arityOf` is never called). Every argv-reading
+   * built-in leaf — `when.subcommand`, `when.flag`, at the clause top
+   * level OR inside `not:`, and any leaf added to `ARGV_LEAF_KEYS`
+   * later — is therefore refused at LOAD, naming the rule, and refused
+   * too on any EXEMPTION whose target rule carries the arm (the
+   * exemption re-enters `evaluateWhen` against the same ref, so it
+   * would resolve a descriptor the rule never bound). `when.cwd`,
+   * `condition:`, plugin predicates, `not:`, `when.missing` and the
+   * reason fn stay available — but they read the SAME strict-empty
+   * `ctx.command`: `ctx.input.args` still carries every word, while
+   * `positionals()` has no consumption facts, so `positionals()[0]` is
+   * not necessarily the verb (`git -C /x commit` starts with `-C`).
+   * Predicates that resolve argv lazily on such a rule are the deferred
+   * variant in issue #149, NOT this arm.
+   *
+   * Load-time refusals on the arm (all naming the rule): a
+   * `command:` object whose `any` is not exactly `true`; an unknown
+   * key on the arm object; an `except` that is not an array of
+   * non-empty whitespace-free basenames; an argv leaf on the rule or on
+   * an arm-targeted exemption. The #150 membership guard does not apply
+   * to the arm at all — it has no basename, and `except` is not a
+   * route.
+   *
+   * At `defineConfig` sites `Cmd` narrows to the descriptor-key
+   * union across the `plugins` tuple (plugin-shipped +
+   * inline-literal `cliDescriptors` keys), so `command: "gti"` is a
+   * compile error — the silent never-fire typo class is dead. `except`
+   * is deliberately NOT narrowed (plain basenames). Three
+   * inherited caveats (same as the exemption universe): widened
+   * `: Plugin` skips the type check (the build-time membership guard
+   * refuses an undeclared basename at load), per-file universes can
+   * false-positive across layers, plain `satisfies` escapes. Routing
+   * to a binary requires its facts: declare the plugin that ships its
+   * `cliDescriptors`.
+   */
+  command: Cmd | readonly Cmd[] | MatchAllCommand;
+};
 
 /**
  * Write rule: gates pi's `write` tool (whole-file writes).
@@ -1152,15 +1745,21 @@ export interface EditRule<
 
 /**
  * A single steering rule - discriminated union over the three
- * gatable tools. The `tool` discriminant determines which `field`
- * values are legal: bash rules test against `"command"`, write / edit
- * rules test against `"path"` or `"content"`. Invalid combinations
- * (`{ tool: "bash", field: "path" }`, `{ tool: "write", field:
- * "command" }`, ...) are TS errors.
+ * gatable tools. The `tool` discriminant determines the rule shape:
+ * bash rules route on the required `command:` first filter (exact
+ * basename equality) with `when:` leaves for the rest; write / edit
+ * rules test `field` (`"path"` or `"content"`) against `pattern:`.
+ * Invalid combinations (`{ tool: "write", field: "command" }`,
+ * `pattern:` on a bash rule, `field:` on a bash rule, ...) are TS
+ * errors.
  *
  * Shape refinements vs. v1:
- *   - `pattern` accepts `RegExp` in addition to `string`.
- *   - `requires` / `unless` accept `Pattern | PredicateFn`.
+ *   - Bash: `command: Basename | readonly Basename[]
+ *     | { any: true; except?: Basename[] }` (required, exact
+ *     equality); no `field`, no `pattern`.
+ *   - Write/edit: `pattern` accepts `RegExp` in addition to `string`.
+ *   - `requires` / `unless` accept `Pattern | PredicateFn` (Patterns
+ *     kept transiently — see the retirement note in the README).
  *   - `when` is a {@link TopLevelWhenClause} — registry-driven
  *     mapped type with one level of `not:` allowed (no nested
  *     `not: not: ...`).
@@ -1173,8 +1772,9 @@ export interface EditRule<
 export type Rule<
   ObsName extends string = string,
   Writes extends string = string,
+  Cmd extends string = string,
 > =
-  | BashRule<ObsName, Writes>
+  | BashRule<ObsName, Writes, Cmd>
   | WriteRule<ObsName, Writes>
   | EditRule<ObsName, Writes>;
 
@@ -1225,7 +1825,7 @@ export interface ObserverContext {
    * engine. Bumped on each `agent_start` pi event (one agent loop =
    * one user prompt + its tool calls). Observers writing session
    * entries get this tag auto-injected into the payload so rules
-   * using `when.happened` with `in: "agent_loop"` can filter by it.
+   * using `when.missing` with `in: "agent_loop"` can filter by it.
    */
   agentLoopIndex: number;
 
@@ -1271,9 +1871,9 @@ export interface Observer {
    * **Compile-time effect (via {@link defineConfig}):** the union of
    * all `writes` literals declared across plugin rules, plugin
    * observers, user rules, and user observers constrains the `event`
-   * field of every {@link BuiltInWhenLeavesOuter.happened} inside the same config.
+   * field of every {@link BuiltInWhenLeavesOuter.missing} inside the same config.
    * Declaring a write here makes it referenceable from
-   * `when.happened.event` anywhere in that config; omitting it leaves
+   * `when.missing.event` anywhere in that config; omitting it leaves
    * the string out of the union and downstream references to it are
    * rejected as typos.
    *
@@ -1282,7 +1882,7 @@ export interface Observer {
    * reusable observer constants, or declare them inline inside
    * `defineConfig({ observers: [...] })`. Bare `: Observer` annotations
    * widen `writes` to `readonly string[]` and collapse `AllWrites` to
-   * `never`, rejecting every `when.happened.event` reference.
+   * `never`, rejecting every `when.missing.event` reference.
    *
    * **Runtime effect:** none. `writes` is purely documentation +
    * type-level plumbing - the engine does NOT verify that `onResult`
@@ -1338,6 +1938,29 @@ export interface ToolResultEvent {
 // ---------------------------------------------------------------------------
 
 /**
+ * A bash suffix word as predicates see it: the {@link Word} shape
+ * with the env-resolved runtime forms on `text` / `value` and the
+ * original source on `rawText` (issue #51 — "resolved-by-default
+ * Word.text — predicates validate what executes").
+ *
+ * Resolution is against the ref's env snapshot (`ctx.walkerState.env`
+ * — the walker's per-ref env; same-ref prefix assignments are one-shot
+ * for the direct child's env and do NOT bind for the same command's
+ * word expansions, bash manual §3.7.1). Fail-closed: any word the
+ * walker cannot resolve (absent `$VAR`, command substitution,
+ * parameter-expansion modifiers, …) keeps its raw forms, so
+ * predicates never pattern-match a fiction.
+ */
+export interface PredicateWord extends Word {
+  /**
+   * Original source token, exactly as written in the command
+   * (`"$BODY"`, `<(perl … "$BODY")`). Escape hatch for the rare
+   * consumer that genuinely matches variable names.
+   */
+  rawText: string;
+}
+
+/**
  * Tool input signature reduced to the fields a predicate may read.
  *
  * Predicates are tool-agnostic (the same predicate can gate bash, write,
@@ -1347,12 +1970,12 @@ export interface ToolResultEvent {
  * Bash note (per ADR §9): `command`, `basename`, and `args` are
  * populated PER extracted command ref - a bash invocation of
  * `git push --force && ls` runs the predicate once per ref, with
- * `command: "git push --force"` (flattened for pattern matching),
- * `basename: "git"`, and `args: [<Word>, <Word>]` (suffix `Word[]`
- * with quote-aware `.value`). `rawCommand` and full AST node access
- * are deliberately NOT exposed - the wrapper context would be wrong
- * for inner refs, and AST walking belongs in plugin code that imports
- * unbash-walker directly.
+ * `command: "git push --force"` (flattened `basename + args` string),
+ * `basename: "git"`, and `args: [<PredicateWord>, <PredicateWord>]`
+ * (suffix `PredicateWord[]` — see {@link PredicateWord}). `rawCommand`
+ * and full AST node access are deliberately NOT exposed - the wrapper
+ * context would be wrong for inner refs, and AST walking belongs in
+ * plugin code that imports unbash-walker directly.
  */
 export interface PredicateToolInput {
   tool: "bash" | "write" | "edit";
@@ -1365,17 +1988,60 @@ export interface PredicateToolInput {
    */
   basename?: string;
   /**
-   * bash: suffix `Word[]` for the extracted ref - quote-aware
-   * structured access with `.value` giving the lexical value and
-   * `.text` the raw source. Prefer this over splitting `command`
+   * bash: suffix `PredicateWord[]` for the extracted ref - quote-aware
+   * structured access where `text` / `value` carry the ENV-RESOLVED
+   * runtime forms and {@link PredicateWord.rawText} exposes the
+   * original source (issue #51). Prefer this over splitting `command`
    * when the predicate needs to preserve quoting (e.g. reading a
    * `-m "conventional: subject"` message without munging spaces).
    *
-   * Sourced from `CommandRef.node.suffix` via unbash-walker; the
-   * walker already parses into Word[] so we expose it directly.
-   * Undefined for non-bash tools.
+   * Resolution semantics (words match what the shell actually
+   * executes):
+   *   - `text` - TEXT-mode resolution (`resolveWordText`):
+   *     quote-preserving — `"$BODY"` → `"/vault/…"` — recursing
+   *     INTO process substitutions: `<(perl … "$BODY")` →
+   *     `<(perl … "/vault/…")` (inner variables expand, quotes
+   *     stay).
+   *   - `value` - VALUE-mode resolution (`resolveWord`): the unquoted
+   *     runtime value — `"$BODY"` → `/vault/…`. For process
+   *     substitutions value-mode is unresolvable (the fd path is
+   *     unknowable), so `value` stays the raw lexical token while
+   *     `text` carries the expanded inner command.
+   *   - `rawText` - the original source token, exactly as written.
+   *   - `parts` - the RAW AST word-part structure, never resolved
+   *     (plugins doing their own shell-grammar work parse this).
+   *
+   * Prefer reading flag values through the context-provided view
+   * {@link PredicateContext.command} (`ctx.command.getFlagValue` /
+   * `getAllFlagValues` / `hasFlag`) over scanning this array by hand —
+   * the engine binds the facade to these words per ref, quote-aware.
+   *
+   * Fail-closed: any word the walker cannot resolve (absent `$VAR`,
+   * command substitution, parameter-expansion modifiers, multi-command
+   * process substitutions, …) stays raw — `text` falls back to the
+   * source token and `value` to the lexical value — so predicates
+   * never pattern-match a fiction.
+   *
+   * Sourced from `CommandRef.node.suffix` via unbash-walker and
+   * projected per-ref against the ref's env snapshot
+   * (`ctx.walkerState.env` — the walker's per-ref env; bash manual
+   * §3.7.1 expands words against the PRE-command environment, so
+   * same-ref prefix assignments do NOT bind here — they are one-shot
+   * for the direct child's env only). Fail-closed: absent variables
+   * stay raw — `BODY=/x gh … --body-file="$BODY"` keeps `"$BODY"`
+   * verbatim (real bash would also expand it to the OLD value, or
+   * empty when unset; this engine prefers the raw form so predicates
+   * never match a fiction). Static words are byte-identical to the
+   * pre-resolution surface. Undefined for non-bash tools.
+   *
+   * Rare consumer needing the genuine bash child-env (prefix applied
+   * to the DIRECT child only): fold the assignments sequentially —
+   * `new Map([...ctx.walkerState.env, ...resolveEach(envAssignments)])`
+   * where `resolveEach` resolves each `KEY=VALUE`'s RHS against the
+   * running map (bash RHS is sequential: `A=1 B=$A` → `B=1`) —
+   * documented here, not exported.
    */
-  args?: readonly Word[];
+  args?: readonly PredicateWord[];
   /**
    * bash: shell env-assignment prefix for the extracted ref -
    * `AWS_PROFILE=dev aws s3 ls` exposes `[W("AWS_PROFILE=dev")]`
@@ -1429,7 +2095,7 @@ export interface ExecResult {
 /**
  * Shape of the walker-state snapshot the evaluator populates on
  * {@link PredicateContext.walkerState} for bash rules. Consumed by
- * the built-in `when.cwd` / `when.happened` predicates and by
+ * the built-in `when.cwd` / `when.missing` predicates and by
  * plugin-authored predicates that read per-ref tracker state.
  *
  * All fields are read-only. The evaluator assembles a fresh object
@@ -1466,6 +2132,10 @@ export interface WhenWalkerState {
    * statically-resolved bare assignments (`FOO=bar`), `export`
    * writes, and `unset` deletions from the current scope, seeded
    * from `process.env.{HOME, USER, PWD}` at tracker initialization.
+   * Prefix assignments (`NAME=value cmd …`) are one-shot for the
+   * direct child's env and do NOT appear here; words in
+   * `ctx.input.args` / `ctx.input.command` resolve against this
+   * snapshot (bash manual §3.7.1).
    *
    * Plugin predicates consume this to expand `$VAR` / `~` in
    * user-supplied patterns, or to implement a `when.envVar`-style
@@ -1494,7 +2164,7 @@ export interface WhenWalkerState {
  *     pi `agent_start` event (one agent loop = one user prompt + its
  *     tool calls). Rules gate "since the user's last message" state
  *     by comparing entries' auto-tagged `_agentLoopIndex` against
- *     `ctx.agentLoopIndex`, which is what `when.happened` with
+ *     `ctx.agentLoopIndex`, which is what `when.missing` with
  *     `in: "agent_loop"` does internally.
  *   - `exec` - shell escape hatch. The evaluator memoizes results per
  *     `(cmd, args, cwd)` within a single tool_call; no cross-call cache.
@@ -1515,6 +2185,17 @@ export interface PredicateContext {
   input: PredicateToolInput;
 
   /**
+   * Context-provided command view (issue #101), bound per ref to the
+   * already-parsed `input.args` + `input.envAssignments` by the engine
+   * (and by `mockContext` in tests) — rule code reads flags through
+   * this instead of threading bare `Word[]` arrays by hand:
+   * `hasFlag` / `getFlagValue` (last-wins) / `getAllFlagValues` (argv
+   * order) / `hasEnvAssignment` / `isInfoOnly`. Never lex strings to
+   * feed it — the walker already parsed the command.
+   */
+  command: SteeringCommand;
+
+  /**
    * Engine-maintained agent-loop counter (bumped on each pi
    * `agent_start` event). See {@link ObserverContext.agentLoopIndex}.
    */
@@ -1530,6 +2211,34 @@ export interface PredicateContext {
    * the world can change between turns.
    */
   exec: (cmd: string, args: string[], opts?: ExecOpts) => Promise<ExecResult>;
+
+  /**
+   * Read a path a tool call NAMES (`--body-file`, `-F body=@`,
+   * `--input`, an edited file, a brief path) — the safe way, and the
+   * only one a rule is allowed to use (S4 in INVARIANTS.md).
+   *
+   * Resolves to `null` for anything that is not a readable regular
+   * file of acceptable size: missing, a directory, a FIFO or socket,
+   * a character/block device, unreadable, or bigger than
+   * `opts.maxBytes` (default 1 MiB). Never rejects, never throws.
+   *
+   * Why it matters: rules run on pi's MAIN thread, inside the pi
+   * process. A plain `readFileSync` here froze whole sessions twice on
+   * 2026-12-08/09 — `gh pr create … --body-file /dev/stdin <<EOF`
+   * points `/dev/stdin` at pi's own raw-mode terminal inside pi, and
+   * read-to-EOF never returns; a FIFO with no writer blocks in `open`.
+   * This opens with `O_RDONLY|O_NONBLOCK|O_NOCTTY`, fstats the OPENED
+   * handle and reads only a regular file, on the libuv threadpool — so
+   * neither a rule nor a plugin can freeze pi.
+   *
+   * Not memoized (unlike {@link PredicateContext.exec}): the read is
+   * cheap, already off the main thread, and a later rule in the same
+   * tool_call may legitimately see a freshly-written file.
+   */
+  readFile: (
+    path: string,
+    opts?: ReadRegularFileOptions,
+  ) => Promise<string | null>;
 
   /**
    * Append a typed entry into pi's session JSONL. Parallels
@@ -1571,7 +2280,7 @@ export interface PredicateContext {
    * via continuous `&&` chains from observers' `writes:` declarations.
    * Each entry carries a `{ data, timestamp, speculative: true }`
    * shape; timestamps are in a reserved range (above any real entry)
-   * monotonic in AST order. The built-in `when.happened` predicate
+   * monotonic in AST order. The built-in `when.missing` predicate
    * merges these with real entries via timestamp comparison;
    * plugin-authored predicates can opt out by filtering
    * `e.speculative === true`. Trackers cannot claim the `events`
@@ -1624,7 +2333,7 @@ export interface PredicateContext {
  * ACCUMULATION mechanism. See the README "Exemptions" section.
  *
  * `Writes` is the union of session-entry event literals the clause's
- * `when.happened.event` is allowed to reference — threaded through by
+ * `when.missing.event` is allowed to reference — threaded through by
  * {@link defineConfig} identically to {@link Rule.when}.
  * `RuleName` is the compile-time rule-name union the target is
  * typo-checked against inside {@link defineConfig}; both default to
@@ -1639,9 +2348,13 @@ export interface Exemption<
    * checked against the `AllRuleNames` union inside
    * {@link defineConfig}; plain `string` at schema level. An
    * exemption targeting a rule name that doesn't exist in the final
-   * merged rule universe surfaces an `exemption-orphan` warning
-   * (strict mode throws); a target that exists but is disabled is
-   * inert, silent, and NOT orphaned.
+   * merged rule universe surfaces an `exemption-orphan` diagnostic —
+   * warning-class when written in config (strict mode throws),
+   * error-class when shipped by a plugin (the runtime always throws
+   * regardless of `failOnWarnings`, the CLI exits 1); a target that
+   * exists but is disabled is inert, silent, and NOT orphaned.
+   * (Plugin-shipped exemptions get the same universe, cross-checked
+   * from the `plugins` tuple — see {@link Plugin.exemptions}.)
    */
   rule: RuleName;
 
@@ -1711,6 +2424,19 @@ export interface Plugin {
    * default rule's) guard for its own domain — e.g. a vault plugin
    * exempting `no-main-commit` when `cwd` is inside a vault tree —
    * without copying or replacing the rule body.
+   *
+   * Inside `defineConfig`, shipped exemption targets are cross-checked
+   * at compile time against the config's rule-name universe (default
+   * rules + listed plugins' rules + inline rules): a plugin whose
+   * exemptions target a rule shipped by a plugin NOT in the `plugins`
+   * array fails to compile, with a per-plugin `__steeringExemption`
+   * error on the offending plugin element. Two escape hatches, both
+   * by design: a bare `: Plugin` annotation widens
+   * `exemptions[].rule` to `string` and silently skips the check
+   * ("can't verify", never a false-positive), and configs split
+   * across layers (global vs project) can false-positive because the
+   * check is per-file while the runtime merges universes — keep the
+   * plugin and its target's shipping plugin in the same layer.
    */
   exemptions?: readonly Exemption[];
 
@@ -1747,6 +2473,28 @@ export interface Plugin {
       | readonly import("@cad0p/unbash-walker").Modifier<unknown>[]
     >
   >;
+
+  /**
+   * Per-binary argv knowledge keyed by command basename (`"git"`,
+   * `"gh"`). Mirrors trackers/predicates: same first-wins collision
+   * / merge machinery, no new concepts. First-wins on collision,
+   * except that a bare `{}` (no `positionPolicy`, no flag entries)
+   * only DECLARES the basename and never shadows a table with facts:
+   * it yields silently to one registered before or after it;
+   * the core fallback map is currently empty (core seeds nothing —
+   * each plugin owns its binary's facts via this slot), so absent
+   * basenames stay absent. An absent descriptor throws
+   * `MissingDescriptorError` at resolution (loud block on the rule path,
+   * non-match on the exemption path — a fail-CLOSED config hole); a rule
+   * that routes on such a basename never loads (issue #150), so this
+   * throw is the backstop for a map mutated after the merge and for a
+   * `requires`/`unless` fn that throws it — an exemption clause
+   * evaluates the same routed ref, whose basename is declared by
+   * construction —
+   * NOT an unknown-escape — no `onUnknown:` projection applies.
+   * Present-empty (`{<bin>: {}}`) is explicit strict.
+   */
+  cliDescriptors?: Record<string, CLIDescriptor>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,24 +2546,27 @@ export interface SteeringConfig {
    * Rules to disable by name. Additive union across layers.
    *
    * Past-participle form (`disabledRules`) reads as a predicate on
-   * state - "these are the rules that are disabled." Distinct from
-   * the imperative flag {@link disableDefaults} (action: disable
-   * the default plugins + rules).
+   * state - "these are the rules that are disabled." There is no
+   * engine-wide kill switch: rules only exist when their shipping
+   * plugin is declared (or they're authored inline), so scoping a
+   * disable to the rule name is always sufficient.
    *
    * Disabling a rule is by-design behavior, not a configuration
    * issue — it does NOT contribute to the diagnostic stream. See
    * {@link SteeringDiagnosticKind} for the by-design-vs-issue carveout.
    *
    * **Navigation note:** these are string literals projected from
-   * `DEFAULT_RULES` (engine defaults), `plugin.rules[*].name`, and
-   * inline `rules[*].name`. Ctrl+Click on a literal jumps to the
-   * `AllRuleNames` union, NOT the rule's source — TypeScript-language
-   * limitation on string-literal union members. To inspect a shipped
-   * default's `reason` / `pattern`, import `DEFAULT_RULES` directly:
+   * `plugin.rules[*].name` and inline `rules[*].name`. Ctrl+Click on a
+   * literal jumps to the `AllRuleNames` union, NOT the rule's source —
+   * TypeScript-language limitation on string-literal union members. To
+   * inspect a shipped rule's `reason` / `when`, open its plugin
+   * module directly (e.g. `@cad0p/pi-steering/plugins/git` for
+   * `no-force-push` / `no-hard-reset`, `.../plugins/rm` for
+   * `no-rm-rf-slash`) and hover the exported rule binding:
    *
    * ```ts
-   * import { DEFAULT_RULES } from "@cad0p/pi-steering";
-   * // hover DEFAULT_RULES[0] to see the rule body
+   * import { noForcePush } from "@cad0p/pi-steering/plugins/git";
+   * // hover noForcePush to see the rule body
    * ```
    */
   disabledRules?: readonly string[];
@@ -1832,26 +2583,15 @@ export interface SteeringConfig {
    * **Navigation note:** same TypeScript-language limitation as
    * {@link disabledRules} — Ctrl+Click on a string literal jumps to
    * the `AllPluginNames` union, not the plugin's source. To inspect a
-   * shipped default plugin, import `DEFAULT_PLUGINS` directly:
+   * shipped plugin, open its subpath module directly (e.g.
+   * `@cad0p/pi-steering/plugins/git`):
    *
    * ```ts
-   * import { DEFAULT_PLUGINS } from "@cad0p/pi-steering";
-   * // hover DEFAULT_PLUGINS[0] to see the plugin body
+   * import gitPlugin from "@cad0p/pi-steering/plugins/git";
+   * // hover gitPlugin to see the plugin body
    * ```
    */
   disabledPlugins?: readonly string[];
-
-  /**
-   * Skip the package's built-in default plugins + default rules.
-   * Handy for isolated test harnesses or strict minimal configs.
-   *
-   * Kept in imperative form (action flag: "disable the defaults")
-   * to distinguish shape at a glance from the past-participle
-   * {@link disabledRules} / {@link disabledPlugins} lists.
-   *
-   * Layer merge: inner (project) layer wins when specified.
-   */
-  disableDefaults?: boolean;
 
   /**
    * Strict-mode opt-out. When `true` (default), any warning-class
@@ -1863,10 +2603,12 @@ export interface SteeringConfig {
    *
    * Error-class diagnostics ALWAYS throw regardless of this flag
    * (e.g. tracker name collision, reserved name violation) — the
-   * engine cannot operate safely with those issues present.
+   * engine cannot operate safely with those issues present. A GLOBAL
+   * config file that can't be imported is one of them: a project's
+   * `false` must not let a session run without the global rules.
    *
-   * Layer merge: inner (project) layer wins when specified, identical to
-   * {@link disableDefaults}.
+   * Layer merge: inner (project) layer wins when specified, identical
+   * to the other inner-wins boolean fields (`defaultNoOverride`).
    *
    * Prior art: Rollup's `failAfterWarnings`, Maven's `failOnWarning`.
    */
@@ -1891,14 +2633,16 @@ export interface SteeringConfig {
    * plugin-shipped exemptions stack on top. Multiple exemptions for
    * the same rule are OR-ed — ANY matching clause exempts. An
    * exemption targeting a rule name that doesn't exist in the final
-   * merged rule universe surfaces an `exemption-orphan` warning
-   * (strict mode throws at factory time); a target that exists but
-   * is disabled (via {@link disabledRules} or a disabled plugin) is
-   * inert and silent.
+   * merged rule universe surfaces an `exemption-orphan` diagnostic —
+   * warning-class when written here in config (strict mode throws at
+   * session start), error-class when shipped by a plugin (always
+   * throws, regardless of `failOnWarnings`); a target that exists
+   * but is disabled (via {@link disabledRules} or a disabled plugin)
+   * is inert and silent.
    *
    * Inside {@link defineConfig}, `rule` is typo-checked against the
    * `AllRuleNames` union (same machinery as {@link disabledRules})
-   * and `when.happened.event` narrows against the config's `writes`
+   * and `when.missing.event` narrows against the config's `writes`
    * union. See the README "Exemptions" section for the fail-closed
    * semantics (unknown predicate state counts as "does not match",
    * so a carve-out can never silently open a guard). `onUnknown` is
@@ -1920,19 +2664,25 @@ export interface SteeringConfig {
  * SteeringDiagnostic.message}.
  *
  * The set is split between two surfaces:
- *   - LOADER (`layer-form-coexistence`, `layer-import-failed`,
- *     `layer-stray-file`, `plugin-name-collision`,
- *     `rule-name-collision`, `observer-name-collision`,
- *     `tracker-name-collision`) — produced while walking up the
+ *   - LOADER (`layer-project-untrusted`, `layer-form-coexistence`,
+ *     `layer-import-failed`, `layer-stray-file`,
+ *     `plugin-name-collision`, `rule-name-collision`,
+ *     `observer-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`, `tracker-name-collision`) — produced
+ *     while walking up the
  *     filesystem, importing per-layer config files, and merging
  *     layers into a single effective config. The collision kinds in
  *     this group flag duplicates surfaced during layer merge — most
  *     are user-authored (`plugin-name-collision`, `rule-name-collision`,
- *     `observer-name-collision`), but `tracker-name-collision` flags
+ *     `observer-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`), but `tracker-name-collision` flags
  *     duplicate plugin-shipped trackers when those plugins surface
- *     together via the merge.
+ *     together via the merge. The cross-layer kinds
+ *     (`plugin-name-collision`, `rule-shadowed`,
+ *     `observer-shadowed`) never escalate.
  *   - PLUGIN-MERGER (`predicate-collision`, `observer-collision`,
- *     `rule-collision`, `extension-orphan`, `reserved-tracker-name`,
+ *     `rule-collision`, `descriptor-collision`, `invalid-descriptor`,
+ *     `extension-orphan`, `reserved-tracker-name`,
  *     `reserved-predicate-key`, `invalid-name`) — produced while
  *     resolving plugin shapes into the runtime registry. The
  *     collision kinds in this group flag duplicates among
@@ -1948,8 +2698,32 @@ export interface SteeringConfig {
  * `resolvePlugins` for plugin authors debugging "why isn't my plugin
  * firing?" — mirrors the unused-observer drop pattern in
  * `internal/session-runtime.ts`.
+ *
+ * `layer-project-untrusted` is the single info-class member. Unlike
+ * the direct `console.info` breadcrumbs above, it IS in the union
+ * because it is produced by the loader's discovery pass and flows
+ * through the shared diagnostic stream; the runtime routes info-class
+ * diagnostics to `console.info` breadcrumbs (see the render-format
+ * matrix below).
  */
 export type SteeringDiagnosticKind =
+  /**
+   * The project layer was skipped because the project is untrusted
+   * (pi's RESOLVED project-trust decision, adopted by the trust
+   * gate). Info-class: normal behavior under the gate, never an
+   * issue — the global layer still loads, so steering keeps working.
+   * `path` points at the skipped `<cwd>/.pi/steering` directory.
+   */
+  | "layer-project-untrusted"
+  /**
+   * The project layer tried to replace, disable or exempt a rule the
+   * root layer owns, and the load ran in "add-only" mode.
+   * Info-class: the attempt is IGNORED, not an error — the base rule
+   * stays on, the project layer keeps its additions, and the message
+   * names the one item that was dropped. `path` points at the project
+   * layer's `<cwd>/.pi/steering` directory.
+   */
+  | "layer-project-add-only"
   /**
    * Both `.pi/steering/index.ts` AND `.pi/steering.ts` exist at the
    * same directory. The directory form wins; the flat form is
@@ -1960,8 +2734,8 @@ export type SteeringDiagnosticKind =
   /**
    * A layer's `.pi/steering/index.ts` (or `.pi/steering.ts`) was
    * found on disk but its dynamic import threw — typically a syntax
-   * error or a missing default export. The layer is skipped; outer
-   * layers continue to load.
+   * error or a missing default export. An error for the global layer;
+   * a warning for the project layer, which is then skipped.
    */
   | "layer-import-failed"
   /**
@@ -1974,21 +2748,43 @@ export type SteeringDiagnosticKind =
   /**
    * Two layers register a plugin with the same `name`. The inner
    * (closer to cwd) layer wins; the outer layer's plugin is dropped.
+   * Cross-layer only — a duplicate inside ONE layer is an authoring
+   * mistake and uses the same kind with an escalating severity; see
+   * {@link SteeringDiagnostic.escalates}. Never fatal: shadowing a
+   * plugin by name is the documented customization path, so the
+   * engine keeps running.
    */
   | "plugin-name-collision"
   /**
    * A single layer declares two rules under the same `name`. The
    * first-declared rule survives; subsequent duplicates are dropped.
-   * Cross-layer rule shadowing is intentional and not flagged.
+   * Cross-layer rule shadowing uses {@link
+   * SteeringDiagnosticKind | rule-shadowed} instead.
    */
   | "rule-name-collision"
   /**
    * A single layer declares two observers under the same `name`.
    * The first-declared observer survives; subsequent duplicates are
-   * dropped. Cross-layer observer shadowing is intentional and not
-   * flagged.
+   * dropped. Cross-layer observer shadowing uses {@link
+   * SteeringDiagnosticKind | observer-shadowed} instead.
    */
   | "observer-name-collision"
+  /**
+   * Both layers declare a user-config rule under the same `name`.
+   * The inner (project) declaration is the one that runs; the outer
+   * one is shadowed. Non-escalating by construction (see {@link
+   * SteeringDiagnostic.escalates}): overriding a global rule from a
+   * project layer is the documented customization path, so this is
+   * reported, never fatal.
+   */
+  | "rule-shadowed"
+  /**
+   * Both layers declare a user-config observer under the same
+   * `name`. Same contract as {@link
+   * SteeringDiagnosticKind | rule-shadowed}: the project copy runs,
+   * the diagnostic never escalates.
+   */
+  | "observer-shadowed"
   /**
    * Two plugins both register a tracker under the same name. Always
    * an error — two plugins claiming the same state dimension is a
@@ -2024,10 +2820,14 @@ export type SteeringDiagnosticKind =
   | "extension-orphan"
   /**
    * An exemption targets a rule name that doesn't exist in the final
-   * merged rule universe (merged rules + plugin-shipped rules +
-   * defaults, honoring `disableDefaults`). The carve-out can never
-   * match anything and is dropped. Warning-class: strict mode throws
-   * at factory time, like `extension-orphan`. A target that exists
+   * merged rule universe (merged rules + plugin-shipped rules). The
+   * carve-out can never
+   * match anything and is dropped. Two-tier severity: plugin-shipped
+   * orphans are error-class (broken plugin/config contract — the
+   * runtime always throws regardless of `failOnWarnings`, the CLI
+   * exits 1, `loadHarness` short-circuits); config-written orphans
+   * are warning-class (strict mode throws at session start, else
+   * `console.warn`, like `extension-orphan`). A target that exists
    * but is disabled (via `disabledRules` or a disabled plugin) is
    * inert, silent, and NOT flagged — by-design disable, consistent
    * with the disabled-rule `console.info` breadcrumb.
@@ -2054,11 +2854,32 @@ export type SteeringDiagnosticKind =
    * config references, or in override-comment targets. Always an
    * error — names flow into user-visible strings and a malformed
    * (or maliciously-crafted) name lets a config author forge
-   * block reasons that deceive the agent. Allowed: letters,
+   * block reasons that deceive the agent. (The tag is the SECOND
+   * line of a block reason — the engine prepends its fixed
+   * not-executed preamble first, issue #85.) Allowed: letters,
    * digits, underscores, dashes; must start with a letter or
    * digit. Rename the offending object in source.
    */
-  | "invalid-name";
+  | "invalid-name"
+  /**
+   * Two plugins both register a CLI descriptor under the same
+   * basename. The first-registered entry wins; the later plugin's
+   * entry is dropped. Also emitted when a plugin entry shadows a
+   * core default basename (plugin still wins — loudness without
+   * blocking; descriptors are additive knowledge, not
+   * state-dimension claims).
+   */
+  | "descriptor-collision"
+  /**
+   * A plugin's `cliDescriptors` entry is malformed (non-object
+   * descriptor, malformed `flags` table, invalid
+   * `positionPolicy`). The entry is skipped at merge time (never throws
+   * there), so the basename is absent: a rule that routes on it is
+   * refused at load (issue #150), and a lookup that still reaches
+   * resolution — a map mutated later, a `requires`/`unless` fn that
+   * throws it — reports `MissingDescriptorError` (absent).
+   */
+  | "invalid-descriptor";
 
 /**
  * Structured issue surfaced while loading a steering config.
@@ -2089,20 +2910,26 @@ export type SteeringDiagnosticKind =
  *     a header line ("N config issues:") followed by a per-line bullet
  *     `  - [type] <path: >?<message>`. One `Error.message`, multi-line.
  *     Used when at least one diagnostic must abort the session.
- *     Produced by `formatAggregatedDiagnostics`.
+ *     Produced by `formatAggregatedDiagnostics`. The aggregate NEVER
+ *     carries info-class diagnostics by construction — the formatter
+ *     filters error/warning only, so a skipped project layer can
+ *     never abort a session or appear in the thrown body.
  *   - Single-line per-diagnostic (`formatSingleLineDiagnostic`):
  *     `[pi-steering] [<severity>] <path: >?<message>` per diagnostic.
- *     Severity tag (`[error]` / `[warning]`) follows the same
- *     bracketed convention as the multi-line aggregate's per-line
- *     bullets. Routed to `console.warn` for legacy fail-soft mode
- *     (`failOnWarnings: false`). Only warnings reach this route in
- *     practice — error-class diagnostics escalate to a thrown error
- *     via the aggregated form before warnings are flushed. Also
- *     routed to stderr for the CLI `pi-steering list` pre-flight
- *     surface (both warnings and errors render here; the bracketed
- *     severity tag distinguishes them). The function itself accepts
- *     both severities; the warnings-only narrowing is a property of
- *     the `console.warn` route's caller, not the formatter.
+ *     Severity tag (`[info]` / `[error]` / `[warning]`) follows the
+ *     same bracketed convention as the multi-line aggregate's
+ *     per-line bullets. Info-class diagnostics route to `console.info`
+ *     breadcrumbs (runtime, emitted before the throw/warn policy) or
+ *     stderr (CLI). Warning-class diagnostics route to
+ *     `console.warn` for legacy fail-soft mode (`failOnWarnings:
+ *     false`) — the fail-soft loop filters to warning-class only, so
+ *     info never re-emits through `console.warn`. Error-class
+ *     diagnostics escalate to a thrown error via the aggregated form
+ *     before warnings are flushed. Also routed to stderr for the CLI
+ *     `pi-steering list` pre-flight surface (all three severities
+ *     render here; the bracketed severity tag distinguishes them).
+ *     The function itself accepts every severity; the narrowing is a
+ *     property of each route's caller, not the formatter.
  *
  * The CLI prints diagnostics inline as the loader yields them, rather
  * than aggregating into a thrown error — the single-line shape
@@ -2112,14 +2939,22 @@ export interface SteeringDiagnostic {
   /**
    * Severity of the diagnostic.
    *
+   *   - `"info"` — normal-behavior breadcrumb (e.g. the project
+   *     layer skipped because the project is untrusted). Never
+   *     escalates strict mode; excluded from the aggregate throw
+   *     body by construction (the aggregator filters error/warning
+   *     only). Surfaces via `console.info` (runtime) or stderr (CLI).
    *   - `"warning"` — informational; safe to ignore in legacy
-   *     fail-soft mode.
+   *     fail-soft mode. Escalates to a thrown error under strict
+   *     mode (`failOnWarnings !== false`, the default) UNLESS the
+   *     diagnostic sets {@link SteeringDiagnostic.escalates} to
+   *     `false`.
    *   - `"error"` — pi-steering cannot operate safely with this
    *     issue present (e.g. tracker name collision); always escalates
    *     to a thrown error regardless of the user's strict-mode
    *     preference.
    */
-  type: "warning" | "error";
+  type: "info" | "warning" | "error";
 
   /** Discriminator for programmatic dispatch and test assertions. */
   kind: SteeringDiagnosticKind;
@@ -2128,7 +2963,36 @@ export interface SteeringDiagnostic {
   message: string;
 
   /**
+   * `false` = render this warning, but never promote it to the
+   * strict-mode throw. Default `true` (absent) keeps the historical
+   * "any warning kills the runtime" contract.
+   *
+   * Only warning-class diagnostics honour it — an error-class
+   * diagnostic always escalates, because the engine cannot operate
+   * safely with one present.
+   *
+   * Who sets it: the loader's cross-layer shadowing kinds
+   * (`plugin-name-collision`, `rule-shadowed`,
+   * `observer-shadowed`). A name declared by BOTH the project layer
+   * and the global layer is the documented customization path — the
+   * inner copy wins and the outer one is dropped — so it must cost
+   * a line of output at most, never the whole engine. Before this
+   * field existed, one duplicated plugin name (the project layer and
+   * the user's global layer importing the same plugin file, say)
+   * threw the aggregate, left the bridge with no runtime, and every
+   * tool call in the session ran unguarded.
+   *
+   * Consumers: `buildSessionRuntime` (the throw/warn policy), and
+   * embedders that mirror it — `loadHarness` documents the same
+   * predicate for tests predicting production.
+   */
+  escalates?: boolean;
+
+  /**
    * Source path, when applicable. Per kind:
+   *   - `layer-project-untrusted`: the skipped project layer
+   *     directory `<cwd>/.pi/steering` (the renderer's `${path}:
+   *     ${message}` prefix surfaces it once).
    *   - `layer-import-failed`: the source file the loader couldn't import.
    *   - `layer-stray-file`: the stray file under `.pi/steering/`.
    *   - `layer-form-coexistence`: the directory holding both forms
@@ -2141,6 +3005,7 @@ export interface SteeringDiagnostic {
    *   - Cross-layer collisions and plugin-shipped diagnostics
    *     (`plugin-name-collision`, `tracker-name-collision`,
    *     `predicate-collision`, `observer-collision`, `rule-collision`,
+   *     `descriptor-collision`, `invalid-descriptor`,
    *     `extension-orphan`, `reserved-tracker-name`,
    *     `reserved-predicate-key`, `invalid-name`): unset by design.
    *     These diagnostics name the participants (layer paths or

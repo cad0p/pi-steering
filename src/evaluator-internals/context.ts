@@ -4,14 +4,18 @@
 /**
  * Predicate context construction for the v2 evaluator.
  *
- * Two concerns live here because they collaborate tightly:
+ * Three concerns live here because they collaborate tightly:
  *
  *   1. `createExecCache` — memoizes `exec(cmd, args, opts)` by
  *      `(cmd, args, cwd)` so every rule evaluated for ONE tool_call
  *      sees the same result for the same query, without re-running the
  *      underlying child process. A fresh cache is created per
  *      tool_call; cross-call results are never shared.
- *   2. `createFindEntries` — wraps pi's `sessionManager.getEntries()`
+ *   2. `createReadFile` — `readFile(path, opts?)`, the ONLY sanctioned
+ *      way for a predicate to read a path a tool call names. Off the
+ *      main thread, `O_NONBLOCK` + `fstat`-on-the-handle, `null` for
+ *      anything that is not a readable regular file (S4).
+ *   3. `createFindEntries` — wraps pi's `sessionManager.getEntries()`
  *      into the {@link PredicateContext.findEntries} shape, filtering
  *      to `type: "custom"` entries by `customType` and flattening to
  *      `{ data, timestamp }` (timestamps normalized from ISO strings to
@@ -27,25 +31,53 @@
  * re-export is through `../evaluator.ts`.
  */
 
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ExecOptions as PiExecOptions,
-  ExecResult as PiExecResult,
-} from "@earendil-works/pi-coding-agent";
+import { readRegularFileAsync } from "../helpers/read-regular-file.ts";
+import type { SteeringEntry } from "../host.ts";
 import type { ExecOpts, ExecResult, PredicateContext } from "../schema.ts";
 
 /**
- * Narrow host surface the evaluator needs from the pi runtime. Lets
- * tests pass a stub without building a full fake `ExtensionAPI`, and
- * keeps the evaluator decoupled from the unrelated parts of pi's API
- * (tool registration, slash commands, OAuth, …).
+ * Narrow host surface the evaluator needs — host-free: no pi import,
+ * so the same engine runs behind the CLI adapter and the durable /
+ * Roam adapters. Accepts both result spellings so existing embedders
+ * that hand in pi's `{ stdout, stderr, code }` keep working; the core
+ * spells `{ stdout, stderr, exitCode }`.
  */
+export interface EvaluatorExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+}
+
+export interface LegacyEvaluatorExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number;
+}
+
+export interface EvaluatorExecOptions {
+  cwd?: string;
+  timeout?: number;
+}
+
 export interface EvaluatorHost {
-  /** See {@link ExtensionAPI.exec}. */
-  exec: ExtensionAPI["exec"];
-  /** See {@link ExtensionAPI.appendEntry}. */
-  appendEntry: ExtensionAPI["appendEntry"];
+  exec: (
+    cmd: string,
+    args: string[],
+    opts?: EvaluatorExecOptions,
+  ) => Promise<EvaluatorExecResult | LegacyEvaluatorExecResult>;
+  appendEntry: (customType: string, data?: unknown) => void;
+}
+
+/**
+ * The context the evaluator / observer dispatcher read a call against:
+ * a working folder and a session-entry source. pi's `ExtensionContext`
+ * is structurally assignable; the core builds one from `SteeringHost`.
+ */
+export interface EvaluatorContext {
+  readonly cwd: string;
+  readonly sessionManager: {
+    getEntries(): readonly SteeringEntry[];
+  };
 }
 
 /**
@@ -67,8 +99,14 @@ function execCacheKey(
  * authors don't need to distinguish "timed out" from "exited
  * non-zero"; both surface as a non-zero exit for guardrail purposes.
  */
-function toSchemaExecResult(r: PiExecResult): ExecResult {
-  return { stdout: r.stdout, stderr: r.stderr, exitCode: r.code };
+function toSchemaExecResult(
+  r: EvaluatorExecResult | LegacyEvaluatorExecResult,
+): ExecResult {
+  return {
+    stdout: r.stdout,
+    stderr: r.stderr,
+    exitCode: "exitCode" in r ? r.exitCode : r.code,
+  };
 }
 
 /**
@@ -91,11 +129,45 @@ export function createExecCache(
     const key = execCacheKey(cmd, args, cwd);
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    const piOpts: PiExecOptions = { cwd };
-    if (opts?.timeoutMs !== undefined) piOpts.timeout = opts.timeoutMs;
-    const p = host.exec(cmd, args, piOpts).then(toSchemaExecResult);
+    const execOpts: EvaluatorExecOptions = { cwd };
+    if (opts?.timeoutMs !== undefined) execOpts.timeout = opts.timeoutMs;
+    const p = host.exec(cmd, args, execOpts).then(toSchemaExecResult);
     cache.set(key, p);
     return p;
+  };
+}
+
+/**
+ * Build the tool_call-scoped {@link PredicateContext.readFile} closure:
+ * the async, non-blocking read a predicate uses for a path a tool call
+ * names.
+ *
+ * Every failure mode collapses to `null` — missing path, directory,
+ * FIFO, socket, device (`/dev/stdin` is pi's own raw-mode terminal
+ * inside pi), unreadable, or over `opts.maxBytes`. A predicate never
+ * has to distinguish "absent" from "unsafe to read"; both mean "I have
+ * no content to judge" and the rule's `onUnknown` policy decides.
+ *
+ * Non-blocking twice over (S4, ../INVARIANTS.md): the open is
+ * `O_RDONLY|O_NONBLOCK|O_NOCTTY` (a writer-less FIFO returns at once
+ * instead of parking in `open`), the `fstat` runs on the OPENED handle
+ * (no stat/open race) and only a regular file is read — on the libuv
+ * threadpool, so a slow disk never holds pi's main thread. The thread
+ * itself can therefore never be parked forever on a path the agent
+ * chose: a FIFO is rejected before the read, not waited on.
+ *
+ * Created once per tool_call (like the exec cache) but NOT memoized:
+ * reads are cheap, already off the main thread, and a later rule in
+ * the same tool_call may legitimately re-read a file an earlier rule's
+ * `onFire` just rewrote.
+ */
+export function createReadFile(): PredicateContext["readFile"] {
+  return async (path, opts) => {
+    try {
+      return await readRegularFileAsync(path, opts);
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -103,7 +175,7 @@ export function createExecCache(
  * Key under which the engine auto-injects the current `agentLoopIndex`
  * into every entry written via `PredicateContext.appendEntry` or
  * `ObserverContext.appendEntry`. Rules using
- * `when.happened: { in: "agent_loop" }` filter session entries by
+ * `when.missing: { in: "agent_loop" }` filter session entries by
  * comparing this key against `ctx.agentLoopIndex`.
  *
  * Part of the on-disk session-JSONL format, exposed as a public
@@ -189,7 +261,7 @@ export function createAppendEntry(
     // S2/E1: drop the cached read for this customType so a later
     // `findEntries(customType)` call from the same phase re-materializes
     // the list and sees the write we just made. Without this, a rule's
-    // `onFire` that writes + a later rule's `when.happened` that reads
+    // `onFire` that writes + a later rule's `when.missing` that reads
     // see inconsistent snapshots within one tool_call.
     findEntriesCache?.delete(customType);
   };
@@ -216,7 +288,7 @@ export function createAppendEntry(
  * Cross-rule write visibility (S2/E1): when the same phase also uses
  * a paired {@link createAppendEntry} with the SAME cache map, a write
  * during rule A's `onFire` invalidates the cached read for that
- * customType so rule B's `when.happened` predicate sees the fresh
+ * customType so rule B's `when.missing` predicate sees the fresh
  * entry. Callers that want this consistency pass in a shared cache
  * via the optional `cache` parameter; callers that omit it get the
  * old per-closure snapshot behaviour (pre-S2), which is sound only
@@ -228,7 +300,7 @@ export function createAppendEntry(
  * always see the freshest state (a new closure = a new cache).
  */
 export function createFindEntries(
-  ctx: ExtensionContext,
+  ctx: EvaluatorContext,
   cache?: Map<string, Array<{ data: unknown; timestamp: number }>>,
 ): PredicateContext["findEntries"] {
   const entryCache =
@@ -242,7 +314,10 @@ export function createFindEntries(
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom") continue;
       if (entry.customType !== customType) continue;
-      const ts = Date.parse(entry.timestamp);
+      const ts =
+        typeof entry.timestamp === "number"
+          ? entry.timestamp
+          : Date.parse(entry.timestamp ?? "");
       out.push({
         data: entry.data as T,
         timestamp: Number.isNaN(ts) ? 0 : ts,
@@ -270,7 +345,7 @@ export function createFindEntries(
  *      `appendEntry` invalidates that type's cached list, so the next
  *      read re-scans the session JSONL and observes the write. Without
  *      this, a rule's `onFire` appending X followed by a later rule's
- *      `when.happened: { event: X }` would read a stale pre-write
+ *      `when.missing: { event: X }` would read a stale pre-write
  *      snapshot.
  *
  * Consumers who don't need write-through-reads (tests, one-shot

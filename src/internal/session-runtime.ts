@@ -20,23 +20,33 @@
  * reserved-name / invalid-name diagnostics) are aggregated here.
  * Any error-class diagnostic always escalates to a thrown error;
  * warning-class diagnostics escalate when `failOnWarnings !== false`
- * on the merged config (default: true). Otherwise warnings are
+ * on the merged config (default: true) — UNLESS they carry
+ * `escalates: false`, which the loader sets on the cross-layer
+ * shadowing kinds (`plugin-name-collision`, `rule-shadowed`,
+ * `observer-shadowed`): those describe a name the inner layer already
+ * won, so they are printed and never thrown. Otherwise warnings are
  * emitted to `console.warn` for legacy fail-soft semantics.
  *
- * The bridge calls `buildSessionRuntime` once at extension factory
- * time. A thrown factory propagates through pi's extension loader
- * into pi's `[Extension issues]` diagnostic block (which survives
- * `/reload`); the bridge does not catch.
+ * The bridge defers the build to the first `session_start` on each
+ * extension instance, anchored on the session's `ctx.cwd`. A
+ * strict-mode aggregate throw (the "<n> config issue(s):" header) is
+ * caught by the bridge and surfaced as a `console.error` line plus an
+ * in-chat `ui.notify` carrying the FULL aggregated body; the session
+ * runs unsteered (fail-closed). Any other error is rethrown and stays
+ * loud via pi's `Extension "..." error:` rendering.
  */
 
-import { DEFAULT_PLUGINS, DEFAULT_RULES } from "../defaults.ts";
 import {
   buildEvaluator,
   EVALUATOR_BUILTIN_TRACKERS,
   type EvaluatorHost,
   type EvaluatorRuntime,
 } from "../evaluator.ts";
-import { buildConfig, loadConfigs, mergeBool } from "../loader.ts";
+import {
+  buildConfig,
+  type LoadConfigsOptions,
+  loadConfigs,
+} from "../loader.ts";
 import {
   buildObserverDispatcher,
   type ObserverDispatcher,
@@ -48,7 +58,6 @@ import {
 } from "../plugin-merger.ts";
 import type {
   Exemption,
-  Plugin,
   SteeringConfig,
   SteeringDiagnostic,
 } from "../schema.ts";
@@ -56,14 +65,30 @@ import { finalizePluginState } from "./finalize-plugin-state.ts";
 
 /**
  * Detect exemptions whose target rule name doesn't exist in the final
- * merged rule universe and emit a warning-class `exemption-orphan`
- * diagnostic for each — the carve-out can never match anything.
+ * merged rule universe and emit an `exemption-orphan` diagnostic for
+ * each — the carve-out can never match anything.
+ *
+ * Two-tier severity contract (the ONLY severity split in orphan
+ * detection):
+ *
+ *   - Plugin-shipped exemptions (`merged.plugins[].exemptions`, source
+ *     `plugin "Y"`) are ERROR-class. A plugin explicitly shipping a
+ *     carve-out that targets a rule missing from the merged universe
+ *     is a broken plugin/config contract (e.g. the napkin plugin
+ *     documents "gitPlugin MUST be listed alongside") — it must fail
+ *     every surface: the runtime always throws (regardless of
+ *     `failOnWarnings`), the CLI exits 1, `loadHarness` short-circuits
+ *     to a no-op harness.
+ *   - Config-written exemptions (`merged.exemptions`, source
+ *     `config`) stay WARNING-class. User typos are already caught at
+ *     compile time by `AllRuleNames` inside `defineConfig`; `satisfies`
+ *     / JSON / JS authors keep the documented fail-soft path (strict
+ *     mode throws, else `console.warn`).
  *
  * Universe formula (single source of truth for runtime, CLI, and
  * `loadHarness` — all three funnel through `runMergerPipeline`):
  *
- *   `merged.rules` ∪ rule names across `merged.plugins` ∪
- *   (disableDefaults ? ∅ : DEFAULT_RULES ∪ DEFAULT_PLUGINS rule names)
+ *   `merged.rules` ∪ rule names across `merged.plugins`
  *
  * `merged.plugins` intentionally includes DISABLED plugins (loader's
  * `mergePlugins` keeps them; `resolvePlugins` filters them from
@@ -71,37 +96,25 @@ import { finalizePluginState } from "./finalize-plugin-state.ts";
  * in the universe, so an exemption targeting it is inert, silent, and
  * NOT orphaned (by-design disable, consistent with the disabled-rule
  * `console.info` breadcrumb). `resolved.rules` is redundant under
- * this formula. Defaults are included unless `disableDefaults` is
- * true — computed via `mergeBool(layers, "disableDefaults")`, NOT
- * `defaults === undefined`, because the CLI passes `undefined`
- * defaults while `disableDefaults` is false.
+ * this formula. There are no engine-injected default rules (issue
+ * #72): the universe is exactly what the config declares.
  */
-function detectExemptionOrphans(
-  merged: SteeringConfig,
-  layers: readonly SteeringConfig[],
-): SteeringDiagnostic[] {
+function detectExemptionOrphans(merged: SteeringConfig): SteeringDiagnostic[] {
   const universe = new Set<string>();
   for (const rule of merged.rules ?? []) universe.add(rule.name);
   for (const plugin of merged.plugins ?? []) {
     for (const rule of plugin.rules ?? []) universe.add(rule.name);
   }
-  const disableDefaults = mergeBool(layers, "disableDefaults") === true;
-  if (!disableDefaults) {
-    for (const rule of DEFAULT_RULES) universe.add(rule.name);
-    // `DEFAULT_PLUGINS` is `[] as const` today — the cast is required
-    // because iterating a literal empty tuple types the element as
-    // `never`. Count-locked (see defaults.test.ts); the loop is the
-    // latent-parity guard for a future default plugin shipping rules.
-    for (const plugin of DEFAULT_PLUGINS as readonly Plugin[]) {
-      for (const rule of plugin.rules ?? []) universe.add(rule.name);
-    }
-  }
 
   const diagnostics: SteeringDiagnostic[] = [];
-  const check = (exemption: Exemption, source: string): void => {
+  const check = (
+    exemption: Exemption,
+    source: string,
+    type: "error" | "warning",
+  ): void => {
     if (universe.has(exemption.rule)) return;
     diagnostics.push({
-      type: "warning",
+      type,
       kind: "exemption-orphan",
       message:
         `exemption for rule "${exemption.rule}" (${source}) targets a rule ` +
@@ -109,13 +122,15 @@ function detectExemptionOrphans(
         "Check the rule name for typos, or install the plugin that ships it.",
     });
   };
+  // Plugin bucket → error-class (broken plugin/config contract);
+  // config bucket → warning-class (fail-soft, see JSDoc above).
   for (const plugin of merged.plugins ?? []) {
     for (const exemption of plugin.exemptions ?? []) {
-      check(exemption, `plugin "${plugin.name}"`);
+      check(exemption, `plugin "${plugin.name}"`, "error");
     }
   }
   for (const exemption of merged.exemptions ?? []) {
-    check(exemption, "config");
+    check(exemption, "config", "warning");
   }
   return diagnostics;
 }
@@ -128,23 +143,21 @@ function detectExemptionOrphans(
  * `validateUserConfigNames` runs unconditionally so user-config name
  * issues surface alongside merge errors; `detectExemptionOrphans`
  * runs on the merged config so runtime / CLI / loadHarness see the
- * same rule universe (defaults divergence handled explicitly).
+ * same rule universe (defaults divergence handled explicitly). Its
+ * severity split — plugin-shipped orphans error-class, config-written
+ * orphans warning-class — applies identically on every surface.
  */
 export function runMergerPipeline(
   layers: readonly SteeringConfig[],
-  defaults: SteeringConfig | undefined,
   builtinTrackers: readonly string[],
 ): {
   merged: SteeringConfig;
   resolved: ResolvedPluginState | null;
   diagnostics: SteeringDiagnostic[];
 } {
-  const { config: merged, diagnostics: mergeDiagnostics } = buildConfig(
-    layers,
-    defaults,
-  );
+  const { config: merged, diagnostics: mergeDiagnostics } = buildConfig(layers);
   const userConfigNameDiagnostics = validateUserConfigNames(layers);
-  const exemptionOrphanDiagnostics = detectExemptionOrphans(merged, layers);
+  const exemptionOrphanDiagnostics = detectExemptionOrphans(merged);
   if (mergeDiagnostics.some((d) => d.type === "error")) {
     return {
       merged,
@@ -206,16 +219,38 @@ export function formatSingleLineDiagnostic(d: SteeringDiagnostic): string {
 
 /**
  * Build the per-session evaluator + observer dispatcher from the walk-
- * up config rooted at `cwd`. Honors `disableDefaults` via inner-wins
- * peek before injecting `DEFAULT_*`. Throws on any error-class
- * diagnostic and on warning-class diagnostics when
- * `failOnWarnings !== false`; otherwise emits surviving warnings via
- * `console.warn`. See {@link runMergerPipeline} for the merge contract
- * and `finalizePluginState` for observer-drop.
+ * up config rooted at `cwd`. Throws on any error-class diagnostic and
+ * on warning-class diagnostics when `failOnWarnings !== false`;
+ * otherwise emits surviving warnings via `console.warn`. See {@link
+ * runMergerPipeline} for the merge contract and `finalizePluginState`
+ * for observer-drop.
+ *
+ * `opts` is forwarded to {@link loadConfigs} — `projectLayerTrusted:
+ * false` gates the project layer behind pi's resolved project-trust
+ * decision (see {@link LoadConfigsOptions}). Info-class diagnostics
+ * (e.g. the `layer-project-untrusted` skip breadcrumb) are emitted
+ * via `console.info` BEFORE the throw/warn policy runs and are
+ * excluded from the aggregate throw body by construction
+ * (`formatAggregatedDiagnostics` filters error/warning only) — an
+ * untrusted project keeps global-layer steering in every strict-mode
+ * setting.
  */
+/** Where info/warning diagnostics go when a build fails soft or breadcrumbs. */
+export interface RuntimeLogger {
+  info(message: string): void;
+  warning(message: string): void;
+}
+
+const CONSOLE_LOGGER: RuntimeLogger = {
+  info: (message) => console.info(message),
+  warning: (message) => console.warn(message),
+};
+
 export async function buildSessionRuntime(
   cwd: string,
   host: EvaluatorHost,
+  opts?: LoadConfigsOptions,
+  logger: RuntimeLogger = CONSOLE_LOGGER,
 ): Promise<{
   evaluator: EvaluatorRuntime;
   dispatcher: ObserverDispatcher;
@@ -223,19 +258,24 @@ export async function buildSessionRuntime(
   const aggregated: SteeringDiagnostic[] = [];
 
   const { layers: rawLayers, diagnostics: loaderDiagnostics } =
-    await loadConfigs(cwd);
+    await loadConfigs(cwd, opts);
   aggregated.push(...loaderDiagnostics);
 
-  const disableDefaults = mergeBool(rawLayers, "disableDefaults") === true;
-  const defaults: SteeringConfig | undefined = disableDefaults
-    ? undefined
-    : { rules: DEFAULT_RULES, plugins: DEFAULT_PLUGINS };
+  // Info-class breadcrumbs (e.g. `layer-project-untrusted` under the
+  // trust gate) surface on `console.info` here, BEFORE the throw/warn
+  // policy below — they describe normal behavior, never escalate, and
+  // must be visible even when the session build later throws on
+  // warning/error diagnostics. Mirrors the disabled-rules / dropped-
+  // observer `console.info` breadcrumb pattern.
+  for (const d of aggregated) {
+    if (d.type === "info") logger.info(formatSingleLineDiagnostic(d));
+  }
 
   const {
     merged,
     resolved,
     diagnostics: mergeAndResolveDiagnostics,
-  } = runMergerPipeline(rawLayers, defaults, EVALUATOR_BUILTIN_TRACKERS);
+  } = runMergerPipeline(rawLayers, EVALUATOR_BUILTIN_TRACKERS);
   aggregated.push(...mergeAndResolveDiagnostics);
 
   const failOnWarnings = merged.failOnWarnings;
@@ -243,12 +283,27 @@ export async function buildSessionRuntime(
 
   const hasError = aggregated.some((d) => d.type === "error");
   const hasWarning = aggregated.some((d) => d.type === "warning");
-  if (hasError || (treatWarningsAsErrors && hasWarning)) {
+  // `escalates: false` = the merger already resolved this one (the
+  // inner layer's copy is the one that runs). Strict mode leaves it out
+  // of the throw decision but still prints it in the warning loop
+  // below, so a name declared by both layers costs a line of output,
+  // never the session's rails. Error-class diagnostics ignore the flag
+  // by contract: the engine cannot operate safely with one present.
+  const hasEscalatingWarning = aggregated.some(
+    (d) => d.type === "warning" && d.escalates !== false,
+  );
+  if (hasError || (treatWarningsAsErrors && hasEscalatingWarning)) {
     throw new Error(formatAggregatedDiagnostics(aggregated));
   }
   if (hasWarning) {
+    // Fail-soft single-line route — filtered to warning-class only
+    // (F1): info-class diagnostics were already breadcrumbed via
+    // `console.info` above and must never re-emit through the
+    // `console.warn` loop. Behavior-preserving today (no info
+    // producers existed before the trust gate); pins the single-route
+    // contract.
     for (const d of aggregated) {
-      console.warn(formatSingleLineDiagnostic(d));
+      if (d.type === "warning") logger.warning(formatSingleLineDiagnostic(d));
     }
   }
 

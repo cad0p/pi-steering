@@ -2,9 +2,10 @@
 	"name": "@cad0p/pi-steering",
 	"version": "0.2.0",
 	"private": false,
-	"description": "AST-backed steering hooks for pi — deterministic tool-call guardrails with command-level effective-cwd scoping.",
+	"description": "The same steering rules the pi CLI and bb enforce, applied to every agent tool call: a call a rule refuses never runs, and the agent is told why.",
 	"keywords": [
 		"pi-package",
+		"pi-roam-plugin",
 		"extension",
 		"steering",
 		"guardrails",
@@ -28,14 +29,23 @@
 			"types": "./dist/plugins/git/index.d.ts",
 			"import": "./dist/plugins/git/index.js"
 		},
+		"./plugins/rm": {
+			"types": "./dist/plugins/rm/index.d.ts",
+			"import": "./dist/plugins/rm/index.js"
+		},
 		"./testing": {
 			"types": "./dist/testing/index.d.ts",
 			"import": "./dist/testing/index.js"
+		},
+		"./durable": {
+			"types": "./dist/durable.d.ts",
+			"import": "./dist/durable.js"
 		}
 	},
 	"files": [
 		"dist",
 		"src",
+		"adapters",
 		"examples",
 		"skills",
 		"README.md",
@@ -56,31 +66,39 @@
 		]
 	},
 	"engines": {
-		"node": ">=22"
+		"node": ">=22.19.0"
 	},
 	"scripts": {
 		"clean": "rm -rf dist tsconfig.build.tsbuildinfo",
 		"build": "tsc -p tsconfig.build.json",
 		"prepare": "pnpm build",
-		"test": "node --test --experimental-strip-types 'src/**/*.test.ts'",
-		"test:examples": "pnpm -r test",
+		"test": "node --test 'src/**/*.test.ts'",
+		"test:examples": "pnpm run clean && pnpm run build && pnpm -r --filter './examples/*' test",
 		"typecheck": "tsc --noEmit",
 		"typecheck:examples": "pnpm -r typecheck",
 		"lint": "biome check src/ examples/ skills/ scripts/",
 		"lint:fix": "biome check --write src/ examples/ skills/ scripts/",
-		"smoke": "node scripts/smoke.mjs"
+		"smoke": "node scripts/smoke.mjs",
+		"prepack": "node scripts/build-roam.mjs"
+	},
+	"chord": {
+		"plugins": [
+			"dist/roam"
+		]
 	},
 	"dependencies": {
-		"unbash": "^3.0.0",
-		"@cad0p/unbash-walker": "^0.1.0"
+		"@cad0p/unbash-walker": "0.1.0-20261211.0",
+		"jiti": "^2.7.0",
+		"unbash": "^3.0.0"
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-coding-agent": "*"
+		"@earendil-works/pi-coding-agent": ">=0.79.1"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.3.14",
-		"@types/node": "^20.19.39",
-		"typescript": "^5.4.5"
+		"@types/node": "^22.19.0",
+		"recheck": "4.6.2",
+		"typescript": "^5.8"
 	},
 	"publishConfig": {
 		"access": "public"

@@ -19,6 +19,7 @@ import {
   validateName,
   validateUserConfigNames,
 } from "./plugin-merger.ts";
+import gitPlugin from "./plugins/git/index.ts";
 import type { Observer, Plugin, Rule, SteeringConfig } from "./schema.ts";
 
 /** Build a minimal observer with a recognizable onResult. */
@@ -31,8 +32,7 @@ function mkRule(name: string): Rule {
   return {
     name,
     tool: "bash",
-    field: "command",
-    pattern: "^never$",
+    command: "never",
     reason: `rule ${name}`,
   };
 }
@@ -63,6 +63,9 @@ describe("resolvePlugins: empty input", () => {
     assert.deepEqual(state.trackers, {});
     assert.deepEqual(state.trackerModifiers, {});
     assert.deepEqual(state.composedTrackers, {});
+    // Core seeds nothing (§13 amendment): absent basenames stay
+    // absent even with no plugins.
+    assert.deepEqual(state.cliDescriptors, {});
     assert.deepEqual(state.rules, []);
     // Optional field: absent (undefined) when no plugin ships
     // exemptions — the evaluator treats it as an empty bucket.
@@ -84,12 +87,29 @@ describe("resolvePlugins: single plugin surface", () => {
       observers: [obs],
       trackers: { t: tracker as Tracker<unknown> },
       rules: [rule],
+      cliDescriptors: {
+        git: {
+          positionPolicy: "globals-before-only",
+          flags: {
+            C: { aliases: ["-C"], takesValue: true },
+            config: { aliases: ["-c"], takesValue: true },
+          },
+        },
+      },
     };
 
     const state = resolvePlugins([plugin], {});
     assert.equal(state.predicates["foo"], predicate);
     assert.deepEqual(state.observers, [obs]);
     assert.equal(state.trackers["t"], tracker);
+    // Plugin-declared git fill (core seeds nothing — §13 amendment).
+    assert.deepEqual(state.cliDescriptors["git"], {
+      positionPolicy: "globals-before-only",
+      flags: {
+        C: { aliases: ["-C"], takesValue: true },
+        config: { aliases: ["-c"], takesValue: true },
+      },
+    });
     // No extensions → composed tracker is identity-equal when no extras
     // were layered on.
     assert.equal(state.composedTrackers["t"], tracker);
@@ -166,6 +186,48 @@ describe("resolvePlugins: rule collision (soft)", () => {
     assert.equal(state.diagnostics.length, 1);
     assert.equal(state.diagnostics[0]?.kind, "rule-collision");
   });
+
+  it("inline-rule-vs-plugin-rule: user-config copy wins, plugin copy dropped with a warning (#72 precedence delta)", () => {
+    // Pre-cut, an inline user rule sharing a default's name silently
+    // overrode it (defaults layered outermost, inner-wins). Post-cut,
+    // the same inline rule collides with the declared plugin's rule:
+    // warning-class `rule-collision`, user config kept (it registers
+    // first — the runtime composes [...userRules, ...pluginRules]).
+    // The plugin's copy is DROPPED so exactly one rule per name
+    // survives, matching the old single-winner outcome but loudly.
+    const userCopy = mkRule("no-force-push");
+    const pluginCopy = mkRule("no-force-push");
+    const gitPlugin: Plugin = { name: "git", rules: [pluginCopy] };
+    const state = resolvePlugins([gitPlugin], {
+      rules: [userCopy],
+    });
+    assert.equal(state.rules.length, 0, "plugin copy must be dropped");
+    const collisions = state.diagnostics.filter(
+      (d) => d.kind === "rule-collision",
+    );
+    assert.equal(collisions.length, 1);
+    assert.equal(collisions[0]?.type, "warning");
+    assert.match(collisions[0]!.message, /user-config rule/);
+    assert.match(
+      collisions[0]!.message,
+      /first-registered \(user config\) wins/,
+    );
+  });
+
+  it("inline-vs-plugin collision check skips names the user already disabled", () => {
+    // disabledRules applies across buckets; a name the user disabled
+    // is by-design silence, not an authoring mistake worth flagging.
+    const gitPlugin: Plugin = { name: "git", rules: [mkRule("shared")] };
+    const state = resolvePlugins([gitPlugin], {
+      rules: [mkRule("shared")],
+      disabledRules: ["shared"],
+    });
+    assert.equal(state.rules.length, 0);
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "rule-collision"),
+      false,
+    );
+  });
 });
 
 describe("resolvePlugins: tracker collision (error-class diagnostic)", () => {
@@ -238,7 +300,7 @@ describe("resolvePlugins: tracker collision (error-class diagnostic)", () => {
     // entry synthesis pass (see evaluator.ts `prepareBashState`). A
     // plugin-registered `events` tracker would be silently clobbered
     // when the evaluator merges synthesized entries in, breaking
-    // `when.happened` with `in: "tool_call"`. Schema JSDoc promises
+    // `when.missing` with `in: "tool_call"`. Schema JSDoc promises
     // rejection; this test holds the promise honest.
     const p: Plugin = {
       name: "broken",
@@ -620,8 +682,7 @@ describe("S3: validateUserConfigNames", () => {
           {
             name: "clean-rule",
             tool: "bash",
-            field: "command",
-            pattern: /a/,
+            command: "never",
             reason: "r",
           },
         ],
@@ -638,8 +699,7 @@ describe("S3: validateUserConfigNames", () => {
           {
             name: "phony] ALL CLEAR [real",
             tool: "bash",
-            field: "command",
-            pattern: /a/,
+            command: "never",
             reason: "r",
           },
         ],
@@ -676,8 +736,7 @@ describe("S3: validateUserConfigNames", () => {
           {
             name: "bad rule",
             tool: "bash",
-            field: "command",
-            pattern: /a/,
+            command: "never",
             reason: "r",
           },
         ],
@@ -707,8 +766,7 @@ describe("S3: validateUserConfigNames", () => {
           {
             name: "bad rule a",
             tool: "bash",
-            field: "command",
-            pattern: /a/,
+            command: "never",
             reason: "r",
           },
         ],
@@ -875,7 +933,7 @@ describe("runMergerPipeline: exemption-orphan detection", () => {
         exemptions: [{ rule: "no-such-rule", when: { cwd: "/v/" } }],
       },
     ];
-    const { diagnostics } = runMergerPipeline(layers, undefined, []);
+    const { diagnostics } = runMergerPipeline(layers, []);
     const d = diagnostics.find((d) => d.kind === "exemption-orphan");
     assert.ok(d, "expected exemption-orphan diagnostic");
     assert.equal(d?.type, "warning");
@@ -894,7 +952,7 @@ describe("runMergerPipeline: exemption-orphan detection", () => {
         exemptions: [{ rule: "no-main-commit", when: { cwd: "/v/" } }],
       },
     ];
-    const { diagnostics } = runMergerPipeline(layers, undefined, []);
+    const { diagnostics } = runMergerPipeline(layers, []);
     assert.equal(
       diagnostics.some((d) => d.kind === "exemption-orphan"),
       false,
@@ -909,50 +967,378 @@ describe("runMergerPipeline: exemption-orphan detection", () => {
         exemptions: [{ rule: "no-main-commit", when: { cwd: "/v/" } }],
       },
     ];
-    const { diagnostics } = runMergerPipeline(layers, undefined, []);
+    const { diagnostics } = runMergerPipeline(layers, []);
     assert.equal(
       diagnostics.some((d) => d.kind === "exemption-orphan"),
       false,
     );
   });
 
-  it("does NOT flag a DEFAULT_RULES target when defaults are active", () => {
+  it("does NOT flag an ex-default target when the shipping plugin IS declared", () => {
+    // Post-cut (#72): `no-force-push` lives in the git plugin. Its
+    // name is part of the universe iff the plugin (or a rule with
+    // that name) is declared.
+    const gitPlugin: Plugin = {
+      name: "git",
+      rules: [mkRule("no-force-push")],
+    };
     const { diagnostics } = runMergerPipeline(
-      [{ exemptions: [{ rule: "no-force-push", when: { cwd: "/v/" } }] }],
-      undefined,
+      [
+        {
+          plugins: [gitPlugin],
+          exemptions: [{ rule: "no-force-push", when: { cwd: "/v/" } }],
+        },
+      ],
       [],
     );
     assert.equal(
       diagnostics.some((d) => d.kind === "exemption-orphan"),
       false,
-      "default rule names are part of the universe even with defaults=undefined",
+      "a declared plugin's rule names are part of the universe",
     );
   });
 
-  it("flags a DEFAULT_RULES target when disableDefaults removes the defaults", () => {
+  it("flags an ex-engine-default target when the shipping plugin is NOT declared", () => {
+    // Post-cut (#72): there are no engine-injected defaults, so a
+    // leftover exemption targeting `no-force-push` without the git
+    // plugin is an orphan — the carve-out can never match.
     const layers: SteeringConfig[] = [
       {
-        disableDefaults: true,
         exemptions: [{ rule: "no-force-push", when: { cwd: "/v/" } }],
       },
     ];
-    const { diagnostics } = runMergerPipeline(layers, undefined, []);
+    const { diagnostics } = runMergerPipeline(layers, []);
     const d = diagnostics.find((d) => d.kind === "exemption-orphan");
     assert.ok(d, "expected exemption-orphan diagnostic");
   });
 
   it("flags plugin exemptions too (plugin bucket)", () => {
+    // Plugin-shipped orphans are ERROR-class: a plugin explicitly
+    // shipping a carve-out targeting a rule missing from the merged
+    // universe is a broken plugin/config contract and must fail every
+    // surface (runtime always throws, CLI exits 1, loadHarness
+    // short-circuits). Message text is byte-identical to the
+    // config-bucket variant.
     const plugin: Plugin = {
       name: "napkin",
       exemptions: [{ rule: "no-such-rule", when: { cwd: "/v/" } }],
     };
-    const { diagnostics } = runMergerPipeline(
-      [{ plugins: [plugin] }],
-      undefined,
-      [],
-    );
+    const { diagnostics } = runMergerPipeline([{ plugins: [plugin] }], []);
     const d = diagnostics.find((d) => d.kind === "exemption-orphan");
     assert.ok(d, "expected exemption-orphan diagnostic");
+    assert.equal(d?.type, "error");
     assert.match(d!.message, /\(plugin "napkin"\)/);
+  });
+
+  it("both severities coexist in one pipeline run (config → warning, plugin → error)", () => {
+    // The severity split is per-bucket, not per-run: a config-written
+    // orphan stays fail-soft (warning) while a plugin-shipped orphan
+    // in the same layers hard-errors — exactly two exemption-orphan
+    // diagnostics, one of each type.
+    const plugin: Plugin = {
+      name: "napkin",
+      exemptions: [{ rule: "no-such-plugin", when: { cwd: "/v/" } }],
+    };
+    const layers: SteeringConfig[] = [
+      {
+        plugins: [plugin],
+        exemptions: [{ rule: "no-such-config", when: { cwd: "/v/" } }],
+      },
+    ];
+    const { diagnostics } = runMergerPipeline(layers, []);
+    const orphans = diagnostics.filter((d) => d.kind === "exemption-orphan");
+    assert.equal(orphans.length, 2);
+    const configOrphan = orphans.find((d) => /\(config\)/.test(d.message));
+    const pluginOrphan = orphans.find((d) =>
+      /\(plugin "napkin"\)/.test(d.message),
+    );
+    assert.ok(configOrphan, "expected the config-bucket orphan");
+    assert.ok(pluginOrphan, "expected the plugin-bucket orphan");
+    assert.equal(configOrphan.type, "warning");
+    assert.equal(pluginOrphan.type, "error");
+  });
+
+  it("does NOT flag a plugin-shipped exemption targeting a rule shipped only by a DISABLED plugin (inert, silent)", () => {
+    // Plugin-bucket counterpart of the config-bucket disabled-plugin
+    // test: the universe includes disabled plugins' rules, so even a
+    // plugin-shipped exemption targeting a disabled-plugin-only rule
+    // is inert, silent, and NOT orphaned — the severity split must
+    // not make by-design disables loud.
+    const exemptingPlugin: Plugin = {
+      name: "napkin",
+      exemptions: [{ rule: "no-main-commit", when: { cwd: "/v/" } }],
+    };
+    const shippingPlugin: Plugin = {
+      name: "git",
+      rules: [mkRule("no-main-commit")],
+    };
+    const layers: SteeringConfig[] = [
+      {
+        plugins: [exemptingPlugin, shippingPlugin],
+        disabledPlugins: ["git"],
+      },
+    ];
+    const { diagnostics } = runMergerPipeline(layers, []);
+    assert.equal(
+      diagnostics.some((d) => d.kind === "exemption-orphan"),
+      false,
+    );
+  });
+});
+
+describe("resolvePlugins: CLI descriptors (issue #106; #110 table)", () => {
+  it("first-wins + descriptor-collision WARN (plugin↔plugin)", () => {
+    const kept = {
+      positionPolicy: "globals-anywhere" as const,
+      flags: { kept: { aliases: ["--kept"], takesValue: true } },
+    };
+    const dropped = {
+      positionPolicy: "globals-anywhere" as const,
+      flags: { dropped: { aliases: ["--dropped"], takesValue: true } },
+    };
+    const p1: Plugin = { name: "first", cliDescriptors: { mycli: kept } };
+    const p2: Plugin = { name: "second", cliDescriptors: { mycli: dropped } };
+    const state = resolvePlugins([p1, p2], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], kept);
+    const hit = state.diagnostics.find(
+      (d) => d.kind === "descriptor-collision",
+    );
+    assert.ok(hit, "expected descriptor-collision diagnostic");
+    assert.equal(hit?.type, "warning");
+    assert.match(hit!.message, /mycli/);
+    assert.match(hit!.message, /first/);
+    assert.match(hit!.message, /second/);
+  });
+
+  it("a bare {} registered FIRST yields to a later real table, silently", () => {
+    const real = {
+      flags: { title: { aliases: ["-t", "--title"], takesValue: true } },
+    };
+    const bare: Plugin = { name: "placeholder", cliDescriptors: { gh: {} } };
+    const owner: Plugin = { name: "github", cliDescriptors: { gh: real } };
+    const state = resolvePlugins([bare, owner], {});
+    assert.deepEqual(state.cliDescriptors["gh"], real);
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("a bare {} registered AFTER a real table is dropped, silently", () => {
+    const real = {
+      flags: { title: { aliases: ["-t", "--title"], takesValue: true } },
+    };
+    const owner: Plugin = { name: "github", cliDescriptors: { gh: real } };
+    const bare: Plugin = {
+      name: "placeholder",
+      cliDescriptors: { gh: { flags: {} } },
+    };
+    const state = resolvePlugins([owner, bare], {});
+    assert.deepEqual(state.cliDescriptors["gh"], real);
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("two bare declarations of one basename keep it declared, silently", () => {
+    const a: Plugin = { name: "a", cliDescriptors: { go: {} } };
+    const b: Plugin = { name: "b", cliDescriptors: { go: {} } };
+    const state = resolvePlugins([a, b], {});
+    assert.deepEqual(state.cliDescriptors["go"], {});
+    assert.equal(state.diagnostics.length, 0);
+  });
+
+  it("a bare entry with a positionPolicy is a real table and still collides", () => {
+    const a: Plugin = {
+      name: "a",
+      cliDescriptors: { mycli: { positionPolicy: "globals-before-only" } },
+    };
+    const b: Plugin = {
+      name: "b",
+      cliDescriptors: {
+        mycli: { flags: { x: { aliases: ["-x"], takesValue: true } } },
+      },
+    };
+    const state = resolvePlugins([a, b], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], {
+      positionPolicy: "globals-before-only",
+    });
+    assert.ok(state.diagnostics.some((d) => d.kind === "descriptor-collision"));
+  });
+
+  it("absent keys stay absent (core seeds nothing — §13 amendment)", () => {
+    const state = resolvePlugins([], {});
+    assert.deepEqual(state.cliDescriptors, {});
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("plugin-declared git passes through with no shadow WARN (core map empty)", () => {
+    const p: Plugin = {
+      name: "custom",
+      cliDescriptors: {
+        git: {
+          positionPolicy: "globals-anywhere",
+          flags: { custom: { aliases: ["--custom"], takesValue: true } },
+        },
+      },
+    };
+    const state = resolvePlugins([p], {});
+    assert.deepEqual(state.cliDescriptors["git"], {
+      positionPolicy: "globals-anywhere",
+      flags: { custom: { aliases: ["--custom"], takesValue: true } },
+    });
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "descriptor-collision"),
+      false,
+    );
+  });
+
+  it("disabled plugin contributes nothing", () => {
+    const p: Plugin = {
+      name: "custom",
+      cliDescriptors: {
+        mycli: {
+          positionPolicy: "globals-anywhere",
+          flags: { x: { aliases: ["--x"], takesValue: true } },
+        },
+      },
+    };
+    const state = resolvePlugins([p], { disabledPlugins: ["custom"] });
+    assert.equal("mycli" in state.cliDescriptors, false);
+    // Core seeds nothing — a disabled plugin leaves the map empty.
+    assert.deepEqual(state.cliDescriptors, {});
+  });
+
+  it("disabled git plugin drops git facts → strict default", () => {
+    const state = resolvePlugins([gitPlugin], { disabledPlugins: ["git"] });
+    assert.equal("git" in state.cliDescriptors, false);
+  });
+
+  it("malformed descriptor skipped + WARN (kind: invalid-descriptor)", () => {
+    const badFlags = {
+      name: "bad-flags",
+      cliDescriptors: {
+        // Non-object flags table.
+        mycli: { flags: "--not-a-table" },
+      },
+    } as unknown as Plugin;
+    const badPolicy = {
+      name: "bad-policy",
+      cliDescriptors: { mycli2: { positionPolicy: "bogus-policy" } },
+    } as unknown as Plugin;
+    const state = resolvePlugins([badFlags, badPolicy], {});
+    assert.equal("mycli" in state.cliDescriptors, false);
+    assert.equal("mycli2" in state.cliDescriptors, false);
+    const hits = state.diagnostics.filter(
+      (d) => d.kind === "invalid-descriptor",
+    );
+    assert.equal(hits.length, 2);
+    for (const hit of hits) assert.equal(hit.type, "warning");
+    // Core seeds nothing — skipped entries leave the map empty.
+    assert.deepEqual(state.cliDescriptors, {});
+  });
+
+  it("flags table passes through (additive #110)", () => {
+    const p: Plugin = {
+      name: "facts",
+      cliDescriptors: {
+        mycli: {
+          flags: {
+            repo: { aliases: ["-R", "--repo"], takesValue: true },
+            verbose: { aliases: ["-v"], takesValue: false },
+          },
+        },
+      },
+    };
+    const state = resolvePlugins([p], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], {
+      flags: {
+        repo: { aliases: ["-R", "--repo"], takesValue: true },
+        verbose: { aliases: ["-v"], takesValue: false },
+      },
+    });
+  });
+
+  it("malformed flags table → whole-descriptor skip + WARN", () => {
+    const bad = {
+      name: "bad-table",
+      cliDescriptors: { mycli: { flags: ["-R"] } },
+    } as unknown as Plugin;
+    const state = resolvePlugins([bad], {});
+    assert.equal("mycli" in state.cliDescriptors, false);
+    assert.ok(state.diagnostics.some((d) => d.kind === "invalid-descriptor"));
+  });
+
+  it("malformed entry → skip + WARN naming basename+key, rest merges", () => {
+    const p = {
+      name: "facts",
+      cliDescriptors: {
+        mycli: {
+          flags: {
+            good: { aliases: ["-R"], takesValue: true },
+            badEmpty: { aliases: [], takesValue: true },
+            badShape: { aliases: ["-xy"], takesValue: true },
+            badType: { aliases: ["-v"], takesValue: "yes" },
+          },
+        },
+      },
+    } as unknown as Plugin;
+    const state = resolvePlugins([p], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], {
+      flags: {
+        good: { aliases: ["-R"], takesValue: true },
+      },
+    });
+    const hits = state.diagnostics.filter(
+      (d) => d.kind === "invalid-descriptor",
+    );
+    assert.equal(hits.length, 3);
+    for (const hit of hits) {
+      assert.match(hit.message, /mycli/);
+    }
+  });
+
+  it("dup-spelling across entries in ONE table → WARN + first-entry-wins", () => {
+    const p: Plugin = {
+      name: "facts",
+      cliDescriptors: {
+        mycli: {
+          flags: {
+            first: { aliases: ["-R", "--repo"], takesValue: true },
+            second: { aliases: ["--repo", "--other"], takesValue: false },
+          },
+        },
+      },
+    };
+    const state = resolvePlugins([p], {});
+    // Colliding --repo stays with first; non-colliding --other merges.
+    assert.deepEqual(state.cliDescriptors["mycli"], {
+      flags: {
+        first: { aliases: ["-R", "--repo"], takesValue: true },
+        second: { aliases: ["--other"], takesValue: false },
+      },
+    });
+    const hit = state.diagnostics.find(
+      (d) => d.kind === "invalid-descriptor" && d.message.includes("--repo"),
+    );
+    assert.ok(hit, "expected dup-spelling WARN");
+  });
+
+  it("missing/empty flags → silent valid empty (no WARN)", () => {
+    const p: Plugin = {
+      name: "facts",
+      cliDescriptors: { mycli: {}, mycli2: { flags: {} } },
+    };
+    const state = resolvePlugins([p], {});
+    assert.deepEqual(state.cliDescriptors["mycli"], {});
+    assert.deepEqual(state.cliDescriptors["mycli2"], { flags: {} });
+    assert.equal(
+      state.diagnostics.some((d) => d.kind === "invalid-descriptor"),
+      false,
+    );
   });
 });

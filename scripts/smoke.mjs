@@ -19,15 +19,22 @@
 //
 // Usage:
 //   pnpm -r build                                   # build the extension
-//   node scripts/smoke.mjs                          # run against defaults only
-//   node scripts/smoke.mjs /path/to/steering-dir    # + user rules from that dir's .pi/steering.json
+//   node scripts/smoke.mjs                          # run against declared plugins only
+//   node scripts/smoke.mjs /path/to/steering-dir    # + user rules from that dir's .pi/steering/
+//                                                     (v2 TS config: <dir>/.pi/steering/index.ts)
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
 
-const repoRoot = resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = resolve(import.meta.dirname, "..");
 const distEntry = join(repoRoot, "dist/index.js");
 
 /* -------------------------------------------------------------------------- */
@@ -48,13 +55,15 @@ function makeMockPi() {
   return { api, handlers, entries };
 }
 
-function fireSessionStart(mock, cwd) {
+async function fireSessionStart(mock, cwd) {
   const h = mock.handlers.session_start;
   if (!h) throw new Error("session_start handler not registered");
-  h({}, { cwd });
+  // The runtime build now happens inside the session_start handler
+  // (lazy design) — must await it before firing tool calls.
+  await h({}, { cwd });
 }
 
-function fireBashToolCall(mock, command, cwd) {
+async function fireBashToolCall(mock, command, cwd) {
   const h = mock.handlers.tool_call;
   if (!h) throw new Error("tool_call handler not registered");
   const event = {
@@ -63,6 +72,8 @@ function fireBashToolCall(mock, command, cwd) {
     toolCallId: "call-1",
     input: { command },
   };
+  // The handler forwards to evaluator.evaluate, which is async — await
+  // its promise so the block verdict is settled before we assert.
   return h(event, { cwd });
 }
 
@@ -82,7 +93,8 @@ function fireBashToolCall(mock, command, cwd) {
 /** @type {SmokeCase[]} */
 const CASES = [
   {
-    label: "default no-force-push blocks `git push --force origin main`",
+    label:
+      "declared git plugin's no-force-push blocks `git push --force origin main`",
     command: "git push --force origin main",
     expect: "block",
     expectRule: "no-force-push",
@@ -93,22 +105,23 @@ const CASES = [
     expect: "allow",
   },
   {
-    label: "`git commit --amend` is allowed (no-amend not in defaults)",
+    label:
+      "`git commit --amend` is allowed (commit-on-main pair disabled in the fixture config)",
     command: 'git commit --amend -m "x"',
     expect: "allow",
   },
   {
     label: "override comment unblocks no-force-push and audits the override",
-    // Both default no-force-push and user test-no-force-push match this
-    // command. Overriding just no-force-push would advance to
-    // test-no-force-push (which would still block — see the multi-rule
-    // firing tests). For an isolated 'override accepted' assertion we
-    // override both so the chain passes through cleanly and we can
-    // observe the no-force-push audit entry.
+    // Both the plugin's no-force-push and the user test-no-force-push
+    // match this command. Overriding just no-force-push would advance
+    // to test-no-force-push (which would still block — see the
+    // multi-rule firing tests). For an isolated 'override accepted'
+    // assertion we override both so the chain passes through cleanly
+    // and we can observe the no-force-push audit entry.
     command:
       "git push --force origin main " +
-      "# steering-override: no-force-push \u2014 smoke test " +
-      "# steering-override: test-no-force-push \u2014 smoke test",
+      "# steering-override: no-force-push — smoke test " +
+      "# steering-override: test-no-force-push — smoke test",
     expect: "allow+audit",
     expectRule: "no-force-push",
   },
@@ -118,26 +131,38 @@ const CASES = [
     expect: "allow",
   },
   {
-    label: "no-rm-rf-slash (noOverride) blocks `rm -rf /`",
+    label: "declared rm plugin's no-rm-rf-slash (noOverride) blocks `rm -rf /`",
     command: "rm -rf /",
     expect: "block",
     expectRule: "no-rm-rf-slash",
   },
   {
     label: "no-rm-rf-slash ignores override comment (noOverride)",
-    command: "rm -rf / # steering-override: no-rm-rf-slash \u2014 nope",
+    command: "rm -rf / # steering-override: no-rm-rf-slash — nope",
     expect: "block",
     expectRule: "no-rm-rf-slash",
   },
   {
     label:
-      "user-defined test-no-force-push also fires (loaded via steering.json)",
+      "user-defined test-no-force-push fires first (user rules evaluate before plugin rules)",
     command: "git push --force origin main",
     expect: "block",
-    // Defaults come first in the merged list, so no-force-push wins over
-    // the user rule. This case asserts the merged-list precedence.
-    expectRule: "no-force-push",
+    // The evaluator composes [...userRules, ...pluginRules]: the user
+    // rule lands BEFORE the git plugin's no-force-push, so
+    // test-no-force-push wins on this command. Assert the user rule's
+    // name so a hypothetical reorder fails loudly instead of passing
+    // via the no-force-push substring inside the source tag.
+    expectRule: "test-no-force-push",
     requiresUserRule: true,
+  },
+  {
+    label:
+      "user rule genuinely loads: overriding no-force-push alone still blocks via test-no-force-push",
+    command:
+      "git push --force origin main " +
+      "# steering-override: no-force-push — smoke pin",
+    expect: "block",
+    expectRule: "test-no-force-push",
   },
 ];
 
@@ -155,30 +180,60 @@ async function main() {
     // Create an isolated session dir with a user rule so the requiresUserRule
     // case has something to load. Project-local config lives under `.pi/`,
     // matching pi's extension layout (same place as `.pi/extensions/`).
+    // v2 form: a TS config at `.pi/steering/index.ts` (the v1
+    // `.pi/steering.json` is CLI import-json migration-only and is NOT
+    // loaded by the v2 loader — only `<slot>/index.ts` / `<slot>.ts`).
     sessionDir = mkdtempSync(join(tmpdir(), "pi-poc-smoke-"));
-    mkdirSync(join(sessionDir, ".pi"), { recursive: true });
+    mkdirSync(join(sessionDir, ".pi", "steering"), { recursive: true });
+    // The `satisfies import(...)` is type-only (erased at transform), so
+    // jiti never resolves the package at runtime. The PLUGIN imports are
+    // real runtime imports: post-issue-72 there are no engine-injected
+    // default rails, so the smoke config declares each shipping plugin
+    // explicitly — via absolute dist paths, because a temp dir can't
+    // resolve bare package names. The commit-on-main pair is disabled
+    // because this harness has no pi.exec stub (the branch predicate
+    // would fail-closed on every `git commit`).
+    const distPlugin = (name) => {
+      const entry = join(repoRoot, "dist", "plugins", name, "index.js");
+      if (!existsSync(entry)) {
+        throw new Error(
+          `smoke harness: built plugin entry not found at ${entry} — run \`pnpm build\` first`,
+        );
+      }
+      return entry;
+    };
+    const userRuleConfig = `import gitPlugin, { GIT_CLI_DESCRIPTOR } from ${JSON.stringify(distPlugin("git"))};
+import rmPlugin from ${JSON.stringify(distPlugin("rm"))};
+
+export default {
+  // v2 override policy is fail-closed (defaultNoOverride defaults to
+  // true) — the harness exercises the override path, so it opts in
+  // explicitly, mirroring a real v2 config that uses overrides.
+  defaultNoOverride: false,
+  plugins: [gitPlugin, rmPlugin],
+  disabledRules: ["no-main-commit", "no-main-commit-github"],
+  rules: [
+    {
+      name: "test-no-force-push",
+      tool: "bash",
+      command: "git",
+      when: {
+        subcommand: "push",
+        flag: { anyOf: [GIT_CLI_DESCRIPTOR.flags.force] },
+      },
+      reason: "blocked by smoke-test rule",
+    },
+  ],
+} satisfies import("@cad0p/pi-steering").SteeringConfig;`;
+
     writeFileSync(
-      join(sessionDir, ".pi", "steering.json"),
-      JSON.stringify(
-        {
-          rules: [
-            {
-              name: "test-no-force-push",
-              tool: "bash",
-              field: "command",
-              pattern: "^git\\b.*push\\b.*--force",
-              reason: "blocked by smoke-test rule",
-            },
-          ],
-        },
-        null,
-        2,
-      ),
+      join(sessionDir, ".pi", "steering", "index.ts"),
+      userRuleConfig,
     );
     cleanup = () => rmSync(sessionDir, { recursive: true, force: true });
   }
 
-  // Isolate $HOME so no outer ~/.pi/agent/steering.json leaks in.
+  // Isolate $HOME so no outer ~/.pi/agent/steering/ (global layer) leaks in.
   const tmpHome = mkdtempSync(join(tmpdir(), "pi-poc-smoke-home-"));
   mkdirSync(join(tmpHome, ".pi", "agent"), { recursive: true });
   const origHome = process.env.HOME;
@@ -199,14 +254,19 @@ async function main() {
     }
 
     const mock = makeMockPi();
-    register(mock.api);
-    fireSessionStart(mock, sessionDir);
+    // register is sync and register-only (the runtime build is deferred
+    // to session_start) — awaited for parity with pi's loader, harmless.
+    await register(mock.api);
+    // cwd flows via the fired ctx: the lazy session_start handler builds
+    // the runtime from ctx.cwd (the session dir), so its project layer
+    // resolves to the harness's rules dir.
+    await fireSessionStart(mock, sessionDir);
 
     for (const c of CASES) {
       // Track entries added by this case specifically so we can assert
       // audit-log side effects without cross-contamination.
       const entriesBefore = mock.entries.length;
-      const result = fireBashToolCall(mock, c.command, sessionDir);
+      const result = await fireBashToolCall(mock, c.command, sessionDir);
       const blocked = result && result.block === true;
       const newEntries = mock.entries.slice(entriesBefore);
 
@@ -263,6 +323,8 @@ async function main() {
   } finally {
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;
+    // The harness never chdirs anymore (no factory-time cwd capture), so
+    // sessionDir can be removed in place.
     cleanup();
     rmSync(tmpHome, { recursive: true, force: true });
   }

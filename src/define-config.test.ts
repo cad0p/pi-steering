@@ -14,9 +14,10 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { DefaultPluginName, DefaultRuleName } from "./define-config.ts";
+import type { PluginExemptionsCheck } from "./define-config.ts";
 import { defineConfig } from "./define-config.ts";
 import shippedGitPlugin from "./plugins/git/index.ts";
+import shippedRmPlugin from "./plugins/rm/index.ts";
 import type { Observer, Plugin, PredicateContext } from "./schema.ts";
 
 // Type-equality helper for direct type-identity assertions. Pinning
@@ -55,8 +56,7 @@ describe("defineConfig: runtime behavior", () => {
         {
           name: "some-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: "description-reads",
         },
@@ -79,15 +79,13 @@ describe("defineConfig: runtime behavior", () => {
         {
           name: "x",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
         {
           name: "y",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -117,16 +115,14 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r1",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: "description-reads",
         },
         {
           name: "r2",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: "sync-done",
         },
@@ -142,8 +138,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-plug",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: "branch-changed",
         },
@@ -159,8 +154,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-typo",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           // @ts-expect-error — typo: "description-read" vs. "description-reads".
           observer: "description-read",
@@ -176,8 +170,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-no-obs",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           // @ts-expect-error — nothing registered, so any string is invalid.
           observer: "sync-done",
@@ -193,8 +186,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-inline",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: { name: "ad-hoc", onResult: () => {} },
         },
@@ -216,8 +208,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-tuple",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           observer: "branch-changed",
         },
@@ -232,8 +223,7 @@ describe("defineConfig: type-level checks", () => {
         {
           name: "r-no-observer",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -243,14 +233,14 @@ describe("defineConfig: type-level checks", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ADR §8 generic constraints — disabledRules / disabledPlugins / writes ↔ happened.
+// ADR §8 generic constraints — disabledRules / disabledPlugins / writes ↔ missing.
 // ---------------------------------------------------------------------------
 //
 // These tests pin the ADR §8 compile-time contract:
 //
 //   - `disabledRules` typed against union of registered rule names
 //   - `disabledPlugins` typed against union of registered plugin names
-//   - `when.happened.event` typed against union of declared `writes`
+//   - `when.missing.event` typed against union of declared `writes`
 //
 // Same `@ts-expect-error` strategy as above: if the type machinery
 // stops enforcing the constraint, the directive itself errors at
@@ -264,8 +254,7 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "plugin-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -276,8 +265,7 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "user-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -293,8 +281,7 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "known-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -328,18 +315,17 @@ describe("defineConfig: type constraints (ADR §8)", () => {
     assert.equal(cfg.disabledPlugins?.length, 1);
   });
 
-  it("when.happened.event rejects strings outside the writes union", () => {
+  it("when.missing.event rejects strings outside the writes union", () => {
     const cfg = defineConfig({
       rules: [
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           writes: ["allowed-type"],
           when: {
-            happened: {
+            missing: {
               // @ts-expect-error — "forbidden-type" not in writes union.
               event: "forbidden-type",
               in: "agent_loop",
@@ -351,24 +337,23 @@ describe("defineConfig: type constraints (ADR §8)", () => {
     assert.equal(cfg.rules?.length, 1);
   });
 
-  it("when.happened.event accepts strings in the rule's own writes union", () => {
+  it("when.missing.event accepts strings in the rule's own writes union", () => {
     const cfg = defineConfig({
       rules: [
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           writes: ["self-type"],
-          when: { happened: { event: "self-type", in: "agent_loop" } },
+          when: { missing: { event: "self-type", in: "agent_loop" } },
         },
       ],
     });
     assert.equal(cfg.rules?.[0]?.name, "r");
   });
 
-  it("when.happened.event accepts strings from an inline observer's writes", () => {
+  it("when.missing.event accepts strings from an inline observer's writes", () => {
     const observer = {
       name: "obs",
       writes: ["sync-done"],
@@ -380,25 +365,23 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
-          when: { happened: { event: "sync-done", in: "agent_loop" } },
+          when: { missing: { event: "sync-done", in: "agent_loop" } },
         },
       ],
     });
-    assert.equal(cfg.rules?.[0]?.when?.happened?.event, "sync-done");
+    assert.equal(cfg.rules?.[0]?.when?.missing?.event, "sync-done");
   });
 
-  it("when.happened.event accepts strings from a plugin rule's writes", () => {
+  it("when.missing.event accepts strings from a plugin rule's writes", () => {
     const plugin = {
       name: "p",
       rules: [
         {
           name: "pr",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           writes: ["plugin-type"],
         },
@@ -410,17 +393,16 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
-          when: { happened: { event: "plugin-type", in: "agent_loop" } },
+          when: { missing: { event: "plugin-type", in: "agent_loop" } },
         },
       ],
     });
-    assert.equal(cfg.rules?.[0]?.when?.happened?.event, "plugin-type");
+    assert.equal(cfg.rules?.[0]?.when?.missing?.event, "plugin-type");
   });
 
-  it("when.happened.event accepts strings from a plugin observer's writes", () => {
+  it("when.missing.event accepts strings from a plugin observer's writes", () => {
     const plugin = {
       name: "p",
       observers: [
@@ -437,16 +419,15 @@ describe("defineConfig: type constraints (ADR §8)", () => {
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           when: {
-            happened: { event: "plugin-obs-type", in: "agent_loop" },
+            missing: { event: "plugin-obs-type", in: "agent_loop" },
           },
         },
       ],
     });
-    assert.equal(cfg.rules?.[0]?.when?.happened?.event, "plugin-obs-type");
+    assert.equal(cfg.rules?.[0]?.when?.missing?.event, "plugin-obs-type");
   });
 
   it("G10 — Plugin.predicates accepts typed-arg handlers without a cast", () => {
@@ -490,7 +471,7 @@ describe("defineConfig: bare-annotation footgun (ADR §8 authoring pattern)", ()
   //     This is the "no typo detection" footgun.
   //   - `writes` arrays: bare annotation widens `readonly ["x"]` to
   //     `readonly string[]`, which can't project string literals, so
-  //     `AllWrites` collapses to `never`. EVERY `when.happened.event`
+  //     `AllWrites` collapses to `never`. EVERY `when.missing.event`
   //     reference is rejected. This is the "can't use writes at all"
   //     failure — louder, but still a footgun if you don't know why.
 
@@ -531,15 +512,14 @@ describe("defineConfig: bare-annotation footgun (ADR §8 authoring pattern)", ()
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           // @ts-expect-error — bare-annotated observer widens
           // `writes` to `readonly string[]`, which collapses
           // `AllWrites` to `never`. "sync-done" is rejected even
           // though it IS in the runtime value — type info was lost
           // at annotation time.
-          when: { happened: { event: "sync-done", in: "agent_loop" } },
+          when: { missing: { event: "sync-done", in: "agent_loop" } },
         },
       ],
     });
@@ -558,80 +538,80 @@ describe("defineConfig: bare-annotation footgun (ADR §8 authoring pattern)", ()
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
-          when: { happened: { event: "sync-done", in: "agent_loop" } },
+          when: { missing: { event: "sync-done", in: "agent_loop" } },
         },
       ],
     });
-    assert.equal(cfg.rules?.[0]?.when?.happened?.event, "sync-done");
+    assert.equal(cfg.rules?.[0]?.when?.missing?.event, "sync-done");
   });
 });
 
-describe("defineConfig: default rule + plugin names in typo-check union", () => {
-  // `AllRuleNames` and `AllPluginNames` include the names of
-  // `DEFAULT_RULES` / `DEFAULT_PLUGINS` directly, so disabling an
-  // engine-shipped default typechecks without a cast — the same as
-  // disabling a plugin or user rule. Pins the contract that
-  // `defaults.ts` keeps `as const satisfies readonly Rule[]` /
-  // `readonly Plugin[]` so literal `name` values survive into the
-  // unions; if either annotation regresses to a bare `Rule[]` /
-  // `Plugin[]`, these `@ts-expect-error` directives stop firing and
-  // the file fails to compile.
+describe("defineConfig: rule + plugin name unions track declared plugins", () => {
+  // Post-cut (#72): `AllRuleNames` / `AllPluginNames` project ONLY
+  // from declared plugins + inline rules — there is no engine-default
+  // arm. A stale `disabledRules` entry targeting an ex-default rule
+  // name without its shipping plugin declared is a COMPILE ERROR;
+  // declaring the plugin re-enters the name via `FromPluginField`.
 
-  it("disabledRules accepts a single default-rule name without a cast", () => {
+  it("disabledRules accepts a shipped rule name once its plugin is declared", () => {
     const cfg = defineConfig({
+      plugins: [shippedGitPlugin],
       disabledRules: ["no-force-push"],
     });
     assert.deepEqual(cfg.disabledRules, ["no-force-push"]);
   });
 
-  it("disabledRules accepts every other shipped default name", () => {
+  it("disabledRules rejects an ex-default name WITHOUT its shipping plugin (compile error)", () => {
     const cfg = defineConfig({
-      disabledRules: [
-        "no-hard-reset",
-        "no-rm-rf-slash",
-        "no-long-running-commands",
-      ],
+      plugins: [shippedRmPlugin],
+      // @ts-expect-error — "no-force-push" ships with the git plugin,
+      // which this config does NOT declare. Since #72 there are no
+      // engine defaults to keep the name in the union; a leftover
+      // disable of a never-declared rule is a compile-time error.
+      disabledRules: ["no-force-push"],
     });
-    assert.equal(cfg.disabledRules?.length, 3);
+    assert.equal(cfg.disabledRules?.length, 1);
   });
 
-  it("disabledRules accepts a mix of default + plugin + user rule names", () => {
+  it("disabledRules accepts names across several shipping plugins + user rules", () => {
     const plugin = {
       name: "p",
       rules: [
         {
           name: "plugin-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "git",
           reason: "r",
         },
       ],
     } as const satisfies Plugin;
     const cfg = defineConfig({
-      plugins: [plugin],
+      plugins: [shippedGitPlugin, shippedRmPlugin, plugin],
       rules: [
         {
           name: "user-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "rm",
           reason: "r",
         },
       ],
-      disabledRules: ["no-force-push", "plugin-rule", "user-rule"],
+      disabledRules: [
+        "no-force-push",
+        "no-rm-rf-slash",
+        "plugin-rule",
+        "user-rule",
+      ],
     });
-    assert.equal(cfg.disabledRules?.length, 3);
+    assert.equal(cfg.disabledRules?.length, 4);
   });
 
-  it("disabledRules rejects misspellings of default-rule names", () => {
+  it("disabledRules rejects misspellings of a shipped rule name", () => {
     const cfg = defineConfig({
-      // @ts-expect-error — "no-force-pushh" is a typo of the default
-      // rule "no-force-push". Default rule names are part of the
-      // typo-check union; misspellings are rejected at compile time.
+      plugins: [shippedGitPlugin],
+      // @ts-expect-error — "no-force-pushh" is a typo of the git
+      // plugin's "no-force-push".
       disabledRules: ["no-force-pushh"],
     });
     assert.equal(cfg.disabledRules?.length, 1);
@@ -639,12 +619,9 @@ describe("defineConfig: default rule + plugin names in typo-check union", () => 
 
   it("disabledPlugins rejects a plugin name that was never declared", () => {
     const cfg = defineConfig({
-      // @ts-expect-error — "git" is NOT a default plugin since the
-      // monorepo split: DEFAULT_PLUGINS is empty and the git plugin
-      // is opt-in. Disabling an undeclared plugin is a typo or a
-      // misunderstanding — rejected at compile time (this is the
-      // divergence fix: runtime defaults and type-level visibility
-      // can no longer drift apart).
+      // @ts-expect-error — "git" is opt-in and undeclared here;
+      // disabling an undeclared plugin is a typo or a misunderstanding
+      // — rejected at compile time.
       disabledPlugins: ["git"],
     });
     assert.equal(cfg.disabledPlugins?.length, 1);
@@ -670,30 +647,15 @@ describe("defineConfig: default rule + plugin names in typo-check union", () => 
     assert.equal(cfg.disabledPlugins?.length, 1);
   });
 
-  // Direct type-identity assertions. The behavioral typo tests above
-  // pin the unions transitively (a `string` regression would stop the
-  // `@ts-expect-error` directives from firing). The assertions below
-  // pin the exact literal set: dropping one default name or hand-rolling
-  // `DefaultRuleName` to a partial enumeration is a typecheck failure
-  // here even when the positive tests above happen to cover the
-  // remaining literals.
-  type _RuleUnionCheck = Equal<
-    DefaultRuleName,
-    | "no-force-push"
-    | "no-hard-reset"
-    | "no-rm-rf-slash"
-    | "no-long-running-commands"
-  >;
-  const _ruleUnionCheck: _RuleUnionCheck = true;
-  void _ruleUnionCheck;
-
-  // DEFAULT_PLUGINS is empty since the monorepo split (git plugin is
-  // opt-in), so the default plugin-name union is `never` — any
-  // `disabledPlugins` entry without a matching declared plugin is a
-  // compile error.
-  type _PluginUnionCheck = Equal<DefaultPluginName, never>;
-  const _pluginUnionCheck: _PluginUnionCheck = true;
-  void _pluginUnionCheck;
+  it("empty config: both unions collapse to never (any disable entry errors)", () => {
+    // With nothing declared there is nothing to disable — the
+    // headline type-level guarantee of the cut.
+    const cfg = defineConfig({
+      // @ts-expect-error — no rules declared at all.
+      disabledRules: ["no-force-push"],
+    });
+    assert.equal(cfg.disabledRules?.length, 1);
+  });
 });
 
 describe("defineConfig: cross-module plugin typo detection (F2 regression fence)", () => {
@@ -765,8 +727,7 @@ describe("Rule discriminated union: tool gates field", () => {
         {
           name: "bash-ok",
           tool: "bash",
-          field: "command",
-          pattern: /^rm\b/,
+          command: "rm",
           reason: "r",
         },
       ],
@@ -818,48 +779,13 @@ describe("Rule discriminated union: tool gates field", () => {
     assert.equal(cfg.rules?.length, 2);
   });
 
-  it('bash rules reject `field: "path"` (type error)', () => {
-    const cfg = defineConfig({
-      rules: [
-        // @ts-expect-error — bash rules must use `field: "command"`.
-        // Previously silently misbehaved (evaluator always tested
-        // the extracted command regardless of `field`).
-        {
-          name: "bash-path-bad",
-          tool: "bash",
-          field: "path",
-          pattern: /^x/,
-          reason: "r",
-        },
-      ],
-    });
-    assert.equal(cfg.rules?.length, 1);
-  });
-
-  it('bash rules reject `field: "content"` (type error)', () => {
-    const cfg = defineConfig({
-      rules: [
-        // @ts-expect-error — bash rules must use `field: "command"`.
-        {
-          name: "bash-content-bad",
-          tool: "bash",
-          field: "content",
-          pattern: /^x/,
-          reason: "r",
-        },
-      ],
-    });
-    assert.equal(cfg.rules?.length, 1);
-  });
-
   it('write rules reject `field: "command"` (type error)', () => {
     const cfg = defineConfig({
       rules: [
-        // @ts-expect-error — write rules test `path` / `content`,
-        // never `command` (write has no command).
         {
           name: "write-command-bad",
           tool: "write",
+          // @ts-expect-error — write rules test `path` / `content`.
           field: "command",
           pattern: /^x/,
           reason: "r",
@@ -872,11 +798,10 @@ describe("Rule discriminated union: tool gates field", () => {
   it('edit rules reject `field: "command"` (type error)', () => {
     const cfg = defineConfig({
       rules: [
-        // @ts-expect-error — edit rules test `path` / `content`,
-        // never `command`.
         {
           name: "edit-command-bad",
           tool: "edit",
+          // @ts-expect-error — edit rules test `path` / `content`.
           field: "command",
           pattern: /^x/,
           reason: "r",
@@ -899,8 +824,7 @@ describe("defineConfig: exemption typing + runtime copy", () => {
         {
           name: "no-force-push",
           tool: "bash",
-          field: "command",
-          pattern: /^git/,
+          command: "git",
           reason: "r",
         },
       ],
@@ -924,34 +848,33 @@ describe("defineConfig: exemption typing + runtime copy", () => {
     assert.equal(cfg.exemptions, undefined);
   });
 
-  it("exemptions[].rule accepts registered rule names (plugin + user + default)", () => {
+  it("exemptions[].rule accepts registered rule names (plugins + inline)", () => {
     const plugin = {
       name: "p",
       rules: [
         {
           name: "plugin-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "git",
           reason: "r",
         },
       ],
     } as const satisfies Plugin;
     const cfg = defineConfig({
-      plugins: [plugin],
+      plugins: [plugin, shippedGitPlugin],
       rules: [
         {
           name: "user-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "git",
           reason: "r",
         },
       ],
       exemptions: [
         { rule: "plugin-rule", when: { cwd: "/v/" } },
         { rule: "user-rule", when: { cwd: "/v/" } },
-        // Default rule names are part of the union too.
+        // Shipped rule names are part of the union once their plugin
+        // is declared.
         { rule: "no-force-push", when: { cwd: "/v/" } },
       ],
     });
@@ -965,8 +888,7 @@ describe("defineConfig: exemption typing + runtime copy", () => {
         {
           name: "known-rule",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
         },
       ],
@@ -981,14 +903,13 @@ describe("defineConfig: exemption typing + runtime copy", () => {
     assert.equal(cfg.exemptions?.length, 1);
   });
 
-  it("exemptions[].when.happened.event narrows against the writes union", () => {
+  it("exemptions[].when.missing.event narrows against the writes union", () => {
     const cfg = defineConfig({
       rules: [
         {
           name: "consumer",
           tool: "bash",
-          field: "command",
-          pattern: /./,
+          command: "x",
           reason: "r",
           writes: ["sync-done"],
         },
@@ -996,13 +917,13 @@ describe("defineConfig: exemption typing + runtime copy", () => {
       exemptions: [
         {
           rule: "consumer",
-          when: { happened: { event: "sync-done", in: "session" } },
+          when: { missing: { event: "sync-done", in: "session" } },
         },
         {
           rule: "consumer",
           when: {
             // @ts-expect-error — "forbidden-type" not in writes union.
-            happened: { event: "forbidden-type", in: "session" },
+            missing: { event: "forbidden-type", in: "session" },
           },
         },
       ],
@@ -1016,8 +937,7 @@ describe("defineConfig: exemption typing + runtime copy", () => {
         {
           name: "no-force-push",
           tool: "bash",
-          field: "command",
-          pattern: /^git/,
+          command: "git",
           reason: "r",
         },
       ],
@@ -1047,14 +967,13 @@ describe("defineConfig: exemption typing + runtime copy", () => {
     assert.equal(cfg.exemptions?.length, 2);
   });
 
-  it("exemptions[].when accepts every modifier-free form (bare, array, pattern, condition, happened, not:)", () => {
+  it("exemptions[].when accepts every modifier-free form (bare, array, pattern, condition, missing, not:)", () => {
     const cfg = defineConfig({
       rules: [
         {
           name: "no-force-push",
           tool: "bash",
-          field: "command",
-          pattern: /^git/,
+          command: "git",
           reason: "r",
           writes: ["sync-done"],
         },
@@ -1068,15 +987,239 @@ describe("defineConfig: exemption typing + runtime copy", () => {
         { rule: "no-force-push", when: { cwd: { pattern: /x/ } } },
         // condition function leaf.
         { rule: "no-force-push", when: { condition: () => true } },
-        // happened leaf (writes-narrowed event).
+        // missing leaf (writes-narrowed event).
         {
           rule: "no-force-push",
-          when: { happened: { event: "sync-done", in: "session" } },
+          when: { missing: { event: "sync-done", in: "session" } },
         },
         // not: block without onUnknown.
         { rule: "no-force-push", when: { not: { cwd: /x/ } } },
       ],
     });
     assert.equal(cfg.exemptions?.length, 6);
+  });
+});
+
+// Issue #29 fixtures — mirror @cad0p/pi-napkin/steering: a plugin whose
+// shipped exemptions target rules shipped by the git plugin
+// (no-main-commit / no-main-commit-github, see src/plugins/git/rules.ts).
+const napkinLike = {
+  name: "napkin",
+  exemptions: [
+    { rule: "no-main-commit", when: { cwd: "/vault/" } },
+    { rule: "no-main-commit-github", when: { cwd: "/vault/" } },
+  ],
+} as const satisfies Plugin;
+
+const napkinPartial = {
+  name: "napkin-partial",
+  exemptions: [{ rule: "no-such-rule", when: { cwd: "/vault/" } }],
+} as const satisfies Plugin;
+
+const napkinDefault = {
+  name: "napkin-default",
+  exemptions: [{ rule: "no-force-push", when: { cwd: "/vault/" } }],
+} as const satisfies Plugin;
+
+const napkinSelf = {
+  name: "napkin-self",
+  rules: [
+    {
+      name: "self-rule",
+      tool: "bash",
+      command: "x",
+      reason: "r",
+    },
+  ],
+  exemptions: [{ rule: "self-rule", when: { cwd: "/vault/" } }],
+} as const satisfies Plugin;
+
+const napkinInlineTarget = {
+  name: "napkin-inline-target",
+  exemptions: [{ rule: "user-inline-rule", when: { cwd: "/vault/" } }],
+} as const satisfies Plugin;
+
+describe("defineConfig: plugin-shipped exemption targets (issue #29)", () => {
+  it("rejects a plugin whose exemption targets are shipped by an unlisted plugin (napkin alone)", () => {
+    // napkin's carve-outs target the git plugin's rules; without git in
+    // the plugins tuple the targets are orphans — failure moves from a
+    // session-start `exemption-orphan` error to compile time, on the
+    // offending plugin element's own line.
+    const cfg = defineConfig({
+      plugins: [
+        // @ts-expect-error — napkin's exemption targets (no-main-commit, no-main-commit-github) are shipped by the git plugin, which isn't listed here.
+        napkinLike,
+      ],
+    });
+    assert.equal(cfg.plugins?.length, 1);
+  });
+
+  it("accepts the napkin plugin when the git plugin is listed (both orders)", () => {
+    const cfg = defineConfig({ plugins: [napkinLike, shippedGitPlugin] });
+    assert.equal(cfg.plugins?.length, 2);
+    const cfgReversed = defineConfig({
+      plugins: [shippedGitPlugin, napkinLike],
+    });
+    assert.equal(cfgReversed.plugins?.length, 2);
+  });
+
+  it("rejects a plugin whose exemption target is shipped by nobody, even with git listed", () => {
+    const cfg = defineConfig({
+      plugins: [
+        // @ts-expect-error — "no-such-rule" is shipped by nobody; git's rules don't cover it either.
+        napkinPartial,
+        shippedGitPlugin,
+      ],
+    });
+    assert.equal(cfg.plugins?.length, 2);
+  });
+
+  // Direct type-identity assertions for the failing branch. The
+  // behavioral negatives above only prove "some error fires"; these
+  // pin the EXACT message union — acceptance #1 requires the message
+  // to name the missing rule(s) + the install hint, and pinning the
+  // template text here locks it against drift.
+  type _Flagged =
+    PluginExemptionsCheck<
+      readonly [typeof napkinLike],
+      readonly []
+    > extends infer C
+      ? C extends { plugins?: infer PL }
+        ? PL
+        : never
+      : never;
+  type _FlaggedMsg = _Flagged extends readonly (infer E)[]
+    ? E extends { __steeringExemption: infer M }
+      ? M
+      : never
+    : never;
+  type _Pin = Equal<
+    _FlaggedMsg,
+    | "exemption target 'no-main-commit' not found in this config; install the plugin that ships it"
+    | "exemption target 'no-main-commit-github' not found in this config; install the plugin that ships it"
+  >;
+  const _pinMsg: _Pin = true;
+  void _pinMsg;
+
+  type _FlaggedPartial =
+    PluginExemptionsCheck<
+      readonly [typeof napkinPartial],
+      readonly []
+    > extends infer C
+      ? C extends { plugins?: infer PL }
+        ? PL
+        : never
+      : never;
+  type _FlaggedPartialMsg = _FlaggedPartial extends readonly (infer E)[]
+    ? E extends { __steeringExemption: infer M }
+      ? M
+      : never
+    : never;
+  type _PinPartial = Equal<
+    _FlaggedPartialMsg,
+    "exemption target 'no-such-rule' not found in this config; install the plugin that ships it"
+  >;
+  const _pinPartial: _PinPartial = true;
+  void _pinPartial;
+
+  // Happy path: a plugin shipping NO exemptions (git) leaves the check
+  // at `{}` — zero change to the config parameter type.
+  const _pinHappy: Equal<
+    PluginExemptionsCheck<readonly [typeof shippedGitPlugin], readonly []>,
+    // biome-ignore lint/complexity/noBannedTypes: `{}` is the deliberate happy-path result (zero change).
+    {}
+  > = true;
+  void _pinHappy;
+
+  it("accepts targets that resolve to a declared plugin's, inline, or self-shipped rules", () => {
+    // "no-force-push" ships with the git plugin (#72) — the target
+    // resolves only because the git plugin is listed alongside.
+    const cfgDefault = defineConfig({
+      plugins: [napkinDefault, shippedGitPlugin],
+    });
+    assert.equal(cfgDefault.plugins?.length, 2);
+    // "user-inline-rule" is registered as an inline rule in this config.
+    const cfgInline = defineConfig({
+      plugins: [napkinInlineTarget],
+      rules: [
+        {
+          name: "user-inline-rule",
+          tool: "bash",
+          command: "x",
+          reason: "r",
+        },
+      ],
+    });
+    assert.equal(cfgInline.plugins?.length, 1);
+    // napkin-self ships BOTH the rule and the exemption targeting it.
+    const cfgSelf = defineConfig({ plugins: [napkinSelf] });
+    assert.equal(cfgSelf.plugins?.length, 1);
+  });
+
+  it("flags EACH offending plugin element when several plugins ship orphan targets", () => {
+    const cfg = defineConfig({
+      plugins: [
+        // @ts-expect-error — napkin's targets need the git plugin listed.
+        napkinLike,
+        // @ts-expect-error — "no-such-rule" is shipped by nobody.
+        napkinPartial,
+      ],
+    });
+    assert.equal(cfg.plugins?.length, 2);
+
+    // Per-element isolation: BOTH tuple positions carry their own
+    // `__steeringExemption` message (element 1 names napkin's two
+    // targets; element 2 names just its own).
+    type _TwoFlagged =
+      PluginExemptionsCheck<
+        readonly [typeof napkinLike, typeof napkinPartial],
+        readonly []
+      > extends infer C
+        ? C extends { plugins?: infer PL }
+          ? PL
+          : never
+        : never;
+    type _TwoMsgs = _TwoFlagged extends readonly [infer E1, infer E2]
+      ? [
+          E1 extends { __steeringExemption: infer M1 } ? M1 : never,
+          E2 extends { __steeringExemption: infer M2 } ? M2 : never,
+        ]
+      : never;
+    type _PinTwo = Equal<
+      _TwoMsgs,
+      [
+        (
+          | "exemption target 'no-main-commit' not found in this config; install the plugin that ships it"
+          | "exemption target 'no-main-commit-github' not found in this config; install the plugin that ships it"
+        ),
+        "exemption target 'no-such-rule' not found in this config; install the plugin that ships it",
+      ]
+    >;
+    const _pinTwo: _PinTwo = true;
+    void _pinTwo;
+  });
+
+  it("skips plugins annotated `: Plugin` (widened rule — can't verify, never false-positive)", () => {
+    // The bare annotation widens `exemptions[].rule` to `string`, so
+    // the check can't verify the target — it skips instead of
+    // flagging. Runtime `exemption-orphan` backstop still covers these.
+    const widened: Plugin = {
+      name: "widened",
+      exemptions: [{ rule: "no-such-rule-anywhere", when: { cwd: "/vault/" } }],
+    };
+    const cfg = defineConfig({ plugins: [widened] });
+    assert.equal(cfg.plugins?.length, 1);
+  });
+
+  it("keeps disabledPlugins consistent: disabling a LISTED plugin doesn't orphan its rules' targets", () => {
+    // git stays in the plugins tuple, so its rules stay in the
+    // rule-name universe (and in the runtime merged universe — a
+    // disabled plugin still contributes its rules/exemptions there).
+    // No orphan, no false positive.
+    const cfg = defineConfig({
+      plugins: [napkinLike, shippedGitPlugin],
+      disabledPlugins: ["git"],
+    });
+    assert.equal(cfg.plugins?.length, 2);
   });
 });

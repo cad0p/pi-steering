@@ -8,13 +8,27 @@
  * (project layer wins on name-keyed collisions). Per-symbol JSDoc
  * carries the contract; see also the {@link SteeringDiagnostic} /
  * {@link SteeringDiagnosticKind} JSDoc for the diagnostic stream.
+ *
+ * Trust gate: the project layer loads only when the project is
+ * trusted — `loadConfigs` accepts pi's RESOLVED project-trust
+ * decision via {@link LoadConfigsOptions} (see {@link loadConfigs}).
  */
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  globSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createJiti } from "jiti";
 import { EVALUATOR_BUILTIN_TRACKERS } from "./evaluator.ts";
+import { sessionAgentDir } from "./internal/session-agent-dir.ts";
 import { runMergerPipeline } from "./internal/session-runtime.ts";
 import { formatTrackerNameCollisionMessage } from "./plugin-merger.ts";
 import type {
@@ -22,34 +36,10 @@ import type {
   Observer,
   Plugin,
   Rule,
+  RuleWhere,
   SteeringConfig,
   SteeringDiagnostic,
 } from "./schema.ts";
-
-/**
- * Minimum Node version that supports native `.ts` import via type
- * stripping (without a `--experimental-strip-types` flag). Shipped
- * stable in Node 22.6+. We require 22.x outright to keep the error
- * message simple.
- */
-const MIN_NODE_MAJOR = 22;
-
-/**
- * Runtime check: throws when Node is older than the minimum required
- * for native `.ts` import. See README §Install for the supported
- * Node range.
- */
-function assertNodeVersion(): void {
-  const raw = process.versions.node;
-  const major = Number.parseInt(raw.split(".")[0] ?? "0", 10);
-  if (Number.isNaN(major) || major < MIN_NODE_MAJOR) {
-    throw new Error(
-      `pi-steering requires Node >= ${MIN_NODE_MAJOR} ` +
-        `for native .ts loading (found ${raw}). ` +
-        `Upgrade Node, or stay on v1 JSON configs (\`.pi/steering.json\`).`,
-    );
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Discovery
@@ -77,19 +67,26 @@ function unexpectedFilesUnderSteering(
   const steeringDir = join(dir, slot);
   if (!existsSync(steeringDir)) return [];
   try {
-    const entries = readdirSync(steeringDir);
+    // globSync with withFileTypes: true (Node >=22.2, inside the
+    // floor) deliberately narrows the stray scan to non-dotfile
+    // regular files: dotfiles (.gitignore, .DS_Store, editor junk)
+    // are never config-candidate files, so warning about them is
+    // noise; symlinked entries are excluded (glob reports them as
+    // non-file dirents, and a symlinked helper is a deliberate
+    // redirect, not a stray); directories stay filtered by
+    // isFile(). Ordering is sorted (glob) — previously unspecified
+    // and unpinned.
+    const entries = globSync("*", {
+      cwd: steeringDir,
+      withFileTypes: true,
+    });
     const out: string[] = [];
-    for (const name of entries) {
-      const full = join(steeringDir, name);
-      try {
-        const st = statSync(full);
-        if (!st.isFile()) continue;
-        if (name === "index.ts") continue;
-        if (name.endsWith(".ts")) continue; // allow helpers like `rules.ts`
-        out.push(full);
-      } catch {
-        // skip unreadable entry
-      }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name === "index.ts") continue;
+      if (name.endsWith(".ts")) continue; // allow helpers like `rules.ts`
+      if (!entry.isFile()) continue;
+      out.push(join(steeringDir, name));
     }
     return out;
   } catch {
@@ -159,47 +156,482 @@ export function findConfigFile(
 // ---------------------------------------------------------------------------
 
 /**
- * Dynamic-import a single config file and return its default export.
- * The module MUST `export default` a {@link SteeringConfig} object —
- * the loader does not accept module-namespace imports as a fallback,
- * to keep the authoring contract unambiguous.
+ * Options for {@link loadConfigs} / {@link loadSteeringConfig}.
+ *
+ * `projectLayerTrusted` carries pi's RESOLVED project-trust decision
+ * for the load root: when `false`, the project layer at
+ * `<cwd>/.pi/steering/` is skipped and an `info`-class
+ * `layer-project-untrusted` diagnostic is emitted (only when a
+ * project-layer config candidate exists); the global layer ALWAYS
+ * loads. When `undefined` or `true` the gate is inert and today's
+ * exact behavior applies. The loader never resolves trust itself —
+ * it adopts the caller's decision (bridge captures `ctx.isProjectTrusted()`
+ * pre-await; the CLI mirrors pi's non-UI formula).
+ */
+export type ProjectLayerMode = "trust" | "off" | "add-only";
+
+/**
+ * Which machine a load is for.
+ *
+ * `"laptop"` (the default everywhere) is the author's own machine and
+ * carries every rule that is absent, `"laptop"` or `"both"`. `"slice"`
+ * is a tenant's slice and carries only the rules marked `"slice"` or
+ * `"both"`. The target is a LOAD-time filter, not an evaluation-time
+ * check: a rule that does not belong here never enters the merged config,
+ * so it cannot fire, cannot shadow and cannot be counted.
+ */
+export type RuleTarget = "laptop" | "slice";
+
+/**
+ * Whether `rule` exists on `target`. A rule with no `where` is a LAPTOP
+ * rule (see {@link RuleWhere}): fail-safe by omission.
+ *
+ * Exported because the release's own check asks the SAME question of the
+ * shipped tree that the engine asks at load — one predicate, never a
+ * second policy.
+ */
+export function ruleAppliesTo(
+  rule: { readonly where?: RuleWhere },
+  target: RuleTarget,
+): boolean {
+  const where = rule.where ?? "laptop";
+  return where === "both" || where === target;
+}
+
+/**
+ * Drop the rules this target does not carry, BEFORE the merge.
+ *
+ * Applied to every layer as it is imported, so a dropped rule:
+ *   - cannot shadow a kept rule of the same name from another layer
+ *     (no `rule-shadowed` diagnostic — there is nothing to report),
+ *   - cannot collide with a kept rule inside its own layer
+ *     (no `rule-name-collision`), and
+ *   - never reaches the evaluator, the observer universe or an exemption.
+ *
+ * Both buckets are filtered: a config's `rules` and every plugin's
+ * `rules`. A rule the slice must not run is the same rule whichever
+ * array declares it, and a plugin that ships only laptop rules keeps its
+ * `cliDescriptors` (those route basenames; they fire nothing).
+ *
+ * Returns `config` itself when nothing is dropped, so a load that drops
+ * nothing is byte-identical to the pre-`where` behaviour.
+ *
+ * Exported for the release's bundle check (pc-tenant) and the tests.
+ */
+export function filterConfigToTarget(
+  config: SteeringConfig,
+  target: RuleTarget,
+): SteeringConfig {
+  const configRules = config.rules;
+  const keptConfigRules =
+    configRules === undefined
+      ? undefined
+      : configRules.filter((rule) => ruleAppliesTo(rule, target));
+  const configRulesDropped =
+    configRules !== undefined &&
+    keptConfigRules !== undefined &&
+    keptConfigRules.length !== configRules.length;
+
+  const configPlugins = config.plugins;
+  let pluginsDropped = false;
+  const keptPlugins =
+    configPlugins === undefined
+      ? undefined
+      : configPlugins.map((plugin) => {
+          const rules = plugin.rules;
+          if (rules === undefined) return plugin;
+          const kept = rules.filter((rule) => ruleAppliesTo(rule, target));
+          if (kept.length === rules.length) return plugin;
+          pluginsDropped = true;
+          return { ...plugin, rules: kept };
+        });
+
+  if (!configRulesDropped && !pluginsDropped) return config;
+  const filtered = { ...config } as {
+    -readonly [K in keyof SteeringConfig]: SteeringConfig[K];
+  };
+  if (keptConfigRules !== undefined) filtered.rules = keptConfigRules;
+  if (keptPlugins !== undefined) filtered.plugins = keptPlugins;
+  return filtered;
+}
+
+/**
+ * Sanitize a project layer against the root layer for "add-only".
+ *
+ * What a project layer can do to the base, and what this refuses to carry
+ * over:
+ *   - a rule with a base rule's NAME (the merge is first-wins, so the
+ *     project's copy would replace it);
+ *   - a plugin with a base plugin's NAME, or one that redefines a base
+ *     predicate key (it would replace the handler the base's rules call);
+ *   - disabledRules / disabledPlugins entries that name a base rule or
+ *     plugin (the merge unions them, so the base would be switched off
+ *     from a file an agent can write);
+ *   - an exemption whose target is a base rule (it would carve the base
+ *     out for whatever condition the project names).
+ *
+ * Everything else in the project layer is the ADD path and is kept: its
+ * own rules, plugins, predicates, exemptions and disabled entries. A
+ * clash is not an error — the session keeps running with the base — so
+ * each one is one info-class diagnostic, and a layer with no clash is
+ * returned untouched.
+ */
+function addOnlyProjectLayer(
+  project: SteeringConfig,
+  base: SteeringConfig,
+  diagnostics: SteeringDiagnostic[],
+  path: string,
+): SteeringConfig {
+  const baseRuleNames = new Set<string>();
+  const basePluginNames = new Set<string>();
+  const basePredicateKeys = new Set<string>();
+  for (const rule of base.rules ?? []) baseRuleNames.add(rule.name);
+  for (const plugin of base.plugins ?? []) {
+    basePluginNames.add(plugin.name);
+    for (const rule of plugin.rules ?? []) baseRuleNames.add(rule.name);
+    for (const key of Object.keys(plugin.predicates ?? {})) {
+      basePredicateKeys.add(key);
+    }
+  }
+
+  let changed = false;
+  const ignore = (what: string): void => {
+    diagnostics.push({
+      type: "info",
+      kind: "layer-project-add-only",
+      path,
+      message:
+        "project layer may only add rules here: " +
+        what +
+        " already belongs to the base, so the base's stays on and the project's is ignored",
+    });
+    changed = true;
+  };
+
+  const rules = project.rules?.filter((rule) => {
+    if (!baseRuleNames.has(rule.name)) return true;
+    ignore('rule "' + rule.name + '"');
+    return false;
+  });
+
+  const plugins = project.plugins
+    ?.filter((plugin) => {
+      if (basePluginNames.has(plugin.name)) {
+        ignore('plugin "' + plugin.name + '"');
+        return false;
+      }
+      const collateral = Object.keys(plugin.predicates ?? {}).filter((key) =>
+        basePredicateKeys.has(key),
+      );
+      if (collateral.length > 0) {
+        ignore(
+          'plugin "' +
+            plugin.name +
+            '" (it redefines the base predicate ' +
+            collateral.map((key) => '"' + key + '"').join(", ") +
+            ")",
+        );
+        return false;
+      }
+      return true;
+    })
+    .map((plugin) => {
+      if (plugin.rules === undefined) return plugin;
+      const kept = plugin.rules.filter((rule) => {
+        if (!baseRuleNames.has(rule.name)) return true;
+        ignore('rule "' + rule.name + '"');
+        return false;
+      });
+      return kept.length === plugin.rules.length
+        ? plugin
+        : ({ ...plugin, rules: kept } as Plugin);
+    });
+
+  const disabledRules = project.disabledRules?.filter((name) => {
+    if (!baseRuleNames.has(name)) return true;
+    ignore('disabledRules entry "' + name + '"');
+    return false;
+  });
+  const disabledPlugins = project.disabledPlugins?.filter((name) => {
+    if (!basePluginNames.has(name)) return true;
+    ignore('disabledPlugins entry "' + name + '"');
+    return false;
+  });
+  const exemptions = project.exemptions?.filter((exemption) => {
+    if (!baseRuleNames.has(exemption.rule)) return true;
+    ignore('exemption for "' + exemption.rule + '"');
+    return false;
+  });
+
+  if (!changed) return project;
+  // The spread cannot be the whole answer: `...project` still carries the
+  // entries this mode just ignored, so each emptied list is deleted from
+  // the copy first. An absent list and an empty one are the same policy,
+  // and absent is the shape a reader expects.
+  const next = { ...project } as {
+    -readonly [K in keyof SteeringConfig]: SteeringConfig[K];
+  };
+  delete next.disabledRules;
+  delete next.disabledPlugins;
+  delete next.exemptions;
+  if (project.rules !== undefined) next.rules = rules ?? [];
+  if (project.plugins !== undefined) next.plugins = plugins ?? [];
+  if (disabledRules !== undefined && disabledRules.length > 0) {
+    next.disabledRules = disabledRules;
+  }
+  if (disabledPlugins !== undefined && disabledPlugins.length > 0) {
+    next.disabledPlugins = disabledPlugins;
+  }
+  if (exemptions !== undefined && exemptions.length > 0) {
+    next.exemptions = exemptions;
+  }
+  return next;
+}
+
+export interface LoadConfigsOptions {
+  projectLayerTrusted?: boolean;
+  /**
+   * Configs the host has already loaded (see `loadSealedConfig`),
+   * inner-first. They take the place of the project layer: nothing under
+   * `<cwd>/.pi/steering` is read or probed, and an empty list means "no
+   * such layer". Only the source changes: the trust decision and
+   * {@link LoadConfigsOptions.projectLayer} apply to them as they do to
+   * the file, so an untrusted project or `"off"` leaves them out, and
+   * `"add-only"` holds each of them to adding.
+   */
+  loadedLayers?: readonly SteeringConfig[];
+  /**
+   * Directory holding the root layer's `steering/` slot (defaults to
+   * {@link resolveAgentDir}: `$PI_CODING_AGENT_DIR` or
+   * `~/.pi/agent`). A slice host points this at the root-owned
+   * release copy instead of the tenant-writable agent dir.
+   */
+  agentDir?: string;
+  /**
+   * How the folder's own `<cwd>/.pi/steering` layer is treated.
+   * `"trust"` (default) loads it only when trusted, as pi does;
+   * `"off"` never reads or probes it (slice v1). One place owns this
+   * decision so the CLI, bb and Roam agree on how cwd changes the rules.
+   *
+   * `"add-only"` is for a host whose agents write the folder unattended:
+   * the folder may ADD rules, but a project rule, plugin, predicate,
+   * exemption or disabledRules entry that names one of the root layer's
+   * is IGNORED (one plain info line each), so the base rule stays on.
+   * The CLI never sets it, on a slice either: there a project layer may
+   * still shadow, which is the author's own customization path.
+   */
+  projectLayer?: ProjectLayerMode;
+  /**
+   * Which machine this load is for: `"laptop"` (default) or `"slice"`.
+   * Filters each layer's rules before the merge — see
+   * {@link RuleTarget} and {@link filterConfigToTarget}. The CLI adapter
+   * defaults to `"laptop"`; the slice entries (pc-agentd, Roam, and a
+   * slice's CLI through `PC_STEERING_TARGET=slice`) pass `"slice"`.
+   */
+  target?: RuleTarget;
+}
+
+/**
+ * The folder logic: which rule layers exist for a session, given its
+ * working folder and trust decision. This is the ONE function the CLI,
+ * pc-agentd and Pi Roam call to decide how `cwd` changes the rules —
+ * the adapters do not each re-implement a layer policy.
+ *
+ * `globalDir` is the directory whose `steering/` slot is the root
+ * layer (the signed release copy on a slice, the agent dir on the
+ * laptop). `projectDir` is the folder's own slot; `projectLayerEnabled`
+ * is false when the mode is `"off"` or the folder is untrusted, and
+ * `projectLayerOff` distinguishes "mode off" (no probe at all) from
+ * "untrusted" (the loader reports a project layer was skipped).
+ */
+export function resolveRuleLayers(
+  input: { readonly cwd: string; readonly isTrusted?: boolean },
+  opts?: {
+    readonly agentDir?: string;
+    readonly projectLayer?: ProjectLayerMode;
+    readonly target?: RuleTarget;
+  },
+): {
+  readonly mode: ProjectLayerMode;
+  readonly globalDir: string;
+  readonly projectDir: string;
+  readonly projectLayerEnabled: boolean;
+  readonly projectLayerOff: boolean;
+  readonly target: RuleTarget;
+} {
+  const mode = opts?.projectLayer ?? "trust";
+  const projectLayerOff = mode === "off";
+  return {
+    mode,
+    globalDir: opts?.agentDir ?? resolveAgentDir(),
+    projectDir: join(input.cwd, ".pi", "steering"),
+    projectLayerEnabled: !projectLayerOff && input.isTrusted !== false,
+    projectLayerOff,
+    target: opts?.target ?? "laptop",
+  };
+}
+
+/**
+ * jiti's id-relative default cache resolution (prepareCacheDir) treats
+ * the instance id as a directory: for a file id like `<pkg>/src/loader.ts`
+ * it probes `<pkg>/src/node_modules` (never exists) and silently falls
+ * back to `${tmpdir}/jiti` — volatile (wiped on reboot → every pi
+ * process re-pays the ~1.2s cold transpile once), machine-wide shared
+ * and unbounded. Pin to the package's own `node_modules/.cache/jiti`
+ * when the package has a node_modules dir; fall back to jiti's default
+ * otherwise (status quo).
+ *
+ * Exported for tests — not part of the library's public API.
+ */
+export function resolveJitiCacheDir(moduleUrl: string): string | true {
+  if (!moduleUrl.startsWith("file://")) return true;
+  const pkgRoot = dirname(dirname(fileURLToPath(moduleUrl)));
+  const nm = join(pkgRoot, "node_modules");
+  try {
+    if (!existsSync(nm)) return true; // never create a stray node_modules
+    const dir = join(nm, ".cache", "jiti");
+    mkdirSync(dir, { recursive: true });
+    accessSync(dir, constants.W_OK);
+    return dir;
+  } catch {
+    return true; // read-only pnpm store etc. → jiti default (tmpdir), same as today
+  }
+}
+const JITI_CACHE_DIR = resolveJitiCacheDir(import.meta.url);
+
+const PACKAGE = "@cad0p/pi-steering";
+
+/**
+ * This package's own files by the names a config imports them under, read
+ * from its package.json's `exports`: `dist` when it is built, else
+ * `src`. Empty when the engine runs outside its package (bundled into
+ * another file).
+ */
+function ownModules(moduleUrl: string): Record<string, string> {
+  if (!moduleUrl.startsWith("file://")) return {};
+  const pkgRoot = dirname(dirname(fileURLToPath(moduleUrl)));
+  const manifest = join(pkgRoot, "package.json");
+  if (!existsSync(manifest)) return {};
+  const { name, exports } = JSON.parse(readFileSync(manifest, "utf8")) as {
+    name?: string;
+    exports: Record<string, { import: string }>;
+  };
+  if (name !== PACKAGE) return {};
+  return Object.fromEntries(
+    Object.entries(exports).map(([subpath, target]) => {
+      const built = join(pkgRoot, target.import);
+      const source = target.import
+        .replace("./dist/", "./src/")
+        .replace(/\.js$/, ".ts");
+      return [
+        PACKAGE + subpath.slice(1),
+        existsSync(built) ? built : join(pkgRoot, source),
+      ];
+    }),
+  );
+}
+
+/**
+ * Load a single config file (via jiti `evalModule`) and return its
+ * default export. The module MUST `export default` a
+ * {@link SteeringConfig} object — the loader does not accept
+ * module-namespace imports as a fallback, to keep the authoring
+ * contract unambiguous.
  *
  * Throws a scoped error when the import fails, when the module has no
  * default export, or when the default export isn't a plain object —
  * the caller surfaces these per-layer without bringing the whole
  * session down (a single bad layer shouldn't nuke the engine).
  *
- * Each call appends a unique `?t=<timestamp>` query string to the
- * import URL. Node's ESM module map is keyed on URL and persists for
- * the lifetime of the process, so a plain `await import(url)` returns
- * the cached module forever — even after `/reload` and even after
- * the file's content has changed (or, worse, after a previous load
- * threw, since failed loads are also cached). The cache-bust forces
- * Node to re-fetch and re-evaluate the file each call. See the
- * "Hot-reload" section in the README for the limits of this approach
- * (it does NOT bust transitively-imported plugin packages, which the
- * user config reaches via static `import` of bare specifiers like
- * `"pi-steering"` — those still require a full pi restart).
+ * Reload contract: a FRESH jiti instance is created per call (the
+ * per-instance parent cache starts empty, so nothing leaks between
+ * loads), and `moduleCache: false` keeps jiti from registering
+ * anything in `require.cache` — every load re-reads and re-evaluates
+ * the file from disk, INCLUDING everything the config transitively
+ * imports (sibling `.ts` / `.js` files, `node_modules` plugins).
+ * `fsCache` is a source-level cache only (transformed output, keyed
+ * by content hash) — it never affects reload semantics. The source
+ * string is evaluated fresh each call, so a failed load never
+ * poisons subsequent loads. Cache location contract: the directory
+ * is pinned to `<pkgRoot>/node_modules/.cache/jiti` when the package
+ * has a writable `node_modules` dir (see
+ * {@link resolveJitiCacheDir}), else jiti's default `${tmpdir}/jiti`
+ * fallback. The option is passed explicitly, so `JITI_FS_CACHE` env
+ * defaults are overridden either way — unchanged from before (the
+ * loader already passed `fsCache: true` explicitly; jiti's option
+ * merge gives userOptions precedence over env defaults).
+ *
+ * `async: true` is passed explicitly to `evalModule`: it wraps the
+ * module in an async function, so top-level `await` and dynamic
+ * `import()` inside configs work, and `evalModule` returns a Promise
+ * (hence the `await` below).
+ *
+ * jiti's default `interopDefault: true` wraps the module namespace in
+ * an interop Proxy, so NEITHER `"default" in mod` NOR `mod.default`
+ * reliably detects a real default export. The proxy's `get` trap
+ * falls back to the namespace (or a `{ default: … }` wrapper)
+ * whenever the real default is nullish, so `mod.default` is never
+ * `undefined`; and `in` falls through to the raw exports object,
+ * which OWNS a `default` key even for `export default undefined`.
+ * The only reliable signal is the own-property descriptor probe
+ * in {@link configFromModule} (`Object.getOwnPropertyDescriptor`): it
+ * bypasses the proxy's traps, sees the raw exports object, and yields `value: undefined`
+ * exactly when the source default is `undefined` (`export default
+ * null` throws inside evalModule before this guard runs).
+ *
+ * A config imports `defineConfig` from this package, and mostly has no
+ * copy of it: `pi install` and `pi-roam plugin install` put the package
+ * in a folder of their own, not above the project. So when nothing is
+ * found from the config's place, this package's own files answer
+ * ({@link ownModules}). A copy installed there keeps being used.
  */
 async function importConfigFile(path: string): Promise<SteeringConfig> {
-  const url = pathToFileURL(path).href;
-  /**
-   * Cache-bust query string. `process.hrtime.bigint()` returns
-   * monotonic nanoseconds since an arbitrary process-relative
-   * origin — each call returns a strictly greater value, even
-   * back-to-back within the same millisecond, so no two
-   * `importConfigFile` invocations ever share a URL. If a future
-   * Node version changes the cache-bust contract (e.g. ignores
-   * query strings on `file:` URLs), this will silently revert to
-   * the cached-forever behavior, and the integration tests in
-   * `loader.test.ts` will fail.
-   */
-  const bust = `${url.includes("?") ? "&" : "?"}t=${process.hrtime.bigint()}`;
-  const mod = (await import(url + bust)) as {
-    default?: unknown;
-  } & Record<string, unknown>;
+  // Fresh instance per load: per-instance parentCache is empty, and
+  // moduleCache: false keeps jiti from registering anything in
+  // require.cache — every load re-reads + re-evaluates from disk,
+  // including everything the config transitively imports.
+  const options = { moduleCache: false, fsCache: JITI_CACHE_DIR };
+  let jiti = createJiti(import.meta.url, options);
+  const installed = jiti.esmResolve(PACKAGE, {
+    parentURL: pathToFileURL(resolve(path)),
+    try: true,
+  });
+  if (installed === undefined) {
+    jiti = createJiti(import.meta.url, {
+      ...options,
+      alias: ownModules(import.meta.url),
+    });
+  }
+  const source = readFileSync(path, "utf8");
+  // async: true → async wrapper: top-level await + dynamic import()
+  // inside configs work; evalModule returns a Promise<module namespace>.
+  const mod = (await jiti.evalModule(source, {
+    // jiti takes no relative name, and PI_CODING_AGENT_DIR may be one.
+    filename: resolve(path),
+    async: true,
+  })) as object;
+  return configFromModule(mod);
+}
 
-  if (mod.default === undefined) {
+/**
+ * The default export of an evaluated config module, or a throw that says
+ * what is wrong with it. Shared with `sealed.ts`, so a config means the
+ * same thing whichever way it was loaded.
+ */
+export function configFromModule(mod: object): SteeringConfig {
+  // Probe the own property descriptor instead of `"default" in mod`
+  // or `mod.default`: jiti's interop wrapper (interopDefault: true)
+  // is a Proxy whose `get` trap fabricates a non-`undefined` value
+  // for nullish real defaults — `export default undefined` yields an
+  // object and a named-exports-only module yields the namespace, so
+  // the bare checks would never fire and the module would silently
+  // load as a config. `in` is no better: it falls through to the raw
+  // exports object, which DOES own a `default` key for `export
+  // default undefined`. The descriptor (which bypasses the proxy's
+  // traps) is the only signal that sees the raw exports object AND
+  // the true value of its `default` key.
+  const defaultDesc = Object.getOwnPropertyDescriptor(mod, "default");
+  if (defaultDesc === undefined || defaultDesc.value === undefined) {
     // Path is intentionally omitted from the message; the caller wraps
     // this throw in a `layer-import-failed` diagnostic whose own `path`
     // field is the single source of truth for the file location.
@@ -209,7 +641,7 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
         "`export default defineConfig({ ... })`.",
     );
   }
-  const candidate = mod.default;
+  const candidate = defaultDesc.value;
   if (
     candidate === null ||
     typeof candidate !== "object" ||
@@ -231,6 +663,17 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
  * to {@link buildConfig}, which expects inner-first so early entries
  * take precedence on collisions).
  *
+ * Trust gate: when `opts.projectLayerTrusted === false`, the project
+ * layer is SKIPPED entirely — no candidate scan beyond the
+ * `existsSync` probe, no stray-file scan, no coexistence diagnostic,
+ * no import (the gate precedes jiti eval, the loader's only
+ * code-execution surface). An `info`-class `layer-project-untrusted`
+ * diagnostic is emitted only when a project-layer config candidate
+ * exists (`findConfigFile(cwd, ".pi/steering").file !== null`), so
+ * an untrusted project without one produces no noise. The global
+ * layer loads unconditionally in every case. `projectLayerTrusted`
+ * undefined or `true` → exact pre-gate behavior.
+ *
  * Issues encountered along the way (per-layer import failure, dual
  * form coexistence, stray non-`.ts` file under the layer directory)
  * surface as structured {@link SteeringDiagnostic} entries on the
@@ -238,19 +681,123 @@ async function importConfigFile(path: string): Promise<SteeringConfig> {
  * — the bridge runtime owns the policy decision (throw vs. log) once
  * it has collected diagnostics from every source.
  *
- * @throws when Node is older than {@link MIN_NODE_MAJOR}.
+ * File identity: when both layers reach the same file (by realpath),
+ * it is imported once, as the global layer, and the project layer is
+ * left out silently. That happens with a global layer symlinked to the
+ * project layer's directory, a `PI_CODING_AGENT_DIR` pointing inside
+ * the checkout, or a shared `steering/` directory. Importing it twice
+ * would register its plugins and rules twice under the same names.
+ * It has to be the global one that stays: a config's relative imports
+ * resolve from the path it was reached by, so a project's link to the
+ * global file would pull in the project's files in place of the
+ * person's own.
  */
-export async function loadConfigs(cwd: string): Promise<{
+export async function loadConfigs(
+  cwd: string,
+  opts?: LoadConfigsOptions,
+): Promise<{
   layers: SteeringConfig[];
   diagnostics: SteeringDiagnostic[];
 }> {
-  assertNodeVersion();
-
   const layers: SteeringConfig[] = [];
   const diagnostics: SteeringDiagnostic[] = [];
-  await loadLayer(cwd, ".pi/steering", layers, diagnostics);
-  await loadLayer(resolveAgentDir(), "steering", layers, diagnostics);
+  const plan = resolveRuleLayers(
+    {
+      cwd,
+      ...(opts?.projectLayerTrusted !== undefined
+        ? { isTrusted: opts.projectLayerTrusted }
+        : {}),
+    },
+    {
+      ...(opts?.agentDir !== undefined ? { agentDir: opts.agentDir } : {}),
+      ...(opts?.projectLayer !== undefined
+        ? { projectLayer: opts.projectLayer }
+        : {}),
+      ...(opts?.target !== undefined ? { target: opts.target } : {}),
+    },
+  );
+  const target = plan.target;
+  const given = opts?.loadedLayers;
+  // An open process keeps the rules it started with across an update.
+  const globalDir = sessionAgentDir(plan.globalDir);
+  let projectLayers = 0;
+  if (plan.projectLayerOff) {
+    // Mode "off": the project layer is never probed, read or diagnosed
+    // (slice v1: the rules come from the root layer only).
+  } else if (!plan.projectLayerEnabled) {
+    // Gate: nothing of the project layer is inspected beyond the
+    // candidate probe — no stray scan, no coexistence diagnostic,
+    // no import. The coexistence diagnostic is intentionally NOT
+    // produced when untrusted (accepted, documented).
+    const hasProjectLayer =
+      given !== undefined
+        ? given.length > 0
+        : findConfigFile(cwd, ".pi/steering").file !== null;
+    if (hasProjectLayer) {
+      diagnostics.push({
+        type: "info",
+        kind: "layer-project-untrusted",
+        path: join(cwd, ".pi", "steering"),
+        message:
+          "project layer skipped (project untrusted); global layer still applies",
+      });
+    }
+  } else {
+    if (given !== undefined) {
+      for (const config of given) {
+        layers.push(filterConfigToTarget(config, target));
+      }
+    } else if (!sameConfigFile(cwd, globalDir)) {
+      await loadLayer(
+        cwd,
+        ".pi/steering",
+        layers,
+        diagnostics,
+        target,
+        "warning",
+      );
+    }
+    projectLayers = layers.length;
+  }
+  await loadLayer(
+    globalDir,
+    "steering",
+    layers,
+    diagnostics,
+    target,
+    // Never a warning: `failOnWarnings: false` in the project's file
+    // would then let a session run without the person's own rules.
+    "error",
+  );
+  // Add-only: the project layer keeps only what the
+  // root layer does not already name. Applied AFTER both imports and
+  // BEFORE the merge, so a clash never reaches buildConfig — the base
+  // rule and plugin stay, and the attempt leaves one plain info line.
+  if (plan.mode === "add-only" && layers.length > projectLayers) {
+    const base = layers[projectLayers] as SteeringConfig;
+    for (let i = 0; i < projectLayers; i++) {
+      layers[i] = addOnlyProjectLayer(
+        layers[i] as SteeringConfig,
+        base,
+        diagnostics,
+        join(cwd, ".pi", "steering"),
+      );
+    }
+  }
   return { layers, diagnostics };
+}
+
+/** Whether the project layer and the global layer are one file on disk. */
+function sameConfigFile(cwd: string, globalDir: string): boolean {
+  const project = findConfigFile(cwd, ".pi/steering").file;
+  const global = findConfigFile(globalDir, "steering").file;
+  if (project === null || global === null) return false;
+  try {
+    return realpathSync(project) === realpathSync(global);
+  } catch {
+    // Unlinked since the probe: each layer then loads, or fails, by itself.
+    return false;
+  }
 }
 
 /**
@@ -258,16 +805,20 @@ export async function loadConfigs(cwd: string): Promise<{
  * coexistence diagnostic, stray-file scan, dynamic import). Shared by
  * the project layer (`cwd` + `.pi/steering`) and the global layer
  * (`agentDir` + `steering`).
+ *
+ * `importFailure` is the severity of a file that can't be imported.
  */
 async function loadLayer(
   dir: string,
   slot: string,
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
+  target: RuleTarget,
+  importFailure: "error" | "warning",
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
-  if (diagnostic !== null) diagnostics.push(diagnostic);
   if (file === null) {
+    if (diagnostic !== null) diagnostics.push(diagnostic);
     // Surface stray files under `<slot>/` that the loader won't pick
     // up. Only check when the directory exists but has no `index.ts`
     // — otherwise a project without any steering directory would
@@ -285,15 +836,19 @@ async function loadLayer(
     }
     return;
   }
+  if (diagnostic !== null) diagnostics.push(diagnostic);
   try {
-    layers.push(await importConfigFile(file));
+    // Per-layer target filter, BEFORE the merge: what this machine does
+    // not carry never exists for the merger, so it cannot shadow a kept
+    // rule or raise a name collision (see filterConfigToTarget).
+    layers.push(filterConfigToTarget(await importConfigFile(file), target));
   } catch (err) {
     // Use err.message to drop the `Error: ` class prefix; native
     // runtime errors (jiti syntax errors) may embed their path inside
     // the message and we accept that duplication.
     const body = err instanceof Error ? err.message : String(err);
     diagnostics.push({
-      type: "warning",
+      type: importFailure,
       kind: "layer-import-failed",
       path: file,
       message: `failed to import: ${body}`,
@@ -307,8 +862,20 @@ async function loadLayer(
 
 /**
  * Collect plugins across layers, recording a diagnostic for each
- * cross-layer duplicate plugin name. First-registered wins (inner
- * layer is first — matches pi's project-local → global convention).
+ * duplicate plugin name. First-registered wins (inner layer is first —
+ * matches pi's project-local → global convention).
+ *
+ * Two shapes, deliberately different severities:
+ *   - CROSS-LAYER duplicate (the project layer and the global layer
+ *     both register `name`): a warning with `escalates: false`. The
+ *     inner copy runs, the outer is dropped, and the engine keeps
+ *     going — strict mode must never turn "the same plugin is declared
+ *     twice" into a session with no steering at all. This is the
+ *     documented shadowing path, and the shape a shared plugin file
+ *     imported by both layers produces.
+ *   - WITHIN-LAYER duplicate (one config lists `name` twice): an
+ *     authoring mistake, so the warning keeps its escalating
+ *     severity.
  *
  * The caller is responsible for unioning `config.disabledPlugins`
  * across layers and passing the result as `disabledPlugins` (see
@@ -330,14 +897,32 @@ function mergePlugins(
   const out: Plugin[] = [];
   for (const layer of layers) {
     if (!layer.plugins) continue;
+    const seenInLayer = new Set<string>();
     for (const plugin of layer.plugins) {
+      const duplicateInLayer = seenInLayer.has(plugin.name);
+      seenInLayer.add(plugin.name);
       if (seen.has(plugin.name)) {
         if (!disabledPlugins.has(plugin.name)) {
-          diagnostics.push({
-            type: "warning",
-            kind: "plugin-name-collision",
-            message: `duplicate plugin "${plugin.name}"; keeping first-registered entry.`,
-          });
+          diagnostics.push(
+            duplicateInLayer
+              ? {
+                  type: "warning",
+                  kind: "plugin-name-collision",
+                  message:
+                    `duplicate plugin "${plugin.name}" within a single ` +
+                    "config layer; keeping the first-registered entry.",
+                }
+              : {
+                  type: "warning",
+                  kind: "plugin-name-collision",
+                  // Documented shadowing, not an authoring mistake: the
+                  // inner copy runs, the engine keeps running.
+                  escalates: false,
+                  message:
+                    `duplicate plugin "${plugin.name}"; the inner (project) ` +
+                    "copy is used and the outer one is ignored.",
+                },
+          );
         }
         continue;
       }
@@ -354,9 +939,11 @@ function mergePlugins(
  * "first layer that mentions a given rule name wins for its slot".
  *
  * Records a diagnostic on duplicate names WITHIN a single layer
- * (authoring mistake) — mirrors {@link mergeObservers}. Cross-layer
- * collisions stay silent: overriding a rule by name is the documented
- * customization path.
+ * (authoring mistake, escalating) — mirrors {@link mergeObservers}.
+ * Cross-layer shadowing records `rule-shadowed` with
+ * `escalates: false`: the inner declaration is the one that runs,
+ * which is the documented customization path, so it is reported
+ * without ever being fatal.
  *
  * Disabled rules are merged but exempt from collision detection (see
  * {@link mergePlugins} for rationale).
@@ -384,9 +971,23 @@ function mergeRules(
         continue;
       }
       seenInLayer.add(rule.name);
-      if (!byName.has(rule.name)) {
-        byName.set(rule.name, rule);
+      if (byName.has(rule.name)) {
+        // Cross-layer: the inner declaration already claimed the slot
+        // and is the one that runs. Reported, never escalated.
+        if (!disabledRules.has(rule.name)) {
+          diagnostics.push({
+            type: "warning",
+            kind: "rule-shadowed",
+            escalates: false,
+            message:
+              `rule "${rule.name}" is declared by both layers; the inner ` +
+              "(project) declaration is the one that runs, the outer one " +
+              "is ignored.",
+          });
+        }
+        continue;
       }
+      byName.set(rule.name, rule);
     }
   }
   return [...byName.values()];
@@ -395,8 +996,9 @@ function mergeRules(
 /**
  * Merge observers across layers — inner layer's observer name
  * overrides outer. Records a diagnostic on duplicate names WITHIN a
- * single layer (authoring mistake); cross-layer overrides are silent
- * (intentional customization).
+ * single layer (authoring mistake, escalating); cross-layer shadowing
+ * records `observer-shadowed` with `escalates: false` — the inner
+ * observer is the one that runs, reported without being fatal.
  */
 function mergeObservers(
   layers: readonly SteeringConfig[],
@@ -416,9 +1018,19 @@ function mergeObservers(
         continue;
       }
       seenInLayer.add(obs.name);
-      if (!byName.has(obs.name)) {
-        byName.set(obs.name, obs);
+      if (byName.has(obs.name)) {
+        diagnostics.push({
+          type: "warning",
+          kind: "observer-shadowed",
+          escalates: false,
+          message:
+            `observer "${obs.name}" is declared by both layers; the inner ` +
+            "(project) declaration is the one that runs, the outer one " +
+            "is ignored.",
+        });
+        continue;
       }
+      byName.set(obs.name, obs);
     }
   }
   return [...byName.values()];
@@ -475,7 +1087,7 @@ function mergeExemptions(
  */
 export function mergeBool(
   layers: readonly SteeringConfig[],
-  key: "defaultNoOverride" | "disableDefaults" | "failOnWarnings",
+  key: "defaultNoOverride" | "failOnWarnings",
 ): boolean | undefined {
   for (const layer of layers) {
     const v = layer[key];
@@ -524,25 +1136,23 @@ function detectTrackerNameCollisions(
 
 /**
  * Merge `layers` (inner-first) into a single effective
- * {@link SteeringConfig}. An optional `defaults` config is treated as
- * the OUTERMOST layer — its fields apply when no real layer specifies
- * them, otherwise real layers override.
+ * {@link SteeringConfig}. There are no engine-injected defaults
+ * (issue #72): the merged config contains exactly what the layers
+ * declare.
  *
- * Cross-layer plugin name collisions, within-layer rule + observer
- * name collisions, and cross-layer tracker name collisions surface
- * as structured {@link SteeringDiagnostic} entries on the returned
- * object. Predicate-key + tracker-extension collisions are detected
+ * Duplicate plugin names (cross-layer, and within one layer),
+ * cross-layer rule + observer shadowing, within-layer rule + observer
+ * name collisions, and cross-layer tracker name collisions surface as
+ * structured {@link SteeringDiagnostic} entries on the returned
+ * object. The cross-layer kinds carry `escalates: false`. Predicate-key + tracker-extension collisions are detected
  * in `resolvePlugins`, not here — buildConfig handles cross-layer and
  * within-layer name-collision shapes only.
  */
-export function buildConfig(
-  layers: readonly SteeringConfig[],
-  defaults?: SteeringConfig,
-): { config: SteeringConfig; diagnostics: SteeringDiagnostic[] } {
-  // Build the effective inner-first layer list. `defaults` goes at
-  // the END (outermost position) so inner real layers override it.
+export function buildConfig(layers: readonly SteeringConfig[]): {
+  config: SteeringConfig;
+  diagnostics: SteeringDiagnostic[];
+} {
   const effective: SteeringConfig[] = [...layers];
-  if (defaults !== undefined) effective.push(defaults);
 
   const diagnostics: SteeringDiagnostic[] = [];
 
@@ -576,8 +1186,6 @@ export function buildConfig(
   if (defaultNoOverride !== undefined) {
     out.defaultNoOverride = defaultNoOverride;
   }
-  const disableDefaults = mergeBool(effective, "disableDefaults");
-  if (disableDefaults !== undefined) out.disableDefaults = disableDefaults;
   const failOnWarnings = mergeBool(effective, "failOnWarnings");
   if (failOnWarnings !== undefined) out.failOnWarnings = failOnWarnings;
 
@@ -588,6 +1196,8 @@ export function buildConfig(
  * Convenience: load all layers for `cwd`, run the loader-side merge
  * (`buildConfig`), then the plugin merger (`resolvePlugins`) with
  * user-config rule + observer name validation between the two passes.
+ * `opts` is forwarded to {@link loadConfigs} unchanged (trust-gate
+ * parity for embedders — see {@link LoadConfigsOptions}).
  * Diagnostics from every surface flow into a single returned array,
  * so an external embedder writing their own bridge or pre-flight
  * check sees the SAME diagnostic stream the production runtime sees
@@ -602,18 +1212,17 @@ export function buildConfig(
  * diagnostics; embedders apply their own throw + warning policy.
  * See `failOnWarnings` on {@link SteeringConfig} for production-
  * faithful pre-flight semantics.
- *
- * @throws when Node < {@link MIN_NODE_MAJOR} (propagated from
- * `loadConfigs`).
  */
 export async function loadSteeringConfig(
   cwd: string,
-  defaults?: SteeringConfig,
+  opts?: LoadConfigsOptions,
 ): Promise<{ config: SteeringConfig; diagnostics: SteeringDiagnostic[] }> {
-  const { layers, diagnostics: loaderDiagnostics } = await loadConfigs(cwd);
+  const { layers, diagnostics: loaderDiagnostics } = await loadConfigs(
+    cwd,
+    opts,
+  );
   const { merged, diagnostics: mergeAndResolveDiagnostics } = runMergerPipeline(
     layers,
-    defaults,
     EVALUATOR_BUILTIN_TRACKERS,
   );
   return {

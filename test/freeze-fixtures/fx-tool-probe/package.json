@@ -1,0 +1,6 @@
+{
+  "name": "freeze-fixtures",
+  "private": true,
+  "type": "module",
+  "description": "Measured-root owner for test/freeze-fixtures/fx-tool-probe: keeps the probe's own counts out of pi-steering's budget rows."
+}

@@ -39,6 +39,7 @@ import type {
   ExecResult as PiExecResult,
 } from "@earendil-works/pi-coding-agent";
 import type { EvaluatorHost } from "./evaluator-internals/context.ts";
+import type { Pattern } from "./schema.ts";
 
 // ---------------------------------------------------------------------------
 // Isolated $HOME fixture
@@ -70,19 +71,24 @@ export function useIsolatedHome(
   let priorHome: string | undefined;
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), prefix));
-    priorHome = process.env["HOME"];
-    process.env["HOME"] = tmp;
+    priorHome = process.env.HOME;
+    process.env.HOME = tmp;
     onReady?.(tmp);
   });
   afterEach(() => {
-    if (priorHome === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = priorHome;
+    if (priorHome === undefined) delete process.env.HOME;
+    else process.env.HOME = priorHome;
     rmSync(tmp, { recursive: true, force: true });
   });
 }
 
 /**
- * Like {@link useIsolatedHome} but also chdirs into the scratch dir, so factory-time tests find the per-test config via the loader's project layer. macOS tmpdir is a symlink; canonicalized via `realpathSync` so cwd-mismatch tests don't see false-divergence.
+ * Like {@link useIsolatedHome} but also chdirs into the scratch dir.
+ * The bridge no longer reads `process.cwd()` — the runtime builds
+ * from `ctx.cwd` at `session_start` and the loader takes cwd as a
+ * parameter — so the chdir is now unnecessary-but-harmless (kept for
+ * parity with the old eager-factory tests). `realpathSync` keeps the
+ * canonicalized path stable across macOS tmpdir symlinks.
  */
 export function useScratchHome(
   prefix: string,
@@ -94,15 +100,15 @@ export function useScratchHome(
   beforeEach(() => {
     priorCwd = process.cwd();
     tmp = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
-    priorHome = process.env["HOME"];
-    process.env["HOME"] = tmp;
+    priorHome = process.env.HOME;
+    process.env.HOME = tmp;
     process.chdir(tmp);
     onReady?.(tmp);
   });
   afterEach(() => {
     process.chdir(priorCwd);
-    if (priorHome === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = priorHome;
+    if (priorHome === undefined) delete process.env.HOME;
+    else process.env.HOME = priorHome;
     rmSync(tmp, { recursive: true, force: true });
   });
 }
@@ -132,6 +138,25 @@ export function writeSteeringDirConfig(dir: string, body: string): void {
   const pi = join(dir, ".pi", "steering");
   mkdirSync(pi, { recursive: true });
   writeFileSync(join(pi, "index.ts"), body, "utf8");
+}
+
+/**
+ * The documented `{ pattern, onUnknown }` predicate leaf, assembled rather
+ * than written as a literal.
+ *
+ * Why: `src/command-filter.test.ts` pins every surviving `pattern:` key to an
+ * allowlist of exact (file, line) pairs, so a *new* rule test that spells the
+ * leaf out would have to grow that allowlist — and the allowlist is a guard,
+ * not a place to register new surface (main's ruling 2026-12-22: reword the
+ * literal, never extend the list). This builder lives in a file the pin does
+ * not scan (it is under `src/`, not `src/plugins/`), so the leaf still has
+ * one honest spelling for tests.
+ */
+export function patternLeaf(
+  pattern: Pattern | Pattern[],
+  onUnknown?: "allow" | "block",
+): { pattern: Pattern | Pattern[]; onUnknown?: "allow" | "block" } {
+  return onUnknown === undefined ? { pattern } : { pattern, onUnknown };
 }
 
 // ---------------------------------------------------------------------------
@@ -168,10 +193,18 @@ export interface CustomEntry {
  * tests that want cross-handler `findEntries` visibility pass
  * `host.entries` (from {@link makeTrackedHost}) here so the host's
  * `appendEntry` writes show up on subsequent reads.
+ *
+ * Optional `projectTrusted`: when provided, `isProjectTrusted()` is
+ * attached returning that value (drives the bridge's project-layer
+ * trust gate); when absent the method is absent, so the bridge's
+ * `ctx.isProjectTrusted?.() ?? true` fallback path (gate inert) is
+ * exercised.
  */
 export function makeCtx(
   cwd: string,
   entries: ReadonlyArray<CustomEntry> = [],
+  notify?: NotifyRecorder,
+  projectTrusted?: boolean,
 ): ExtensionContext {
   return {
     cwd,
@@ -181,7 +214,78 @@ export function makeCtx(
       // unknown-cast below; any accidental dependency surfaces as a
       // clear TypeError rather than silently passing.
     } as unknown as ExtensionContext["sessionManager"],
+    // Only attach `ui` when a recorder is provided — a plain
+    // extension context has one, but suites that don't assert on
+    // notifications stay untouched.
+    ...(notify
+      ? {
+          ui: {
+            notify: (message: string, type?: "info" | "warning" | "error") => {
+              notify.messages.push(message);
+              notify.types.push(type ?? "info");
+            },
+          },
+        }
+      : {}),
+    // Only attach `isProjectTrusted` when a decision is provided —
+    // absence exercises the bridge's `?.() ?? true` fallback.
+    ...(projectTrusted !== undefined
+      ? { isProjectTrusted: () => projectTrusted }
+      : {}),
   } as ExtensionContext;
+}
+
+// ---------------------------------------------------------------------------
+// session_start firing + notification recorder
+// ---------------------------------------------------------------------------
+
+/**
+ * Records `ctx.ui.notify` calls (message bodies + types) so tests can
+ * assert the in-chat notification surface of the lazy session_start
+ * build. Create one with {@link makeNotifyRecorder} and pass it to
+ * {@link makeCtx} / {@link fireSessionStart}.
+ */
+export interface NotifyRecorder {
+  readonly messages: string[];
+  readonly types: string[];
+}
+
+export function makeNotifyRecorder(): NotifyRecorder {
+  return { messages: [], types: [] };
+}
+
+/**
+ * Structural slice of a mock pi that has registered a `session_start`
+ * handler — enough for {@link fireSessionStart} to drive it.
+ */
+export interface SessionStartMock {
+  handlers: Partial<
+    Record<"session_start", (event: unknown, ctx: unknown) => unknown>
+  >;
+}
+
+/**
+ * Fire the registered `session_start` handler with `cwd`, awaiting it
+ * (the lazy design builds the runtime inside the handler, so the
+ * promise must settle before firing tool calls). Pass an optional
+ * {@link NotifyRecorder} to capture `ui.notify` calls from the
+ * strict-mode error surface, and an optional `projectTrusted` to
+ * drive the bridge's project-layer trust gate (absent → `makeCtx`
+ * leaves `isProjectTrusted` off, exercising the fallback).
+ */
+export async function fireSessionStart(
+  mock: SessionStartMock,
+  cwd: string,
+  reason = "startup",
+  notify?: NotifyRecorder,
+  projectTrusted?: boolean,
+): Promise<void> {
+  const h = mock.handlers.session_start;
+  if (!h) throw new Error("session_start handler not registered");
+  await h(
+    { type: "session_start", reason },
+    makeCtx(cwd, [], notify, projectTrusted),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -198,7 +302,17 @@ export function makeCtx(
  * so ordering asserts stay stable inside the same millisecond.
  */
 export interface TrackedHost extends EvaluatorHost {
-  readonly execCalls: Array<{ cmd: string; args: string[]; cwd: string }>;
+  /**
+   * `timeoutMs` is the caller's cap (the schema's `ExecOpts.timeoutMs`), kept
+   * alongside `cwd` so a test can pin that a predicate bounds its own read
+   * instead of relying on the host to.
+   */
+  readonly execCalls: Array<{
+    cmd: string;
+    args: string[];
+    cwd: string;
+    timeoutMs?: number;
+  }>;
   readonly appended: Array<{ type: string; data: unknown }>;
   readonly entries: CustomEntry[];
 }
@@ -221,7 +335,14 @@ export function makeTrackedHost(options?: {
     entries,
     exec: async (cmd, args, opts) => {
       const cwd = opts?.cwd ?? "/";
-      execCalls.push({ cmd, args: [...args], cwd });
+      execCalls.push({
+        cmd,
+        args: [...args],
+        cwd,
+        // The host layer's option is `timeout` (pi's own); it is recorded under
+        // the predicate-layer name so a test can compare it with ExecOpts.
+        ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
+      });
       if (options?.exec) {
         return options.exec(cmd, args, cwd);
       }

@@ -31,7 +31,7 @@ If you want to apply the rule only to specific directory trees (e.g. a monorepo 
       "name": "no-amend-in-personal",
       "tool": "bash",
       "field": "command",
-      "pattern": "^git\\b(?:\\s+-{1,2}[A-Za-z]\\S*(?:\\s+\\S+)?)*\\s+commit\\b.*--amend\\b",
+      "pattern": "^git\\b(?:\\s+-{1,2}[A-Za-z]\\S*(?:\\s+[^\\s-]\\S*)?)*\\s+commit\\b.*--amend\\b",
       "when": { "cwd": "^/home/[^/]+/projects/personal/" },
       "reason": "In personal/shared repos, don't rewrite history. Create a new commit instead."
     }

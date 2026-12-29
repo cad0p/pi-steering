@@ -17,7 +17,10 @@
  */
 
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import * as path from "node:path";
 import { describe, it } from "node:test";
+import { commandFromInput } from "./helpers/command.ts";
 import type {
   Observer,
   Plugin,
@@ -26,32 +29,58 @@ import type {
   PredicateHandler,
   Rule,
   SteeringConfig,
+  SteeringDiagnostic,
+  TopLevelWhenClause,
   WhenClause,
 } from "./schema.ts";
 
 describe("schema: shape smoke tests", () => {
-  it("Rule accepts a minimal bash rule with a string pattern", () => {
+  it("Rule accepts a minimal bash rule with command:", () => {
     const rule: Rule = {
       name: "test",
       tool: "bash",
-      field: "command",
-      pattern: "^git push --force",
+      command: "git",
       reason: "nope",
     };
     assert.equal(rule.name, "test");
   });
 
-  it("Rule accepts RegExp in pattern / requires / unless", () => {
+  it("Rule rejects `pattern:` on bash rules (removed, issue #117)", () => {
     const rule: Rule = {
       name: "regex-rule",
       tool: "bash",
-      field: "command",
+      command: "git",
+      // @ts-expect-error — bash rules carry no `pattern` (write/edit only).
       pattern: /^git push/,
       requires: /--force/,
       unless: /--force-with-lease/,
       reason: "nope",
     };
-    assert.ok(rule.pattern instanceof RegExp);
+    assert.ok(rule.requires instanceof RegExp);
+  });
+
+  it("Rule rejects `field:` on bash rules (absorbed by command:, issue #117)", () => {
+    const rule: Rule = {
+      name: "field-rule",
+      tool: "bash",
+      command: "git",
+      // @ts-expect-error — bash rules carry no `field`.
+      field: "command",
+      reason: "nope",
+    };
+    assert.equal(rule.name, "field-rule");
+  });
+
+  it("Rule accepts RegExp in requires / unless (transient allowlist)", () => {
+    const rule: Rule = {
+      name: "regex-rule",
+      tool: "bash",
+      command: "git",
+      requires: /--force/,
+      unless: /--force-with-lease/,
+      reason: "nope",
+    };
+    assert.ok(rule.requires instanceof RegExp);
   });
 
   it("Rule accepts PredicateFn in requires / unless", () => {
@@ -59,8 +88,7 @@ describe("schema: shape smoke tests", () => {
     const rule: Rule = {
       name: "fn-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       requires: always,
       unless: async (ctx) => ctx.tool === "bash",
       reason: "nope",
@@ -77,6 +105,24 @@ describe("schema: shape smoke tests", () => {
     assert.ok(w1.cwd !== undefined);
     assert.ok(w2.cwd !== undefined);
     assert.ok(w3.cwd !== undefined);
+  });
+
+  it("TopLevelWhenClause accepts subcommand/flag ARGV leaves (issue #90)", () => {
+    const w: TopLevelWhenClause = {
+      subcommand: "push",
+      flag: {
+        anyOf: [{ aliases: ["--force"], takesValue: false }],
+      },
+    };
+    const spread: TopLevelWhenClause = {
+      subcommand: {
+        anyOf: [["s3", "ls"], "push"],
+        onUnknown: "block",
+      },
+    };
+    assert.ok(w.subcommand !== undefined);
+    assert.ok(w.flag !== undefined);
+    assert.ok(spread.subcommand !== undefined);
   });
 
   it("WhenClause.condition accepts a PredicateFn", () => {
@@ -130,8 +176,7 @@ describe("schema: shape smoke tests", () => {
         {
           name: "r",
           tool: "bash",
-          field: "command",
-          pattern: /^x/,
+          command: "x",
           reason: "n",
         },
       ],
@@ -166,16 +211,14 @@ describe("schema: shape smoke tests", () => {
     const inline: Rule = {
       name: "inline-obs",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "x",
       reason: "r",
       observer: { name: "o", onResult: () => {} },
     };
     const byName: Rule<"o"> = {
       name: "by-name",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "x",
       reason: "r",
       observer: "o",
     };
@@ -187,8 +230,7 @@ describe("schema: shape smoke tests", () => {
     const rule: Rule = {
       name: "self-marker",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "x",
       reason: "r",
       writes: ["cr-attempted"],
       onFire: (ctx) => {
@@ -208,15 +250,15 @@ describe("schema: shape smoke tests", () => {
     assert.deepEqual(obs.writes, ["ws-sync-done", "ws-sync-failed"]);
   });
 
-  it("WhenClause.happened accepts the { event, in } shape", () => {
+  it("WhenClause.missing accepts the { event, in } shape", () => {
     const loop: WhenClause = {
-      happened: { event: "ws-sync-done", in: "agent_loop" },
+      missing: { event: "ws-sync-done", in: "agent_loop" },
     };
     const session: WhenClause = {
-      happened: { event: "welcome-shown", in: "session" },
+      missing: { event: "welcome-shown", in: "session" },
     };
-    assert.equal(loop.happened?.event, "ws-sync-done");
-    assert.equal(session.happened?.in, "session");
+    assert.equal(loop.missing?.event, "ws-sync-done");
+    assert.equal(session.missing?.in, "session");
   });
 
   it("SteeringConfig accepts every top-level field", () => {
@@ -224,12 +266,26 @@ describe("schema: shape smoke tests", () => {
       defaultNoOverride: true,
       disabledRules: ["no-force-push"],
       disabledPlugins: ["git"],
-      disableDefaults: false,
       plugins: [],
       rules: [],
       observers: [],
     };
     assert.equal(cfg.defaultNoOverride, true);
+  });
+
+  it("SteeringDiagnostic accepts info severity + layer-project-untrusted kind", () => {
+    // Pins the trust-gate addition to the type union: info-class
+    // diagnostics are normal-behavior breadcrumbs, never escalate.
+    const diag: SteeringDiagnostic = {
+      type: "info",
+      kind: "layer-project-untrusted",
+      path: "/proj/.pi/steering",
+      message:
+        "project layer skipped (project untrusted); global layer still applies",
+    };
+    assert.equal(diag.type, "info");
+    assert.equal(diag.kind, "layer-project-untrusted");
+    assert.equal(diag.path, "/proj/.pi/steering");
   });
 
   it("PredicateContext exposes the documented surface", () => {
@@ -238,8 +294,10 @@ describe("schema: shape smoke tests", () => {
       cwd: "/",
       tool: "bash",
       input: { tool: "bash", command: "echo" },
+      command: commandFromInput({ tool: "bash", command: "echo" }),
       agentLoopIndex: 0,
       exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      readFile: async () => null,
       appendEntry: () => {},
       findEntries: () => [],
     };
@@ -255,5 +313,62 @@ describe("package-root exports", () => {
     // import time, not at runtime.
     const rootExports = await import("./index.ts");
     assert.equal(rootExports.AGENT_LOOP_INDEX_KEY, "_agentLoopIndex");
+  });
+});
+
+describe("collapse pins (issue #110: two-list seam is gone, not deprecated)", () => {
+  it("CLIDescriptor carries flags only (no legacy valueConsumingFlags key)", async () => {
+    const { GIT_CLI_DESCRIPTOR } = await import("./plugins/git/descriptors.ts");
+    assert.equal(
+      "valueConsumingFlags" in (GIT_CLI_DESCRIPTOR as object),
+      false,
+    );
+    assert.ok("flags" in (GIT_CLI_DESCRIPTOR as object));
+  });
+
+  it("FlagLookupOptions is deleted from flags.ts and the root (no remnant export)", async () => {
+    const flagsMod = await import("./helpers/flags.ts");
+    assert.equal("FlagLookupOptions" in flagsMod, false);
+    const root = await import("./index.ts");
+    assert.equal("FlagLookupOptions" in root, false);
+  });
+
+  it("no gluedShorts field anywhere (glue derives, never listed)", async () => {
+    // Structural: the git descriptor carries no glue list; derivation
+    // lives in arity.ts only. (Full `grep -r` sweep recorded in the PR.)
+    const { GIT_CLI_DESCRIPTOR } = await import("./plugins/git/descriptors.ts");
+    assert.equal("gluedShorts" in (GIT_CLI_DESCRIPTOR as object), false);
+    const arityMod = await import("./arity.ts");
+    assert.equal(typeof arityMod.deriveFlagSets, "function");
+  });
+});
+
+describe("collapse pins (issue #115: bundleAware is gone, not deprecated)", () => {
+  it("no bundleAware remnants in non-test sources or README", () => {
+    // Deleted means deleted: the per-call-site bundle opt-in is gone
+    // (bundling derives from the flag table), so the channel name must
+    // not appear outside `*.test.ts` (behavioral pins) and the git
+    // history. Scans every non-test `src/**/*.ts` plus the README.
+    const here = import.meta.dirname;
+    const hits: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const full = path.join(dir, name);
+        if (statSync(full).isDirectory()) {
+          walk(full);
+          continue;
+        }
+        if (!full.endsWith(".ts") || full.endsWith(".test.ts")) continue;
+        if (readFileSync(full, "utf8").includes("bundleAware")) {
+          hits.push(path.relative(here, full));
+        }
+      }
+    };
+    walk(here);
+    const readme = path.join(here, "..", "README.md");
+    if (readFileSync(readme, "utf8").includes("bundleAware")) {
+      hits.push("README.md");
+    }
+    assert.deepEqual(hits, []);
   });
 });

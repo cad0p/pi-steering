@@ -9,23 +9,33 @@
  * Registers (in the terms of `Plugin`):
  *
  *   - `predicates`         - `branch`, `upstream`, `commitsAhead`,
- *                             `hasStagedChanges`, `isClean`, `remote`.
- *                             See `./predicates.ts` for the arg
- *                             shapes each handler accepts.
+ *                             `hasStagedChanges`, `isClean`,
+ *                             `isForcePush`, `isFirstCommit`, `remote`.
+ *                             See the per-item files under
+ *                             `./predicates/` for the arg shapes each
+ *                             handler accepts.
  *   - `rules`              - `no-main-commit-github` (github-flavored,
  *                             first-match-wins) + `no-main-commit`
- *                             (generic fallback). Both overridable.
- *                             Users disable via
+ *                             (generic fallback). Both non-overridable
+ *                             (issue #79): no inline override escape
+ *                             hatch; users disable via
  *                             `disabledRules: ["no-main-commit"]` /
  *                             `["no-main-commit-github"]` or opt out
  *                             of the whole plugin with
  *                             `disabledPlugins: ["git"]`.
+ *                             Plus the destructive-command rails
+ *                             migrated from the engine's former
+ *                             default-rule bundle (issue #72):
+ *                             `no-force-push` (sealed, issue #65 —
+ *                             every remote-history-rewrite form) and
+ *                             `no-hard-reset`. Both override-comment
+ *                             eligible.
  *   - `trackers.branch`    - sequential `git checkout` / `git switch`
- *                             branch tracker. See `./branch-tracker.ts`.
+ *                             branch tracker. See `./trackers/branch-tracker.ts`.
  *   - `trackerExtensions.cwd.git`
  *                            - per-command `--git-dir=` / `--work-tree=`
  *                              parser layered on the core cwd tracker.
- *                              See `./cwd-extensions.ts`.
+ *                              See `./trackers/cwd-extensions.ts`.
  *
  * Also re-exported as composable building blocks for downstream
  * plugins (e.g. RDS-style multi-package `cr --all` scans that need
@@ -37,24 +47,25 @@
  *   - `getStagedChanges(ctx, cwd?)`     — boolean or `null`
  *   - `getWorkingTreeClean(ctx, cwd?)`  — boolean or `null`
  *   - `getRemoteUrl(ctx, cwd?)`         — origin URL or `null`
+ *   - `isFirstCommit`                   — predicate handler: would this
+ *                                          command create the repository's
+ *                                          first commit?
  *   - `walkerString(value)`             — walker-sentinel narrowing
  *                                          helper for plugin-author
  *                                          predicates
  *   - `NO_CHECKOUT_IN_CHAIN`            — branch-tracker fall-through
  *                                          sentinel
- *   - `GIT_COMMIT_PATTERN`              — shared `git commit` regex
- *                                          source used by both
- *                                          commit-on-main rules
  *   - `PROTECTED_BRANCH_PATTERN`         — shared protected-branch
  *                                          regex (main / master /
  *                                          mainline / trunk) used by
  *                                          both commit-on-main rules
  *
- * See `./git-ops.ts` for the helper contract (all collapse failure
- * modes to `null`; caller decides what to do with it).
+ * See `./helpers/git-ops.ts` for the helper contract (all collapse
+ * failure modes to `null`; caller decides what to do with it).
  *
- * Opt-in since the v0.1.x monorepo split: `DEFAULT_PLUGINS` is empty,
- * so this plugin is registered ONLY when the user declares it:
+ * Opt-in: there are NO engine-injected default plugins or rules
+ * (issue #72), so this plugin is registered ONLY when the user
+ * declares it:
  *
  * ```ts
  * import gitPlugin from "@cad0p/pi-steering/plugins/git";
@@ -63,11 +74,12 @@
  *
  * Declaring it explicitly also feeds its rule / predicate names into
  * `defineConfig`'s type unions (typo-checking on `disabledRules` /
- * `disabledPlugins`); relying on a default would silently widen the
- * union and let typos through.
+ * `disabledPlugins`); an undeclared plugin's names are NOT in the
+ * inferred union, so typos surface as compile errors instead of
+ * silent no-ops.
  *
- * Tests build configs via `loadHarness({ includeDefaults: false })`
- * and pass the plugin explicitly.
+ * Tests construct configs explicitly and pass the plugin in the
+ * `plugins` array.
  *
  * ## Note for plugin authors
  *
@@ -78,17 +90,29 @@
  */
 
 import type { Tracker } from "@cad0p/unbash-walker";
-import type { DEFAULT_PLUGINS } from "../../defaults.ts";
 import type {
+  AnyPredicateHandler,
   BuiltInWhenLeaves,
   Patterns,
   Plugin,
   PredicateShape,
+  Rule,
 } from "../../schema.ts";
-import { branchTracker } from "./branch-tracker.ts";
-import { gitCwdExtensions } from "./cwd-extensions.ts";
-import { predicates } from "./predicates.ts";
-import { rules } from "./rules.ts";
+import { GIT_CLI_DESCRIPTOR } from "./descriptors.ts";
+import { branch } from "./predicates/branch.ts";
+import { commitsAhead } from "./predicates/commits-ahead.ts";
+import { isFirstCommit } from "./predicates/first-commit.ts";
+import { hasStagedChanges } from "./predicates/has-staged-changes.ts";
+import { isClean } from "./predicates/is-clean.ts";
+import { isForcePush } from "./predicates/is-force-push.ts";
+import { remote } from "./predicates/remote.ts";
+import { upstream } from "./predicates/upstream.ts";
+import { noForcePush } from "./rules/no-force-push.ts";
+import { noHardReset } from "./rules/no-hard-reset.ts";
+import { noMainCommit } from "./rules/no-main-commit.ts";
+import { noMainCommitGithub } from "./rules/no-main-commit-github.ts";
+import { branchTracker } from "./trackers/branch-tracker.ts";
+import { gitCwdExtensions } from "./trackers/cwd-extensions.ts";
 
 declare global {
   /**
@@ -176,8 +200,80 @@ declare global {
       number,
       { eq?: number; gt?: number; lt?: number; wrt?: string }
     >;
+
+    /**
+     * `when.isForcePush` — match `git push` refs carrying ANY force
+     * signal (`--force` / `-f` / `--force-with-lease` /
+     * `--force-if-includes` / `--mirror`, bundled shorts included,
+     * or a leading-`+` refspec). Boolean leaf; spreadBase
+     * auto-detects to `{ value: boolean }`.
+     */
+    isForcePush: PredicateShape<boolean>;
+
+    /**
+     * `when.isFirstCommit` — `true` when running this command would
+     * create its repository's FIRST commit: the repository `branch`
+     * reads is a plain, non-bare, non-shallow working tree with no
+     * commit reachable from any ref, no `HEAD` reflog, and no remote,
+     * and the command amends nothing and selects no repository through
+     * the environment. Boolean leaf; spreadBase auto-detects to
+     * `{ value: boolean }`. `"unknown"` whenever a clause cannot be
+     * read — the rule body then blocks. See
+     * `./predicates/first-commit.ts` for the full clause list.
+     */
+    isFirstCommit: PredicateShape<boolean>;
   }
 }
+
+/**
+ * Predicate handlers the git plugin registers under
+ * `Plugin.predicates`. Keys become the `when.<key>` slots rule authors
+ * see.
+ *
+ * Typed as `Record<string, AnyPredicateHandler>` to match
+ * {@link Plugin.predicates} at the registry boundary — each handler's
+ * concrete argument shape is preserved in its own module, and
+ * consumers can import `commitsAhead`, `isClean`, etc. directly when
+ * they want the narrow type.
+ */
+export const predicates: Record<string, AnyPredicateHandler> = {
+  branch,
+  upstream,
+  commitsAhead,
+  hasStagedChanges,
+  isClean,
+  isForcePush,
+  isFirstCommit,
+  remote,
+};
+
+/**
+ * Rules for the git plugin.
+ *
+ * **Order matters — first-match-wins.** The github-specific rule
+ * (`no-main-commit-github`) is placed BEFORE the generic
+ * (`no-main-commit`) so on github clones + on main, the github
+ * rule's `remote:` predicate matches → fires first → user gets
+ * PR-flow guidance. On non-github contexts (Brazil packages, vault
+ * paths, scratch repos with non-github remotes) the github rule's
+ * `remote:` predicate doesn't match → the engine falls through to
+ * the generic `no-main-commit`. Reordering for stylistic reasons
+ * breaks this routing; pinned via a unit test in `./index.test.ts`.
+ *
+ * The two commit-on-main rules route between themselves only — the
+ * pattern-based rails (`no-force-push`, `no-hard-reset`, migrated
+ * from the engine's former default-rule bundle in issue #72) target
+ * disjoint command shapes, so their position relative to the pair
+ * carries no routing weight.
+ */
+export const rules = [
+  noMainCommitGithub,
+  noMainCommit,
+  // The wrapper rail sits right after the pair it protects: a commit it
+  // refuses is one the pair may never have read the repository for.
+  noForcePush,
+  noHardReset,
+] as const satisfies readonly Rule[];
 
 /**
  * The git plugin. Default export so `import gitPlugin from
@@ -191,6 +287,7 @@ declare global {
  */
 const gitPlugin = {
   name: "git",
+  cliDescriptors: { git: GIT_CLI_DESCRIPTOR },
   predicates,
   rules,
   trackers: {
@@ -219,11 +316,7 @@ export const GIT_PLUGIN_NAME: "git" = gitPlugin.name;
 
 export default gitPlugin;
 
-// Named re-exports for consumers that want to pick pieces (e.g. a
-// test harness constructing a minimal config that uses only the
-// `branch` predicate without the shipped rule).
-export { branchTracker, NO_CHECKOUT_IN_CHAIN } from "./branch-tracker.ts";
-export { gitCwdExtensions } from "./cwd-extensions.ts";
+export { GIT_CLI_DESCRIPTOR } from "./descriptors.ts";
 export {
   getBranch,
   getCommitsAhead,
@@ -231,23 +324,29 @@ export {
   getStagedChanges,
   getUpstream,
   getWorkingTreeClean,
-} from "./git-ops.ts";
+} from "./helpers/git-ops.ts";
+export { PROTECTED_BRANCH_PATTERN } from "./helpers/patterns.ts";
 export {
   branch,
-  type CommitsAheadArgs,
-  commitsAhead,
-  hasStagedChanges,
-  isClean,
-  predicates,
-  remote,
-  upstream,
   type WalkerStringResult,
   walkerString,
-} from "./predicates.ts";
+} from "./predicates/branch.ts";
 export {
-  GIT_COMMIT_PATTERN,
-  noMainCommit,
-  noMainCommitGithub,
-  PROTECTED_BRANCH_PATTERN,
-  rules,
-} from "./rules.ts";
+  type CommitsAheadArgs,
+  commitsAhead,
+} from "./predicates/commits-ahead.ts";
+export { isFirstCommit } from "./predicates/first-commit.ts";
+export { hasStagedChanges } from "./predicates/has-staged-changes.ts";
+export { isClean } from "./predicates/is-clean.ts";
+export { isForcePush } from "./predicates/is-force-push.ts";
+export { remote } from "./predicates/remote.ts";
+export { upstream } from "./predicates/upstream.ts";
+// Named re-exports for consumers that want to pick pieces (e.g. a
+// test harness constructing a minimal config that uses only the
+// `branch` predicate without the shipped rule).
+export {
+  branchTracker,
+  NO_CHECKOUT_IN_CHAIN,
+} from "./trackers/branch-tracker.ts";
+export { gitCwdExtensions } from "./trackers/cwd-extensions.ts";
+export { noForcePush, noHardReset, noMainCommit, noMainCommitGithub };

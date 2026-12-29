@@ -4,18 +4,17 @@ Git plugin for [pi-steering](../../../README.md) — branch
 awareness, upstream checks, and git-specific cwd tracking on top of
 the core steering engine.
 
-> **Opt-in since the v0.1.x monorepo split.** This plugin is NOT
-> registered automatically: `DEFAULT_PLUGINS` is empty. Declare it via
-> `plugins: [gitPlugin]` (import from `pi-steering/plugins/git`) to get
-> the predicates, rules, tracker, and cwd extensions — see
-> [Usage](#usage) below.
+> **Opt-in.** This plugin is NOT registered automatically — nothing is
+> since issue #72 (there are no engine-injected default rules or
+> plugins). Declare it via `plugins: [gitPlugin]` (import from
+> `@cad0p/pi-steering/plugins/git`) to get the predicates, rules,
+> tracker, and cwd extensions — see [Usage](#usage) below.
 
 ## What it ships
 
 | Surface | Names | Purpose |
 |---|---|---|
-| Predicates | `branch`, `upstream`, `commitsAhead`, `hasStagedChanges`, `isClean`, `remote` | New `when.<key>` slots for rules |
-| Rules | `no-main-commit`, `no-main-commit-github` | Block direct commits to protected branches; the `-github` variant emits PR-flow guidance on github.com clones |
+| Predicates | `branch`, `upstream`, `commitsAhead`, `hasStagedChanges`, `isClean`, `isForcePush`, `isFirstCommit`, `remote` | New `when.<key>` slots for rules |
 | Trackers | `branch` | Walker-threaded branch state (`git checkout X` advances) |
 | Tracker extensions | `cwd.git` | `--git-dir=` / `--work-tree=` flag parsing on top of the built-in cwd tracker |
 
@@ -36,17 +35,16 @@ export default defineConfig({
     {
       name: "no-push-when-dirty",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push\\b",
-      when: { isClean: false },
+      command: "git",
+      when: { subcommand: "push", isClean: false },
       reason: "Stash or commit your working changes before pushing.",
     },
   ],
 });
 ```
 
-Explicit import still works (e.g. in tests driving `loadHarness`
-with `includeDefaults: false`):
+Explicit import still works (e.g. in tests constructing configs
+directly):
 
 ```ts
 import { defineConfig } from "@cad0p/pi-steering";
@@ -62,9 +60,8 @@ export default defineConfig({
 
 Disabling snippets declare `plugins: [gitPlugin]` first — that's what
 feeds the rule / plugin names into `defineConfig`'s generics for
-typo-checking. (Since the monorepo split, `DEFAULT_PLUGINS` is empty:
-there is no default registration to lean on, and disabling an
-undeclared plugin is a compile error.)
+typo-checking. (There is no default registration to lean on, so
+disabling an undeclared plugin is a compile error.)
 
 Keep the predicates + tracker, drop the shipped rule:
 
@@ -91,16 +88,9 @@ export default defineConfig({
 });
 ```
 
-Drop EVERYTHING shipped — `DEFAULT_RULES` (and whatever plugins
-you declared):
-
-```ts
-import { defineConfig } from "@cad0p/pi-steering";
-
-export default defineConfig({
-  disableDefaults: true,
-});
-```
+Don't want this plugin at all? Don't declare it — there is no
+engine-level kill switch (and no `rm` / `async` rails either unless
+you declare those plugins).
 
 ## Predicate reference
 
@@ -115,26 +105,56 @@ when: { branch: { pattern: /^main$/, onUnknown: "allow" } }
 ```
 
 Resolution is a three-way discrimination on what the branch tracker
-knows about the current `tool_call` chain:
+knows about the current `tool_call` chain, plus one question about the
+repository the command names:
 
 1. **value** — the tracker observed an in-chain `git checkout <X>` /
    `git switch <X>` with a statically-resolvable target. Match the
    pattern against `X`. This is what makes
    `git checkout main && git commit` evaluate against `main`, not
-   the pre-chain branch.
+   the pre-chain branch. The tracker describes the SESSION's
+   repository, so a command that selected that same repository with
+   `-C`/`--git-dir` (the two `rev-parse --absolute-git-dir` reads agree)
+   may use it, while a command that selected another repository is
+   read from that one.
 2. **unknown** — the tracker observed a checkout but couldn't
-   resolve the target (e.g. `git checkout $VAR`). Apply `onUnknown`
-   policy WITHOUT shelling out: `git branch --show-current` here
-   would return the PRE-checkout branch and silently defeat the
-   walker — exactly the case the tracker exists to catch.
+   resolve the target (e.g. `git checkout $VAR`), or the command's
+   repository cannot be read (`git -C $VAR`, `git --git-dir=$VAR`, a
+   `GIT_DIR=`/`GIT_WORK_TREE=` prefix). Answer `"unknown"` WITHOUT
+   shelling out: `git branch --show-current` here would return the
+   PRE-checkout branch or the session cwd's branch, not the branch the
+   command can reach.
 3. **missing** — no branch-changing command fired in the current
-   chain. Shell out via `git branch --show-current` in `ctx.cwd`;
-   the shell's current state is the answer the predicate wants.
+   chain. Read `git branch --show-current` in the repository the
+   command selected: `-C` and `--git-dir` select it (attached and
+   separate spellings alike), and a `--work-tree` moves the work TREE
+   without ever selecting the repository.
 
-`onUnknown` defaults to `"block"` (fail-closed) — if the branch
-can't be determined (dynamic checkout, exec failure, detached HEAD
-in the missing case), the predicate reports "match" so the rule
-still fires.
+A call with NO subcommand at all — `git --version`, `git --help`, bare
+`git`, `git --exec-path`, `git --no-pager` — is read like any other call:
+every word is a global, so `-C` and `--git-dir` still select the repository
+and `git branch --show-current` still answers a real branch. The leaf does
+not invent a "nothing to judge" verdict for it: which branch a repository is
+on is a fact, and it is the SUBCOMMAND leaf that answers "this call names no
+subcommand" (it answers `false` when no operand survives the flags, and
+`"unknown"` only when it cannot prove what the subcommand is). One rule can
+therefore say `not: { subcommand: "commit", branch: "main" }` and mean it.
+
+The predicate answers the engine's TRINARY verdict — `"unknown"`, not a
+boolean — and the EVALUATOR projects `onUnknown`, which defaults to
+`"block"` (fail-closed). So a branch-gated rule still fires when the
+branch cannot be determined (dynamic checkout, unreadable repository,
+failed or empty read, detached HEAD), and an unknown stays out of
+exemptions and `not:` clauses instead of passing as a read. Every git
+read is capped by `timeoutMs`: a `.git/HEAD` that is a FIFO fails closed
+rather than parking pi.
+
+`--git-dir` is never re-anchored: git keeps that flag for the whole
+command, so `git --git-dir=$X -C <feature> commit` commits into whatever
+`$X` names and its repository is unknown here. Only the LAST `--git-dir`
+counts when several are given (measured: git honours the last one), and
+only `-C` folds, so only `-C` can be re-anchored by a later absolute
+target.
 
 ### `upstream`
 
@@ -185,6 +205,34 @@ when: { remote: /github\.com:org\// }
 when: { remote: { pattern: /production/, onUnknown: "block" } }
 ```
 
+### `isFirstCommit`
+
+Boolean: would this command create its repository's FIRST commit?
+
+```ts
+when: { isFirstCommit: true }   // only in a repository with no history
+when: { isFirstCommit: false }  // only where history already exists
+```
+
+`true` requires EVERY one of: no `--amend` on the command; no
+repository-selecting environment (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_NAMESPACE` — prefix or
+in-chain `export`); the repository `branch` reads is a plain non-bare,
+non-shallow working tree whose git dir IS its common dir (so not a
+linked worktree or another `.git`-file checkout); no commit reachable
+from ANY ref; `HEAD` neither resolving nor carrying a reflog; and no
+remote at all. Anything unreadable is `"unknown"`, which the rule body
+projects as `"block"` — a doubt refuses the exemption, never grants it.
+
+That list is why every "repository with commits that looks empty" shape
+still answers `false`: another `git -C` target, `--git-dir`, an orphan
+branch named `main`, refs deleted with `update-ref -d` (the reflog
+survives them), a bare or shallow clone, a linked worktree.
+
+It exists for ONE consumer: `no-main-commit` carries
+`isFirstCommit: false`, so a project that has no github remote and no
+commit yet can be started on `main` with `git init` + `git commit`.
+
 ## Shipped rules
 
 ### `no-main-commit`
@@ -196,24 +244,43 @@ Blocks direct commits to protected branches (`main`, `master`,
 {
   name: "no-main-commit",
   tool: "bash",
-  field: "command",
-  pattern: GIT_COMMIT_PATTERN,
-  when: { branch: PROTECTED_BRANCH_PATTERN },
+  command: "git",
+  when: { subcommand: "commit", branch: PROTECTED_BRANCH_PATTERN },
   reason: "Don't commit directly to a protected branch...",
-  noOverride: false,
+  noOverride: true,
 }
 ```
 
-Overridable via `# steering-override: no-main-commit — <reason>` on
-the bash command. Catches `git -C /path commit`, `sh -c 'git
+Strict and non-overridable since issue #79: inline
+`# steering-override:` comments are ignored. Escape valves live at
+the config layer — `disabledRules`, a same-name project-layer
+redeclaration, or a cwd-scoped exemption (see the
+[Cwd-based exemption](#cwd-based-exemption-advanced) section).
+One carve-out, and only one: the FIRST commit of a repository that has
+never had one (`isFirstCommit: false`). A project with no github remote
+has no other way to start — this is `git init` + `git commit`. Every
+later commit is refused as before, and a repository that HAS a remote is
+refused too: `no-main-commit-github` names the seeded flow
+(`gh repo create <name> --add-readme`) instead.
+
+| Rules | `no-main-commit`, `no-main-commit-github`, `no-force-push`, `no-hard-reset` | Block direct commits to protected branches (`-github` variant emits PR-flow guidance); block force pushes (sealed, #65) and hard resets |
+
+The exception is narrow on purpose (2026-12-24 reader findings): ONE plain
+`git commit`, called DIRECTLY (a commit reached through `env`, `sh -c`,
+`sudo`, `timeout`, `xargs` … gets no exception and is refused as before),
+with no `-C`, no `--git-dir`, no
+`--work-tree`, no `-c`, no selecting `GIT_*` key in the command or in pi's
+environment, in a repository with no refs, no `HEAD` reflog AND no commit
+OBJECT at all (so wiping refs and logs does not open it).
+(`gh repo create <name> --add-readme`) instead.
+Still catches `git -C /path commit`, `sh -c 'git
 commit'`, and — thanks to the branch tracker — `git checkout main
 && git commit`.
 
-The pattern is shared with `no-main-commit-github` via the
-exported `GIT_COMMIT_PATTERN` constant in `rules.ts` (re-exported
-from `pi-steering/plugins/git`), so a regex change to one rule is
-physically forced onto the other (a unit test pins each rule's
-`pattern` field against the constant by value).
+The routing is `command: "git"` + `subcommand: "commit"` on both
+rules (the old shared `GIT_COMMIT_PATTERN` regex was deleted with
+bash `pattern:` in issue #117 — routing is exact basename equality
+now, so the two rules can't drift apart by construction).
 
 The protected-branch list is likewise shared via the exported
 `PROTECTED_BRANCH_PATTERN` constant (also re-exported from
@@ -228,7 +295,7 @@ constant; both rules pick it up.
 ### `no-main-commit-github`
 
 Specialization of `no-main-commit` for github.com clones. Same
-pattern + protected-branch list, plus a `remote: /github\.com[/:]/`
+routing + protected-branch list, plus a `remote: /github\.com[/:]/`
 clause; the reason text emits PR-flow guidance (`gh pr merge`)
 instead of the generic feature-branch reminder, plus a safety
 reminder against unsolicited PR merges or ready-for-review flips.
@@ -237,14 +304,14 @@ reminder against unsolicited PR merges or ready-for-review flips.
 {
   name: "no-main-commit-github",
   tool: "bash",
-  field: "command",
-  pattern: GIT_COMMIT_PATTERN, // shared with no-main-commit
+  command: "git",
   when: {
+    subcommand: "commit",
     branch: PROTECTED_BRANCH_PATTERN, // shared with no-main-commit
     remote: /github\.com[/:]/,
   },
   reason: (ctx) => /* multi-paragraph PR-flow + safety guidance */,
-  noOverride: false,
+  noOverride: true,
 }
 ```
 
@@ -291,8 +358,8 @@ export default defineConfig({
 ```ts
 // 2. Disable + replace with a freshly-named user rule whose
 //    `reason` text points your agents at an internal skill /
-//    runbook. Spread the original to inherit `pattern`, `when:`,
-//    `tool`, `field`, and `noOverride` — only override the field
+//    runbook. Spread the original to inherit `command`, `when:`,
+//    `tool`, and `noOverride` — only override the field
 //    you actually want to change. No `when:` changes → no
 //    walker-unknown-cwd interactions to reason about.
 import { defineConfig } from "@cad0p/pi-steering";
@@ -355,6 +422,43 @@ Use a fresh name (e.g., `myorg-no-main-commit-github`). Pair it
 with `disabledRules: ["no-main-commit-github"]` so the original is
 dropped and your fresh-named replacement survives the disable
 filter.
+
+### CLI descriptors — keep the plugin declared for git argv knowledge
+
+Bare `subcommand: "push"` matches `git -C /x push` because this plugin declares the `git`
+basename's argv facts (`-C` / `-c` consume the next token; globals
+come before the subcommand) via its `cliDescriptors` slot
+(`./descriptors.ts`, re-exported as `GIT_CLI_DESCRIPTOR`). Arity is
+registry-only since #107 (no leaf-inline channel), and absent
+descriptors are loud: without this plugin, any `git` rule blocks with
+`MissingDescriptorError`. Core seeds nothing — every binary's
+descriptor is plugin-owned.
+
+Preferred opt-out: to author git rules without the shipped rails,
+import the plugin and drop rails via `disabledRules` — descriptors,
+trackers, and predicates stay wired:
+
+```ts
+import { defineConfig } from "@cad0p/pi-steering";
+import gitPlugin from "@cad0p/pi-steering/plugins/git";
+
+export default defineConfig({
+  plugins: [gitPlugin],
+  disabledRules: ["no-main-commit", "no-force-push"],
+  rules: [
+    // Your git rules here: bare `subcommand: "push"` still resolves
+    // `git -C /x push` via the plugin's declared descriptor.
+  ],
+});
+```
+
+Rolling your own `{ git: … }` descriptor is supported but
+discouraged (drift risk if the plugin's facts evolve — and a
+basename overlap with this plugin's entry warns via
+`descriptor-collision`). Omitting the plugin entirely is a silent
+strict default: bare `subcommand: "push"` on `git -C /x …` misses
+(fail-open skip, no WARN), because there are no `git` facts to
+resolve.
 
 ### Cwd-based exemption (advanced)
 
@@ -439,17 +543,40 @@ becomes load-bearing only when mixing strings and RegExp.
 ## Authoring new plugins
 
 This directory is the canonical reference for plugin authors. The
-file layout separates concerns:
+file layout separates concerns — one file per rule / tracker /
+predicate / helper, mirroring `examples/work-item-plugin`:
 
-- `branch-tracker.ts` — walker state modifier (one file per tracker).
-- `cwd-extensions.ts` — modifiers layering onto existing trackers.
-- `predicates.ts` — one handler per `when.<key>` slot.
-- `rules.ts` — rule definitions consuming the above.
-- `index.ts` — default export assembling the plugin.
+```
+src/plugins/git/
+├── index.ts                  # public surface + plugin assembly
+│                             # (predicates record + rules roster inline)
+├── index.test.ts             # rules-roster order pin (first-match-wins)
+├── integration.test.ts       # end-to-end wiring through the evaluator
+├── trackers/
+│   ├── branch-tracker.ts     # walker state modifier (one file per tracker)
+│   └── cwd-extensions.ts     # modifiers layering onto existing trackers
+├── helpers/
+│   ├── git-ops.ts            # raw git query helpers (getBranch, ...)
+│   ├── pattern-args.ts       # shared pattern-arg unwrapping helpers
+│   ├── boolean-args.ts       # shared boolean-leaf arg unwrapping
+│   └── patterns.ts           # PROTECTED_BRANCH_PATTERN
+├── predicates/               # one handler per `when.<key>` slot (+ tests)
+│   ├── branch.ts
+│   ├── upstream.ts
+│   ├── commits-ahead.ts
+│   ├── has-staged-changes.ts
+│   ├── is-clean.ts
+│   └── remote.ts
+└── rules/                    # one file per rule (+ tests)
+    ├── no-force-push.ts
+    ├── no-hard-reset.ts
+    ├── no-main-commit.ts
+    └── no-main-commit-github.ts
+```
 
-Each file has its own test suite; `integration.test.ts` pins end-to-
-end wiring through `resolvePlugins` and `buildEvaluator`. Copy-adapt
-this layout for your own plugin.
+Each file has its own test suite (co-located `<item>.test.ts`);
+`integration.test.ts` pins end-to-end wiring through `resolvePlugins`
+and `buildEvaluator`. Copy-adapt this layout for your own plugin.
 
 ### Composable building blocks
 
@@ -469,10 +596,11 @@ without reimplementing them:
   directly can match this sentinel to know they need to fall back
   to a shell-out (vs. `"unknown"`, where the tracker observed an
   unresolvable checkout).
-- `GIT_COMMIT_PATTERN` — the bash-command regex source matching
-  `git commit` (with optional pre-subcommand flag slots). Reuse
-  in plugin rules that want to share applicability with the
-  shipped commit-on-main rules.
+- `PROTECTED_BRANCH_PATTERN` — the shared protected-branch
+  regex (`main` / `master` / `mainline` / `trunk`). Reuse in plugin
+  rules that want to share applicability with the shipped
+  commit-on-main rules (routing itself is `command: "git"` +
+  `subcommand: "commit"` — no regex needed).
 
 Example import:
 
@@ -480,6 +608,6 @@ Example import:
 import {
   walkerString,
   NO_CHECKOUT_IN_CHAIN,
-  GIT_COMMIT_PATTERN,
+  PROTECTED_BRANCH_PATTERN,
 } from "@cad0p/pi-steering/plugins/git";
 ```

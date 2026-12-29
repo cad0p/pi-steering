@@ -10,8 +10,9 @@
  *                                    `unless` values against a target
  *                                    string.
  *   - {@link evaluateWhen}        — walks a {@link TopLevelWhenClause} tree,
- *                                    dispatching built-in (`cwd`, `not`,
- *                                    `condition`) + plugin-registered
+ *                                    dispatching built-in (`cwd`,
+ *                                    `subcommand`, `flag`, `missing`,
+ *                                    `not`, `condition`) + plugin-registered
  *                                    predicates.
  *   - {@link UnknownPredicateError} — thrown when a {@link TopLevelWhenClause} names a
  *                                    predicate nobody registered. Kept as
@@ -25,15 +26,29 @@
  * unknown sentinels; handling those is the plugin handler's job.
  */
 
+import type { PositionPolicy, SubcommandRun, Word } from "@cad0p/unbash-walker";
+import {
+  DEFAULT_POSITION_POLICIES,
+  isStaticallyResolvable,
+  locateSubcommandRun,
+} from "@cad0p/unbash-walker";
+import type { ResolvedArity } from "../arity.ts";
+import { arityOf, EMPTY_ARITY, resolveDescriptor } from "../arity.ts";
+import { flagPresenceScan } from "../helpers/flags.ts";
 import { isPattern } from "../internal/pattern-utils.ts";
+import { isTimeLimitError, withTimeLimit } from "../internal/time-limit.ts";
 import type {
+  CLIDescriptor,
+  CLIFlag,
   Pattern,
   PredicateContext,
   PredicateFn,
   PredicateHandler,
   PredicateModifiers,
   PredicateVerdict,
+  PredicateWord,
   ReservedPredicateKey,
+  SubcommandPattern,
   TopLevelWhenClause,
   TopLevelWhenClauseNoRecurse,
 } from "../schema.ts";
@@ -114,7 +129,8 @@ export function isReservedPredicateKey(
  * The `not:` operator field itself counts as a leaf at the outer
  * `when:` level (it produces a verdict via Kleene composition of the
  * inner not-block); only modifier keys are stripped. Built-in
- * non-registry keys (`condition`, `happened`, `cwd`) count as leaves;
+ * non-registry keys (`condition`, `missing`, `cwd`, `subcommand`,
+ * `flag`) count as leaves;
  * plugin-registered predicates count as leaves regardless of whether
  * the plugin is currently loaded — the unknown-predicate check fires
  * later via {@link UnknownPredicateError}.
@@ -128,7 +144,8 @@ export function isReservedPredicateKey(
  * exemption mode (used via {@link validateExemptionWhenClauseShape}):
  * any `onUnknown` key found — at the clause top level, at the
  * not-block top level (recursion), or in a leaf object form
- * (`{ pattern, onUnknown }` / `{ value, onUnknown }`) — throws
+ * (`{ pattern, onUnknown }` / `{ value, onUnknown }` / `{ anyOf,
+ * onUnknown }`) — throws
  * instead of being stripped as a modifier.
  */
 export function validateWhenClauseShape(
@@ -158,8 +175,12 @@ export function validateWhenClauseShape(
     }
     // Leaf object forms can smuggle `onUnknown` as a sibling of
     // `pattern` / `value` (e.g. `cwd: { pattern, onUnknown }`, or a
-    // plugin predicate's `{ value, onUnknown }` spread). Reject those
-    // in strict mode too.
+    // plugin predicate's `{ value, onUnknown }` spread) — or as a
+    // sibling of the ARGV-spread keys (`subcommand: { anyOf,
+    // onUnknown }`, `flag: { anyOf, onUnknown }`).
+    // Bare-keyed spreads evade a `pattern | value`-only trigger, so
+    // every spread payload key arms the check. Reject those in strict
+    // mode too.
     if (options.rejectOnUnknown && leafObjectCarriesOnUnknown(v)) {
       throw new Error(
         `[pi-steering] ${path}.${key} carries a forbidden 'onUnknown:' modifier ` +
@@ -174,15 +195,15 @@ export function validateWhenClauseShape(
   if (leafKeys === 0) {
     throw new Error(
       `[pi-steering] ${path} contains no predicate leaves; ` +
-        `a clause must contain at least one predicate (cwd:, branch:, ` +
-        `commitsAhead:, condition:, happened:, not:, etc.). Modifier keys ` +
+        `a clause must contain at least one predicate (cwd:, subcommand:, flag:, branch:, ` +
+        `commitsAhead:, condition:, missing:, not:, etc.). Modifier keys ` +
         `(${MODIFIER_KEYS.join(", ")}) alone are not enough — add a leaf ` +
         `or remove the empty clause.`,
     );
   }
   // Recurse into the `not:` block. `condition:` is a function leaf,
   // no recursion. Other plugin keys can carry nested objects (e.g.
-  // the built-in `happened` shape) but those aren't when-clauses, so
+  // the built-in `missing` shape) but those aren't when-clauses, so
   // recursion is scoped to the `not:` operator only.
   const notBlock = (block as { not?: unknown }).not;
   if (
@@ -226,11 +247,12 @@ export function validateWhenClauseShape(
  *   - the clause top level (`when: { cwd: /x/, onUnknown: ... }`),
  *   - the not-block top level (`when: { not: { cwd: /x/, onUnknown:
  *     ... } }` — the recursion below), and
- *   - leaf object forms carrying `pattern` / `value` keys
+ *   - leaf object forms carrying `pattern` / `value` / `anyOf` keys
  *     (`cwd: { pattern: /x/, onUnknown: ... }`, plugin spread forms
- *     `{ value: ..., onUnknown: ... }`).
+ *     `{ value: ..., onUnknown: ... }`, ARGV spreads
+ *     `{ anyOf: [...], onUnknown: ... }`).
  *
- * `condition` (function) and `happened` (`{ event, in, since?,
+ * `condition` (function) and `missing` (`{ event, in, since?,
  * notIn? }`) values are skipped — they cannot carry `onUnknown`.
  *
  * This is the runtime half of the strict fail-closed enforcement
@@ -250,15 +272,16 @@ export function validateExemptionWhenClauseShape(
 }
 
 /**
- * Does this leaf value carry a `{ pattern | value, onUnknown }`
+ * Does this leaf value carry a `{ pattern | value | anyOf,
+ * onUnknown }`
  * object form — i.e. a spread-form leaf that smuggles an `onUnknown`
  * modifier as a sibling of its payload key? Used by
  * {@link validateWhenClauseShape} in strict (`rejectOnUnknown`)
  * mode to reject the leaf-object-form placement of `onUnknown` in
  * exemption clauses.
  *
- * Functions (`condition`) and `happened` shapes (`{ event, in, ... }`
- * — no `pattern` / `value` key) are not object-form leaves and are
+ * Functions (`condition`) and `missing` shapes (`{ event, in, ... }`
+ * — none of the trigger keys) are not object-form leaves and are
  * skipped.
  */
 function leafObjectCarriesOnUnknown(value: unknown): boolean {
@@ -271,7 +294,10 @@ function leafObjectCarriesOnUnknown(value: unknown): boolean {
     return false;
   }
   const record = value as Record<string, unknown>;
-  return ("pattern" in record || "value" in record) && "onUnknown" in record;
+  return (
+    ("pattern" in record || "value" in record || "anyOf" in record) &&
+    "onUnknown" in record
+  );
 }
 
 /**
@@ -314,6 +340,145 @@ function isModifierKey(key: string): boolean {
   return (MODIFIER_KEYS as readonly string[]).includes(key);
 }
 
+/**
+ * Non-registry leaf keys the engine itself dispatches (issue #75
+ * load-time key validation). `not` is the operator field (recursed
+ * into, never flagged); `onUnknown` is a modifier (skipped via
+ * {@link MODIFIER_KEYS}). Everything else must resolve against the
+ * merged predicate registry.
+ */
+const BUILT_IN_LEAF_KEY_LIST = [
+  "cwd",
+  "subcommand",
+  "flag",
+  "missing",
+  "condition",
+] as const;
+
+const BUILT_IN_LEAF_KEYS: ReadonlySet<string> = new Set(BUILT_IN_LEAF_KEY_LIST);
+
+/**
+ * ARGV class of every built-in leaf key, in lockstep with
+ * {@link BUILT_IN_LEAF_KEY_LIST}.
+ *
+ * `Record<union, boolean>` is the lockstep: a new built-in leaf key
+ * cannot be added without picking a class here (a missing key, or a key
+ * that is not in the list, fails to typecheck). The class decides the
+ * match-all arm's load refusal (`buildEvaluator`): an ARGV-reading leaf
+ * needs the ref's CLI descriptor, and a `command: { any: true }` rule
+ * has no basename to resolve one from — its refs bind `EMPTY_ARITY`
+ * (issue #154). Adding an argv-reading leaf therefore extends the
+ * refusal by construction, not by remembering to edit a second list.
+ */
+const BUILT_IN_LEAF_ARGV_CLASS: Record<
+  (typeof BUILT_IN_LEAF_KEY_LIST)[number],
+  boolean
+> = {
+  cwd: false,
+  subcommand: true,
+  flag: true,
+  missing: false,
+  condition: false,
+};
+
+/**
+ * Built-in leaves that read the ref's ARGV shape — they resolve a CLI
+ * descriptor for the ref's basename (`arityOf` / `resolveDescriptor`).
+ *
+ * Public so `buildEvaluator`'s match-all guard (issue #154) refuses
+ * exactly these, naming the rule, instead of shipping a match-all rule
+ * whose leaf would read argv that was never resolved. Derived from
+ * {@link BUILT_IN_LEAF_ARGV_CLASS}, never hand-maintained.
+ */
+export const ARGV_LEAF_KEYS: ReadonlySet<string> = new Set(
+  Object.entries(BUILT_IN_LEAF_ARGV_CLASS)
+    .filter(([, readsArgv]) => readsArgv)
+    .map(([key]) => key),
+);
+
+/**
+ * Paths of every ARGV-reading leaf in a `when:` clause, recursing into
+ * `not:` blocks — e.g. `["when.subcommand", "when.not.flag"]`.
+ *
+ * Used by `buildEvaluator`'s match-all guard (issue #154) so one load
+ * error names EVERY offending leaf of the rule instead of the first.
+ * Modifiers are skipped (they are not leaves) and non-object values are
+ * ignored here — {@link validateWhenClauseShape} owns shape errors.
+ */
+export function collectArgvLeafPaths(block: unknown, path = "when"): string[] {
+  if (block === null || typeof block !== "object" || Array.isArray(block)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(block)) {
+    if (value === undefined) continue;
+    if (isModifierKey(key)) continue;
+    if (key === "not") {
+      out.push(...collectArgvLeafPaths(value, `${path}.not`));
+      continue;
+    }
+    if (ARGV_LEAF_KEYS.has(key)) out.push(`${path}.${key}`);
+  }
+  return out;
+}
+
+/**
+ * Load-time unknown-predicate check (issue #75, layer 1 — primary).
+ *
+ * Walks a rule's (or exemption's) `when:` clause — recursing into
+ * `not:` blocks — and throws error-class on the first leaf key that
+ * is neither a built-in ({@link BUILT_IN_LEAF_KEYS} + the `not`
+ * operator, modifiers skipped) nor present in the merged predicate
+ * registry. The diagnostic names the rule path, the key, and the
+ * source layer, with an "install the plugin that provides X" hint —
+ * the twin of the `command:` strict union and the exemption-orphan
+ * error-class precedent: a predicate-key typo can no longer silently
+ * disable a guard (the runtime used to catch-and-skip the throw).
+ *
+ * Runs at config-resolve time (see `buildEvaluator`): inline rules,
+ * plugin-shipped rules, AND exemption clauses go through the same
+ * check. `block` is `undefined` (absent clause) → no-op.
+ *
+ * `known` is the merged registry key set (`Object.keys` of the
+ * resolved predicates); `source` is the owning layer for the hint
+ * (`"user"` for config-authored clauses, `plugin "<name>"` for
+ * shipped ones).
+ */
+export function validateWhenClauseKeys(
+  block: TopLevelWhenClause<string> | undefined,
+  path: string,
+  known: ReadonlySet<string>,
+  source: string,
+): void {
+  if (block === undefined) return;
+  for (const [key, value] of Object.entries(block)) {
+    if (value === undefined) continue;
+    if (isModifierKey(key)) continue;
+    if (key === "not") {
+      if (
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+      ) {
+        validateWhenClauseKeys(
+          value as TopLevelWhenClause<string>,
+          `${path}.not`,
+          known,
+          source,
+        );
+      }
+      continue;
+    }
+    if (BUILT_IN_LEAF_KEYS.has(key)) continue;
+    if (known.has(key)) continue;
+    throw new Error(
+      `[pi-steering] ${path} names unknown predicate "${key}" — ` +
+        `no plugin registered a handler for "when.${key}" in ${source}. ` +
+        `Install the plugin that provides "${key}" (or fix the typo).`,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Pattern / PredicateFn resolution
 // ---------------------------------------------------------------------------
@@ -340,11 +505,12 @@ function compileRegex(source: string): RegExp {
 
 /**
  * Match a string against a {@link Pattern} (string source or RegExp).
- * Patterns are compiled once and cached; RegExps pass through.
+ * Patterns are compiled once and cached; RegExps pass through. Runs
+ * under the rule time limit: the target is text the agent wrote (S4).
  */
 export function matchesPattern(pattern: Pattern, target: string): boolean {
-  if (pattern instanceof RegExp) return pattern.test(target);
-  return compileRegex(pattern).test(target);
+  const re = pattern instanceof RegExp ? pattern : compileRegex(pattern);
+  return withTimeLimit(() => re.test(target));
 }
 
 /**
@@ -360,7 +526,7 @@ export async function matchesPatternOrFn(
   ctx: PredicateContext,
 ): Promise<boolean> {
   if (typeof value === "function") {
-    const r = await value(ctx);
+    const r = await withTimeLimit(() => value(ctx));
     return Boolean(r);
   }
   return matchesPattern(value, target);
@@ -371,17 +537,21 @@ export async function matchesPatternOrFn(
 // ---------------------------------------------------------------------------
 
 /**
- * Thrown when a {@link TopLevelWhenClause} references a predicate name that no
- * plugin has registered. The error message includes the offending key
+ * Named error for a `when:` clause referencing a predicate name that
+ * no plugin registered. The error message includes the offending key
  * so the source of the typo / missing plugin is clear at the site of
  * the rule.
+ *
+ * Retained as public API for catch-by-type callers; the engine itself
+ * no longer throws it (issue #75): static configs fail at load via
+ * {@link validateWhenClauseKeys} (rule + layer + key + install hint),
+ * and the dispatcher projects unregistered keys to `"unknown"`
+ * fail-closed at runtime instead of throwing into catch-and-skip.
  *
  * Schema-level typo detection doesn't cover this because the
  * `TopLevelWhenClause` mapped-type's index signature is deliberately
  * loose (`unknown`) — per
- * the ADR, plugin predicates can accept arbitrary arg shapes. The
- * trade-off is that we surface the error at evaluation time instead of
- * load time; the key-scoped message keeps that tolerable.
+ * the ADR, plugin predicates can accept arbitrary arg shapes.
  */
 export class UnknownPredicateError extends Error {
   readonly key: string;
@@ -486,13 +656,541 @@ function evaluateCwd(value: unknown, walkerCwd: string): PredicateVerdict {
   return matchesPattern(value as Pattern, walkerCwd);
 }
 
+// ---------------------------------------------------------------------------
+// Built-in ARGV leaves: `when.subcommand` / `when.flag` (issue #90)
+// ---------------------------------------------------------------------------
+
 /**
- * Built-in `when.happened` predicate. Merges real session entries
+ * Word form the ARGV leaves match against: the ENV-RESOLVED runtime
+ * form (`value ?? text`, issue #51 — `"$X"` with `X=--force`
+ * classifies flag-shaped because that IS what executes), falling back
+ * to `rawText` only when both resolved forms are `undefined`
+ * (intractable word). Mirrors the walker's own `value ?? text`
+ * classification, plus the source-text escape hatch.
+ *
+ * `ctx.input.args` (a `PredicateWord[]`) is passed straight through —
+ * `PredicateWord extends Word`, so no projection helper is needed.
+ */
+function scanWordText(word: Word): string {
+  const w = word as {
+    value?: unknown;
+    text?: unknown;
+    rawText?: unknown;
+  };
+  // All-absent → `""` (matches the walker's `?? ""` fallback;
+  // flag-shaped check below stays total). Defined non-strings are
+  // stringified defensively (the walker would throw on those).
+  const form = w.value ?? w.text ?? w.rawText ?? "";
+  return typeof form === "string" ? form : String(form);
+}
+
+/**
+ * Type predicate for {@link SubcommandPattern} (`string | RegExp`) —
+ * the per-member check for subcommand patterns. NOTE the semantic
+ * split from {@link isPattern}: the NARROWING is identical (both are
+ * `string | RegExp`), but a bare string subcommand pattern means
+ * EXACT equality while a {@link Pattern} string is a regex source.
+ * Never route a subcommand string through {@link matchesPattern}.
+ */
+const isSubcommandPattern = (v: unknown): v is SubcommandPattern =>
+  typeof v === "string" || v instanceof RegExp;
+
+/**
+ * Valid `positionPolicy` values for `locateSubcommandRun`. The policy
+ * resolves from the walker's `DEFAULT_POSITION_POLICIES` table keyed
+ * on the ref basename, falling back to `"globals-anywhere"` — either
+ * surface can, in principle, hand back a polluted value (plain-JS
+ * callers, patched tables), so the engine validates before calling
+ * and skips + warns (S1) instead of letting the walker's `TypeError`
+ * escape.
+ */
+const VALID_POSITION_POLICIES: ReadonlySet<string> = new Set([
+  "globals-anywhere",
+  "globals-before-only",
+  "globals-after-only",
+]);
+
+/**
+ * Normalize a `when.subcommand` leaf into its OR-of-sequences member
+ * list (each member a positional sequence of {@link SubcommandPattern}),
+ * or `null` when malformed (caller fail-skips → `false`).
+ *
+ * Shapes:
+ *   - bare `string | RegExp` → one single-pattern member.
+ *   - bare array → one positional-sequence member (length ≥ 1, all
+ *     members `string | RegExp` — length IS the extraction width).
+ *   - spread `{ anyOf }` → OR over members; each member is a single
+ *     `string | RegExp` or a non-empty all-`string | RegExp` array
+ *     (members may mix widths; extraction width is per-member).
+ *
+ * Anything else — empty arrays, empty `anyOf`, non-`string | RegExp`
+ * members, non-sequence `anyOf` members, missing `anyOf`, and the
+ * deleted `{ pattern, ... }` shape — is malformed → `null`
+ * (fail-skip, never unknown). There is no zero-width unknown shape.
+ *
+ * Arity resolves via the table channel (issue #110): the spread carries no
+ * arity — `evaluateSubcommand` resolves via `arityOf(basename, descriptors,
+ * cache)` (derived sets from the `flags` table).
+ */
+function normalizeSubcommandLeaf(value: unknown): SubcommandPattern[][] | null {
+  // Bare single pattern → one single-word member.
+  if (isSubcommandPattern(value)) {
+    return [[value]];
+  }
+  // Bare array → one positional-sequence member.
+  if (Array.isArray(value)) {
+    if (value.length === 0 || !value.every(isSubcommandPattern)) return null;
+    return [value as SubcommandPattern[]];
+  }
+  // Spread form: `{ anyOf }` only.
+  if (value !== null && typeof value === "object") {
+    const obj = value as { anyOf?: unknown };
+    if (!Array.isArray(obj.anyOf) || obj.anyOf.length === 0) return null;
+    const members: SubcommandPattern[][] = [];
+    for (const member of obj.anyOf) {
+      if (isSubcommandPattern(member)) {
+        members.push([member]);
+        continue;
+      }
+      if (
+        Array.isArray(member) &&
+        member.length > 0 &&
+        member.every(isSubcommandPattern)
+      ) {
+        members.push(member as SubcommandPattern[]);
+        continue;
+      }
+      return null;
+    }
+    return members;
+  }
+  return null;
+}
+
+/**
+ * Test one extracted subcommand word against one
+ * {@link SubcommandPattern}: bare strings are EXACT equality
+ * (`"push"` ≠ `"pushback"`); RegExps test. Never regex-coerce the
+ * string (that would reintroduce {@link Pattern} semantics through
+ * the back door).
+ */
+function matchesSubcommandPattern(
+  pattern: SubcommandPattern,
+  word: string,
+): boolean {
+  if (typeof pattern === "string") return word === pattern;
+  return withTimeLimit(() => pattern.test(word));
+}
+
+/**
+ * Project engine `PredicateWord[]` args onto the walker's bare-words
+ * surface — the adapter between `when.subcommand` and the walker's
+ * {@link locateSubcommandRun} (issue #91; mirror removed).
+ *
+ * The walker classifies each word via `.value ?? ""` ONLY (never
+ * `.text`), so words are copied with the engine's full resolution
+ * chain (`value ?? text ?? rawText` — see {@link scanWordText})
+ * pre-resolved into `.value`. Non-string resolved forms are
+ * stringified defensively (the walker's `startsWith` would throw
+ * `TypeError` otherwise); all-absent resolves to `""` (positional,
+ * matching the old mirror's `?? ""` fallback).
+ *
+ * Pure: fresh array of fresh word copies per call — the caller's
+ * `args` are never mutated, and the run's snapshot refs point at
+ * the copies (same resolved text, so downstream `scanWordText`
+ * reads are unchanged).
+ */
+function projectSubcommandWords(args: readonly PredicateWord[]): Word[] {
+  return args.map((word) => {
+    const w = word as {
+      value?: unknown;
+      text?: unknown;
+      rawText?: unknown;
+    };
+    const form = w.value ?? w.text ?? w.rawText ?? "";
+    return {
+      ...word,
+      value: typeof form === "string" ? form : String(form),
+    };
+  });
+}
+
+/** Spellings no descriptor declares: shared frozen empty set (never per-call). */
+const EMPTY_SPELLINGS: ReadonlySet<string> = new Set<string>();
+
+/** Spellings a descriptor DECLARES, memoised per descriptor object. */
+const declaredSpellingCache = new WeakMap<object, ReadonlySet<string>>();
+
+/**
+ * Every spelling a descriptor tabulates (both aliases of every flag
+ * entry). Used by {@link subcommandSlot} to tell a flag the argv facts
+ * KNOW from a flag nobody declared — the difference between "this word
+ * cannot be an operand" and "this word may be an operand a flag
+ * consumed".
+ */
+function declaredSpellings(
+  descriptor: CLIDescriptor | undefined,
+): ReadonlySet<string> {
+  if (descriptor === undefined) return EMPTY_SPELLINGS;
+  const cached = declaredSpellingCache.get(descriptor);
+  if (cached !== undefined) return cached;
+  const spellings = new Set<string>();
+  // A descriptor whose flags field is not a table is an author bug the arity
+  // resolution already WARNs about: declare nothing here rather than iterate
+  // the characters of a string.
+  const table = descriptor.flags;
+  if (table !== undefined && typeof table === "object") {
+    for (const entry of Object.values(table)) {
+      for (const alias of entry?.aliases ?? []) {
+        if (typeof alias === "string") spellings.add(alias);
+      }
+    }
+  }
+  declaredSpellingCache.set(descriptor, spellings);
+  return spellings;
+}
+
+type SubcommandSlot = "none" | "certain" | "uncertain";
+
+/**
+ * What the words before the subcommand slot say about whether there IS one.
+ *
+ * - `none`      every word is a flag, or a DECLARED flag's value: no operand
+ *                is left, so this call runs NO subcommand (`git --version`,
+ *                `git --help`, bare `git`, `git --exec-path`, `git --no-pager`).
+ * - `certain`   an operand exists and every flag in front of it is DECLARED,
+ *                so the walker's reading of the slot is the truth.
+ * - `uncertain` an operand exists but an UNDECLARED flag sits in front of it: a
+ *                flag nobody tabulated may consume that word as its value
+ *                (`git --attr-source HEAD commit`), so "no subcommand named
+ *                commit" cannot be proven either way.
+ *
+ * `--` ends the flags: what follows is operands, so the slot is the next word.
+ */
+function subcommandSlot(
+  args: readonly PredicateWord[],
+  valueConsuming: ReadonlySet<string>,
+  gluedShorts: ReadonlySet<string>,
+  declared: ReadonlySet<string>,
+): SubcommandSlot {
+  let uncertain = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const text = scanWordText(args[i] as Word);
+    if (text === "--") {
+      if (i + 1 >= args.length) return "none";
+      return uncertain ? "uncertain" : "certain";
+    }
+    if (!text.startsWith("-") || text === "-") {
+      return uncertain ? "uncertain" : "certain";
+    }
+    if (valueConsuming.has(text)) {
+      i += 1;
+      continue;
+    }
+    // The GLUED form of a DECLARED value-taking short, `-cuser.name=t`: the
+    // value rides in the same token, so nothing is stolen from the slot
+    // (2026-12-22, #171: the arity already carries these in `gluedShorts`).
+    if (
+      text.length > 2 &&
+      !text.startsWith("--") &&
+      gluedShorts.has(text[1] ?? "")
+    ) {
+      continue;
+    }
+    const base =
+      text.startsWith("--") && text.includes("=")
+        ? text.slice(0, text.indexOf("="))
+        : text;
+    if (declared.has(text) || declared.has(base)) continue;
+    uncertain = true;
+  }
+  return "none";
+}
+
+/**
+ * True when the walker resolved this operand statically — a plain word, a
+ * quoted literal, or an expansion the engine already resolved (an env-prefix
+ * assignment). An unresolved expansion is NOT a subcommand the engine can
+ * name, so a leaf that names one must not decide this call.
+ */
+function wordIsResolved(word: Word | undefined): boolean {
+  if (word === undefined) return false;
+  const w = word as { value?: unknown; text?: unknown; rawText?: unknown };
+  const value = w.value ?? w.text;
+  if (typeof value !== "string") return false;
+  if (isStaticallyResolvable(word)) return true;
+  return (
+    typeof w.rawText === "string" && w.text !== w.rawText && value !== w.rawText
+  );
+}
+
+/**
+ * Built-in `when.subcommand` predicate. Extracts the subcommand run
+ * via the walker's `locateSubcommandRun` (args projected through
+ * {@link projectSubcommandWords}) over `ctx.input.args` and matches it
+ * against the declared pattern(s). Returns a trinary
+ * {@link PredicateVerdict}, and since 2026-12-22 `"unknown"` means ONE
+ * thing: a word in the subcommand slot could not be READ — either an
+ * undeclared flag in front of it may have consumed it as a value (see
+ * {@link subcommandSlot}) or the operand itself is not statically
+ * resolvable (see {@link wordIsResolved}). `false` covers both "the
+ * extracted run does not match" AND "this call has no subcommand at
+ * all": every word is a flag or a declared flag's value (`git --version`,
+ * `git --help`, bare `git`), so a leaf naming a subcommand is decisively
+ * not about this call. The caller projects `"unknown"` via `onUnknown:`
+ * (default `"block"` = fail-CLOSED) exactly like {@link evaluateCwd}; no
+ * fourth public verdict was added (main's ruling).
+ *
+ * Malformed leaves (empty array, empty `anyOf`, non-`string|RegExp`
+ * members, non-sequence `anyOf` members, missing `anyOf`, the deleted
+ * `{ pattern, ... }` shape) fail-SKIP to
+ * `false` (`cwd`-style), NOT unknown. Walker `TypeError`s (invalid
+ * resolved policy) never escape: skip + warn (S1).
+ */
+function evaluateSubcommand(
+  value: unknown,
+  args: readonly PredicateWord[] | undefined,
+  basename: string | undefined,
+  ruleName: string,
+  source: string,
+  descriptors?: Record<string, CLIDescriptor>,
+  arityCache?: Map<string, ResolvedArity>,
+): PredicateVerdict {
+  // Non-bash tools carry no `args` → unknown → default block
+  // (fail-closed, S1).
+  if (!Array.isArray(args)) return "unknown";
+  const members = normalizeSubcommandLeaf(value);
+  if (members === null) return false;
+  // Resolve per-binary argv knowledge via the hoisted `arityOf` (issue
+  // #110): registry policy overrides the table fallback; absent throws
+  // `MissingDescriptorError` (loud — no silent fallback). Re-validates at
+  // resolution time (post-merge mutation by plain-JS callers) with one-shot
+  // [invalid-descriptor] WARNs. Nameless refs (bare `VAR=x`, basename
+  // `undefined`) → EMPTY_ARITY — silent strict, exactly the pre-loudness
+  // behavior (no binary, nothing to declare).
+  const resolved: ResolvedArity =
+    arityCache !== undefined
+      ? arityOf(basename, descriptors, arityCache)
+      : basename !== undefined
+        ? resolveDescriptor(basename, descriptors)
+        : EMPTY_ARITY;
+  // Invalid registry policy → skip the leaf (fail-SKIP, not unknown).
+  // resolveDescriptor already one-shot WARNed with [invalid-descriptor];
+  // returning false here keeps the invalid→absent→skip contract without
+  // a second per-call WARN from the guard below.
+  const rawRegistryPolicy = descriptors?.[basename ?? ""]?.positionPolicy;
+  if (
+    rawRegistryPolicy !== undefined &&
+    (typeof rawRegistryPolicy !== "string" ||
+      !VALID_POSITION_POLICIES.has(rawRegistryPolicy))
+  ) {
+    return false;
+  }
+  const positionPolicy = resolved.positionPolicy;
+  // Transition: ResolvedArity carries sets; the walker still takes a list.
+  const valueConsumingFlags = [...resolved.valueConsumingFlags];
+  // The resolved policy feeds the existing VALID guard below (S1):
+  // descriptor re-validation already one-shot WARNed, so this stays
+  // as defense-in-depth for table pollution.
+  if (!VALID_POSITION_POLICIES.has(positionPolicy)) {
+    console.warn(
+      `[pi-steering] Rule "${ruleName}"@${source}: when.subcommand ` +
+        `resolved an invalid position policy ${JSON.stringify(resolved)} ` +
+        `for basename ${JSON.stringify(basename)}; skipping the leaf ` +
+        `(expected one of "globals-anywhere" | "globals-before-only" | "globals-after-only").`,
+    );
+    return false;
+  }
+  // Project FIRST (normalization, outside the guard below): `try/catch`
+  // wraps ONLY the `locateSubcommandRun` calls, so a walker `TypeError`
+  // must never escape — extraction failure skips + warns (S1).
+  const projected = projectSubcommandWords(args);
+  // Two leaf truths before the run is even extracted (2026-12-22): is there
+  // a subcommand slot at all, and if so can its word be read? A call with no
+  // operand left after the flags runs no subcommand, so a leaf naming one is
+  // decisively not about it; an operand an UNDECLARED flag may have eaten
+  // cannot be named, so the leaf declines to decide.
+  const slot = subcommandSlot(
+    args,
+    resolved.valueConsumingFlags,
+    resolved.gluedShorts,
+    declaredSpellings(descriptors?.[basename ?? ""]),
+  );
+  if (slot === "none") return false;
+  if (slot === "uncertain") return "unknown";
+  // OR over members; extraction width is per-member (the walker's
+  // `depth` option is the member length — length IS the width,
+  // inferred). A member matches iff extraction yields a full run of
+  // exactly its width and every position matches (bare strings EXACT
+  // equality, RegExp tested against the word).
+  //
+  // `null` with no member matched is `"unknown"`, but only for the shapes
+  // the slot scan above could not decide already: with an operand present and
+  // every flag in front of it declared, a `null` here is the walker's own
+  // position policy refusing the shape (after-only spellings like
+  // `go -v build`), which is still a subcommand nobody can name. The caller's
+  // `onUnknown:` (default `"block"` = fail-CLOSED) projects it.
+  let sawNull = false;
+  for (const member of members) {
+    const width = member.length;
+    let run: SubcommandRun | null;
+    try {
+      run = locateSubcommandRun(projected, {
+        positionPolicy,
+        depth: width,
+        valueConsumingFlags,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `${err.message}\n${err.stack ?? ""}`
+          : String(err);
+      console.warn(
+        `[pi-steering] Rule "${ruleName}"@${source}: when.subcommand ` +
+          `extraction threw: ${msg}`,
+      );
+      return false;
+    }
+    if (run === null) {
+      sawNull = true;
+      continue;
+    }
+    // The extracted word must be one the engine could actually read: an
+    // unresolved expansion is not a subcommand we can name.
+    if (!wordIsResolved(run.words[0])) return "unknown";
+    const words = run.words.map(scanWordText);
+    // Positional sequence: the walker caps at the width, so require
+    // a full run (`aws s3` does NOT match `["s3", "ls"]`).
+    if (words.length !== width) continue;
+    let hit = true;
+    for (let i = 0; i < width; i++) {
+      const word = words[i];
+      const p = member[i];
+      if (
+        word === undefined ||
+        p === undefined ||
+        !matchesSubcommandPattern(p, word)
+      ) {
+        hit = false;
+        break;
+      }
+    }
+    if (hit) return true;
+  }
+  return sawNull ? "unknown" : false;
+}
+
+/**
+ * Validate an `anyOf` spelling: longs (`--` + name) or single-char
+ * shorts (`-` + letter). Multi-char shorts (`-ff`), bare `-` / `--`,
+ * non-dash spellings, and non-strings are invalid.
+ */
+function isValidFlagSpelling(spelling: unknown): spelling is string {
+  if (typeof spelling !== "string") return false;
+  if (spelling.startsWith("--")) return spelling.length > 2;
+  if (spelling.startsWith("-")) return spelling.length === 2;
+  return false;
+}
+
+/**
+ * Validate one `CLIFlag` entry (leaf-side, SILENT fail-skip → `false`, not
+ * WARN — leaf shape errors are rule-author bugs at the call site,
+ * descriptor errors are plugin facts; the distinction is load-bearing).
+ */
+function isValidFlagEntry(entry: unknown): entry is CLIFlag {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    return false;
+  }
+  const { aliases, takesValue } = entry as {
+    aliases?: unknown;
+    takesValue?: unknown;
+  };
+  if (
+    !Array.isArray(aliases) ||
+    aliases.length === 0 ||
+    !aliases.every(isValidFlagSpelling) ||
+    typeof takesValue !== "boolean"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Normalize a `when.flag` leaf, or `null` when malformed (caller
+ * fail-skips → `false`). `flag:` has object form only — no bare
+ * shorthand. `anyOf` takes entries (`readonly CLIFlag[]`, OR over entries,
+ * each entry ORs aliases — same forcing function; malformed entries
+ * fail-skip silently, not WARN). Unknown keys (including the deleted
+ * pre-#115 bundle opt-in) are ignored, never validated — deleted means
+ * deleted, no stale-shape detection.
+ */
+function normalizeFlagLeaf(value: unknown): {
+  anyOf: readonly CLIFlag[];
+} | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as {
+    anyOf?: unknown;
+  };
+  if (
+    !Array.isArray(obj.anyOf) ||
+    obj.anyOf.length === 0 ||
+    !obj.anyOf.every(isValidFlagEntry)
+  ) {
+    return null;
+  }
+  const anyOf = obj.anyOf as readonly CLIFlag[];
+  return {
+    anyOf,
+  };
+}
+
+/**
+ * Built-in `when.flag` predicate. Presence scan over `ctx.input.args`
+ * (no walker extraction call — positionals and flags scan uniformly).
+ * Returns a trinary {@link PredicateVerdict}: `"unknown"` ONLY when
+ * `args` is unavailable (non-bash tools) — otherwise presence is
+ * definite (absent → `false`, never unknown). Malformed leaves fail-
+ * SKIP to `false` (`cwd`-style), NOT unknown.
+ */
+function evaluateFlag(
+  value: unknown,
+  args: readonly PredicateWord[] | undefined,
+  basename?: string,
+  descriptors?: Record<string, CLIDescriptor>,
+  arityCache?: Map<string, ResolvedArity>,
+): PredicateVerdict {
+  // Non-bash tools carry no `args` → unknown → default block
+  // (fail-closed, S1).
+  if (!Array.isArray(args)) return "unknown";
+  const normalized = normalizeFlagLeaf(value);
+  if (normalized === null) return false;
+  // Resolve descriptor arity via the hoisted `arityOf` (registry-only,
+  // issue #110); re-validated at resolution time. Nameless refs →
+  // EMPTY_ARITY (silent strict, same carve-out as `evaluateSubcommand`).
+  const arity: ResolvedArity =
+    arityCache !== undefined
+      ? arityOf(basename, descriptors, arityCache)
+      : basename !== undefined
+        ? resolveDescriptor(basename, descriptors)
+        : EMPTY_ARITY;
+  return flagPresenceScan(
+    args,
+    normalized.anyOf,
+    arity.valueConsumingFlags,
+    arity.gluedShorts,
+  );
+}
+
+/**
+ * Built-in `when.missing` predicate. Merges real session entries
  * (from `ctx.findEntries`, scope-filtered) with speculative entries
  * (from `ctx.walkerState.events[event]`, produced by the walker-level
  * synthesis pass — see {@link synthesizeSpeculativeEntries}) and
- * returns **true when the unified timeline says the event has NOT
- * happened** — i.e. the rule should fire.
+ * returns **true when the unified timeline says the event is
+ * missing** — i.e. the rule should fire.
  *
  * Single pipeline: the merge via timestamp ordering collapses the
  * prior two-path structure (specialized tool_call-scope speculative-
@@ -515,9 +1213,9 @@ function evaluateCwd(value: unknown, walkerCwd: string): PredicateVerdict {
  * the type is newer than any scope subset too).
  *
  * Inversion is handled by the caller via `when.not`. Authors wanting
- * "fires when the event HAS happened" wrap this clause in `not:`.
+ * "fires when the event IS PRESENT" wrap this clause in `not:`.
  */
-function evaluateHappened(
+function evaluateMissing(
   value: unknown,
   ctx: PredicateContext,
   ruleName: string,
@@ -529,7 +1227,7 @@ function evaluateHappened(
     !("in" in value)
   ) {
     throw new Error(
-      `[pi-steering] Rule "${ruleName}": when.happened ` +
+      `[pi-steering] Rule "${ruleName}": when.missing ` +
         `expected { event: string; in: "agent_loop" | "session" | "tool_call"; since?: string; notIn?: "agent_loop" | "session" | "tool_call" }; ` +
         `got ${JSON.stringify(value)}`,
     );
@@ -554,14 +1252,14 @@ function evaluateHappened(
   if (scope !== "agent_loop" && scope !== "session" && scope !== "tool_call") {
     throw new Error(
       `[pi-steering] Rule "${ruleName}": ` +
-        `when.happened.in must be "agent_loop", "session", or "tool_call"; ` +
+        `when.missing.in must be "agent_loop", "session", or "tool_call"; ` +
         `got ${JSON.stringify(scope)}`,
     );
   }
   if (since !== undefined && typeof since !== "string") {
     throw new Error(
       `[pi-steering] Rule "${ruleName}": ` +
-        `when.happened.since must be a string if present; ` +
+        `when.missing.since must be a string if present; ` +
         `got ${JSON.stringify(since)}`,
     );
   }
@@ -579,20 +1277,20 @@ function evaluateHappened(
     ) {
       throw new Error(
         `[pi-steering] Rule "${ruleName}": ` +
-          `when.happened.notIn must be "agent_loop", "session", or "tool_call"; ` +
+          `when.missing.notIn must be "agent_loop", "session", or "tool_call"; ` +
           `got ${JSON.stringify(notIn)}`,
       );
     }
     if (notIn === scope) {
       throw new Error(
         `[pi-steering] Rule "${ruleName}": ` +
-          `when.happened.in and when.happened.notIn are identical (${JSON.stringify(scope)}); subtraction is empty. Remove the "notIn" modifier.`,
+          `when.missing.in and when.missing.notIn are identical (${JSON.stringify(scope)}); subtraction is empty. Remove the "notIn" modifier.`,
       );
     }
     if (SCOPE_ORDER[notIn] > SCOPE_ORDER[scope]) {
       throw new Error(
         `[pi-steering] Rule "${ruleName}": ` +
-          `when.happened.notIn (${JSON.stringify(notIn)}) is a superset of when.happened.in (${JSON.stringify(scope)}); subtraction is empty. Adjust the scopes.`,
+          `when.missing.notIn (${JSON.stringify(notIn)}) is a superset of when.missing.in (${JSON.stringify(scope)}); subtraction is empty. Adjust the scopes.`,
       );
     }
     innerScope = notIn;
@@ -606,7 +1304,7 @@ function evaluateHappened(
     return true;
   }
   if (sinceValue === undefined) {
-    // Simple presence check: event happened → rule does NOT fire.
+    // Simple presence check: event is present → rule does NOT fire.
     return false;
   }
   const sinceLatest = latestTimestampSubtracted(
@@ -617,10 +1315,10 @@ function evaluateHappened(
   );
   if (sinceLatest === null) {
     // Invalidator never written in the (subtracted) timeline →
-    // degrade to simple-happened semantics (event wins).
+    // degrade to simple-presence semantics (event wins).
     return false;
   }
-  // Both present. Event counts as happened iff its latest entry
+  // Both present. Event counts as present iff its latest entry
   // is strictly newer than the invalidator's.
   return eventLatest <= sinceLatest;
 }
@@ -646,7 +1344,7 @@ function evaluateHappened(
  * subtracts all speculative entries. For real entries, the inner
  * scope's membership predicate gates which are excluded.
  *
- * Invariant (enforced by {@link evaluateHappened}'s validation):
+ * Invariant (enforced by {@link evaluateMissing}'s validation):
  * `innerScope === null` OR `SCOPE_ORDER[innerScope] <= SCOPE_ORDER[outer]`
  * AND `innerScope !== outer`. Callers passing anything else get a
  * configuration error before arriving here.
@@ -705,7 +1403,7 @@ function speculativeEntriesFor(
 }
 
 /**
- * Scope nesting order used for superset detection in happened.notIn
+ * Scope nesting order used for superset detection in missing.notIn
  * validation. `tool_call ⊂ agent_loop ⊂ session`; a higher number
  * means a broader scope.
  */
@@ -836,7 +1534,9 @@ function projectVerdict(
  * `console.warn` so plugin authors can debug; the rule name +
  * `@<source>` tag + key are included so the source of the throw is
  * unambiguous and operators can grep the warning channel by source
- * tag (matching the S1 wrapper format `predicate threw for rule
+ * tag. A handler stopped at the time limit is the one exception: it is
+ * rethrown, and the call is refused whatever `onUnknown` says (S4).
+ * (The format matches the S1 wrapper `predicate threw for rule
  * "<name>"@<source>` in {@link runPredicateChain}). See
  * ../INVARIANTS.md for the S/E tag glossary.
  */
@@ -849,7 +1549,7 @@ async function evaluateLeafTrinary(
   key: string,
 ): Promise<PredicateVerdict> {
   try {
-    const result = await handler(value, ctx);
+    const result = await withTimeLimit(() => handler(value, ctx));
     if (result === true) return true;
     if (result === false) return false;
     if (result === "unknown") return "unknown";
@@ -864,6 +1564,7 @@ async function evaluateLeafTrinary(
     );
     return "unknown";
   } catch (err) {
+    if (isTimeLimitError(err)) throw err;
     const msg =
       err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err);
     console.warn(
@@ -945,6 +1646,8 @@ async function evaluateNotBlock(
   source: string,
   onUnknownDefault: "allow" | "block" = "block",
   ignoreExplicitModifiers = false,
+  descriptors?: Record<string, CLIDescriptor>,
+  arityCache?: Map<string, ResolvedArity>,
 ): Promise<boolean> {
   // Read block-level `onUnknown:` modifier. Default fail-CLOSED
   // (or the exemption-evaluation override via `onUnknownDefault`).
@@ -974,10 +1677,42 @@ async function evaluateNotBlock(
       continue;
     }
 
-    // Built-in: happened — boolean leaf, no walker-unknown semantics
+    // Built-in: subcommand — trinary on walker-null extraction.
+    // Inner spread carries no leaf-level `onUnknown:` (type + load-time
+    // ban); the block-level policy projects below via Kleene + flip.
+    if (key === "subcommand") {
+      verdicts.push(
+        evaluateSubcommand(
+          value,
+          ctx.input.args,
+          ctx.input.basename,
+          ruleName,
+          source,
+          descriptors,
+          arityCache,
+        ),
+      );
+      continue;
+    }
+
+    // Built-in: flag — trinary only on missing `args` (non-bash).
+    if (key === "flag") {
+      verdicts.push(
+        evaluateFlag(
+          value,
+          ctx.input.args,
+          ctx.input.basename,
+          descriptors,
+          arityCache,
+        ),
+      );
+      continue;
+    }
+
+    // Built-in: missing — boolean leaf, no walker-unknown semantics
     // (it consults session entries / speculative entries).
-    if (key === "happened") {
-      verdicts.push(evaluateHappened(value, ctx, ruleName));
+    if (key === "missing") {
+      verdicts.push(evaluateMissing(value, ctx, ruleName));
       continue;
     }
 
@@ -986,9 +1721,10 @@ async function evaluateNotBlock(
     if (key === "condition") {
       const fn = value as PredicateFn;
       try {
-        const result = await fn(ctx);
+        const result = await withTimeLimit(() => fn(ctx));
         verdicts.push(Boolean(result));
       } catch (err) {
+        if (isTimeLimitError(err)) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`
@@ -1002,9 +1738,25 @@ async function evaluateNotBlock(
       continue;
     }
 
-    // Plugin-registered predicate. Unknown predicate → named error.
+    // Plugin-registered predicate. Unregistered keys (issue #75 layer
+    // 2, defense-in-depth) project `"unknown"` under the block-level
+    // `onUnknown:` policy instead of throwing — consistent with
+    // handler-throws, so a rule with an unknown key fails CLOSED
+    // (fires) rather than silently disappearing down the per-rule
+    // catch-and-skip. Unreachable for static configs once the
+    // load-time key check exists; still warns loudly so the missing
+    // plugin surfaces in logs.
     const handler = predicates[key];
-    if (handler === undefined) throw new UnknownPredicateError(key);
+    if (handler === undefined) {
+      console.warn(
+        `[pi-steering] Rule "${ruleName}"@${source}: when.${key} names ` +
+          `an unregistered predicate — projecting "unknown" (fail-closed ` +
+          `under the block-level onUnknown policy). Install the plugin ` +
+          `that provides "${key}" (or fix the typo).`,
+      );
+      verdicts.push("unknown");
+      continue;
+    }
     verdicts.push(
       await evaluateLeafTrinary(handler, value, ctx, ruleName, source, key),
     );
@@ -1036,8 +1788,17 @@ async function evaluateNotBlock(
  *                    the spread form projects to a definite boolean via
  *                    {@link projectVerdict} (default `"block"` =
  *                    fail-CLOSED).
- *   - `happened`   — built-in (session-entry-scoped), consumes
+ *   - `missing`    — built-in (session-entry-scoped), consumes
  *                    `ctx.findEntries` + `ctx.agentLoopIndex`. Boolean.
+ *   - `subcommand` — built-in (argv-structured), consumes
+ *                    `ctx.input.args` + `ctx.input.basename` via the
+ *                    walker's `locateSubcommandRun`. Trinary; outer
+ *                    leaf-level `onUnknown:` projects via
+ *                    {@link projectVerdict} (default `"block"` =
+ *                    fail-CLOSED).
+ *   - `flag`       — built-in (argv-structured presence scan over
+ *                    `ctx.input.args`). Trinary only on missing `args`
+ *                    (non-bash); same `onUnknown:` projection.
  *   - `not`        — nested `not:` block; dispatched to
  *                    {@link evaluateNotBlock} which composes leaves with
  *                    Kleene 3-valued AND and applies the block-level
@@ -1090,10 +1851,12 @@ async function evaluateNotBlock(
  * explicit modifiers stay honored exactly as before (rule-path
  * behavior is byte-identical).
  *
- * Escapes `evaluateWhen` does NOT swallow (`UnknownPredicateError`,
- * `evaluateHappened` shape throws, …) propagate to the caller — the
- * exemption call site in the evaluator wraps the whole clause in its
- * own try/catch and treats a throw as "does not match" (S1).
+ * Escapes `evaluateWhen` does NOT swallow (`evaluateMissing` shape
+ * throws, …) propagate to the caller — the exemption call site in the
+ * evaluator wraps the whole clause in its own try/catch and treats a
+ * throw as "does not match" (S1). Unregistered predicate keys are NOT
+ * escapes anymore (issue #75): they project `"unknown"` inline,
+ * fail-closed in rule mode, no-match in exemption mode.
  */
 export async function evaluateWhen(
   when: TopLevelWhenClause<string> | undefined,
@@ -1104,6 +1867,8 @@ export async function evaluateWhen(
   source: string,
   onUnknownDefault: "allow" | "block" = "block",
   ignoreExplicitModifiers = false,
+  descriptors?: Record<string, CLIDescriptor>,
+  arityCache?: Map<string, ResolvedArity>,
 ): Promise<boolean> {
   if (!when) return true;
 
@@ -1129,9 +1894,51 @@ export async function evaluateWhen(
       continue;
     }
 
-    // Built-in: happened (session-entry presence check). Boolean.
-    if (key === "happened") {
-      if (!evaluateHappened(value, ctx, ruleName)) return false;
+    // Built-in: subcommand. Trinary leaf with leaf-level `onUnknown:`
+    // policy (read via the shared adapter — inner/exemption spreads
+    // carry no modifier, so the default / hard-exemption projection
+    // applies there; S1 strict).
+    if (key === "subcommand") {
+      const verdict = evaluateSubcommand(
+        value,
+        ctx.input.args,
+        ctx.input.basename,
+        ruleName,
+        source,
+        descriptors,
+        arityCache,
+      );
+      const onUnknown = readLeafOnUnknown(
+        value,
+        onUnknownDefault,
+        ignoreExplicitModifiers,
+      );
+      if (!projectVerdict(verdict, onUnknown)) return false;
+      continue;
+    }
+
+    // Built-in: flag. Same trinary adapter as `subcommand` (unknown
+    // only on non-bash tools with no `args`).
+    if (key === "flag") {
+      const verdict = evaluateFlag(
+        value,
+        ctx.input.args,
+        ctx.input.basename,
+        descriptors,
+        arityCache,
+      );
+      const onUnknown = readLeafOnUnknown(
+        value,
+        onUnknownDefault,
+        ignoreExplicitModifiers,
+      );
+      if (!projectVerdict(verdict, onUnknown)) return false;
+      continue;
+    }
+
+    // Built-in: missing (session-entry presence check). Boolean.
+    if (key === "missing") {
+      if (!evaluateMissing(value, ctx, ruleName)) return false;
       continue;
     }
 
@@ -1148,6 +1955,8 @@ export async function evaluateWhen(
         source,
         onUnknownDefault,
         ignoreExplicitModifiers,
+        descriptors,
+        arityCache,
       );
       if (!notFires) return false;
       continue;
@@ -1168,8 +1977,9 @@ export async function evaluateWhen(
       const fn = value as PredicateFn;
       let verdict: PredicateVerdict;
       try {
-        verdict = Boolean(await fn(ctx));
+        verdict = Boolean(await withTimeLimit(() => fn(ctx)));
       } catch (err) {
+        if (isTimeLimitError(err)) throw err;
         const msg =
           err instanceof Error
             ? `${err.message}\n${err.stack ?? ""}`
@@ -1192,8 +2002,31 @@ export async function evaluateWhen(
 
     // Plugin-registered predicate. Trinary leaf adapter awaits, narrows,
     // catches throws, then leaf-level `onUnknown:` projects to boolean.
+    // Unregistered keys (issue #75 layer 2, defense-in-depth) project
+    // `"unknown"` under the applicable `onUnknown:` policy instead of
+    // throwing — consistent with handler-throws, so a rule with an
+    // unknown key fails CLOSED in rule mode (fires) rather than
+    // silently disappearing down the per-rule catch-and-skip.
+    // Exemption mode (`onUnknownDefault: "allow"`) projects to
+    // no-match, so the guard still fires (no S1 regression). Warns
+    // loudly either way so the missing plugin surfaces in logs.
     const handler = predicates[key];
-    if (handler === undefined) throw new UnknownPredicateError(key);
+    if (handler === undefined) {
+      console.warn(
+        `[pi-steering] Rule "${ruleName}"@${source}: when.${key} names ` +
+          `an unregistered predicate — projecting "unknown" (fail-closed ` +
+          `under the block-level onUnknown policy). Install the plugin ` +
+          `that provides "${key}" (or fix the typo).`,
+      );
+      const unknownVerdict: PredicateVerdict = "unknown";
+      const onUnknown = readLeafOnUnknown(
+        value,
+        onUnknownDefault,
+        ignoreExplicitModifiers,
+      );
+      if (!projectVerdict(unknownVerdict, onUnknown)) return false;
+      continue;
+    }
     const verdict = await evaluateLeafTrinary(
       handler,
       value,

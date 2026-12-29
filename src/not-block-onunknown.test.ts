@@ -176,7 +176,7 @@ describe("RESERVED_PREDICATE_KEYS: type \u2194 runtime sync pin", () => {
     assert.equal(isReservedPredicateKey("cwd"), false);
     assert.equal(isReservedPredicateKey("branch"), false);
     assert.equal(isReservedPredicateKey("commitsAhead"), false);
-    assert.equal(isReservedPredicateKey("happened"), false);
+    assert.equal(isReservedPredicateKey("missing"), false);
     assert.equal(isReservedPredicateKey("condition"), false);
   });
 
@@ -248,8 +248,7 @@ describe("Rule.when: registry-driven mapped type wireup", () => {
     const _r: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: {
         cwd: /work/,
@@ -264,8 +263,7 @@ describe("Rule.when: registry-driven mapped type wireup", () => {
     const _r: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: {
         not: {
@@ -281,8 +279,7 @@ describe("Rule.when: registry-driven mapped type wireup", () => {
     const _r: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: {
         not: {
@@ -317,8 +314,7 @@ describe("validateWhenClauseShape: nested-not: rejection", () => {
     const rule: Rule = {
       name: "nested-not-via-cast",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: { not: { not: { cwd: /work/ } } } as unknown as NonNullable<
         Rule["when"]
@@ -394,15 +390,17 @@ describe("validateWhenClauseShape: nested-not: rejection", () => {
 // ---------------------------------------------------------------------------
 
 describe("BuiltInWhenLeaves: shape pin", () => {
-  it("BuiltInWhenLeaves contains exactly { happened, condition, cwd }", () => {
+  it("BuiltInWhenLeaves contains exactly { missing, condition, cwd, subcommand, flag }", () => {
     // Compile-only assertion. If a future change adds a new built-in
     // non-registry leaf (e.g., `tool?:`) without updating the pin, this
     // fails to typecheck — forces a deliberate decision rather than
     // silently widening the surface that ships with the engine itself.
     type _BuiltInShape = keyof BuiltInWhenLeaves extends
-      | "happened"
+      | "missing"
       | "condition"
       | "cwd"
+      | "subcommand"
+      | "flag"
       ? true
       : false;
     const _b: _BuiltInShape = true;
@@ -413,18 +411,23 @@ describe("BuiltInWhenLeaves: shape pin", () => {
   it("BuiltInWhenLeavesOuter and BuiltInWhenLeavesInner share the same key set", () => {
     // Outer/Inner split formalizes the leaf-level `onUnknown:` ban
     // inside `not:` (parity with registry-driven inner predicates).
-    // Both flavors carry `happened?:`, `condition?:`, `cwd?:`; only
-    // `cwd:`'s spread shape differs.
+    // Both flavors carry `missing?:`, `condition?:`, `cwd?:`,
+    // `subcommand?:`, `flag?:`; only the spread shapes differ
+    // (`onUnknown?:` dropped inside `not:`).
     type _OuterKeys = keyof BuiltInWhenLeavesOuter extends
-      | "happened"
+      | "missing"
       | "condition"
       | "cwd"
+      | "subcommand"
+      | "flag"
       ? true
       : false;
     type _InnerKeys = keyof BuiltInWhenLeavesInner extends
-      | "happened"
+      | "missing"
       | "condition"
       | "cwd"
+      | "subcommand"
+      | "flag"
       ? true
       : false;
     const _outer: _OuterKeys = true;
@@ -465,8 +468,7 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _ban: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: {
         not: {
@@ -485,8 +487,7 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _bareInsideNot: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: { not: { cwd: /work/ } },
     };
@@ -495,12 +496,70 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _blockLevel: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: { not: { cwd: /work/, onUnknown: "block" } },
     };
     void _blockLevel;
+
+    assert.ok(true);
+  });
+
+  it("Rule.when rejects leaf-level onUnknown on subcommand/flag inside not:", () => {
+    // Same silent fail-OPEN ban as `cwd:` above, extended to the ARGV
+    // leaves (issue #90): inner spreads carry no `onUnknown?:` — the
+    // block-level modifier owns the walker-unknown projection.
+    const _banSub: Rule = {
+      name: "x",
+      tool: "bash",
+      command: "x",
+      reason: "x",
+      when: {
+        not: {
+          subcommand: {
+            anyOf: ["push"],
+            // @ts-expect-error: leaf-level onUnknown forbidden inside not:
+            onUnknown: "allow",
+          },
+        },
+      },
+    };
+    void _banSub;
+    const _banFlag: Rule = {
+      name: "x",
+      tool: "bash",
+      command: "x",
+      reason: "x",
+      when: {
+        not: {
+          flag: {
+            anyOf: [{ aliases: ["--force"], takesValue: false }],
+            // @ts-expect-error: leaf-level onUnknown forbidden inside not:
+            onUnknown: "allow",
+          },
+        },
+      },
+    };
+    void _banFlag;
+
+    // Sibling positives: bare + spread ARGV leaves inside not:, and
+    // block-level onUnknown alongside them, all typecheck cleanly.
+    const _ok: Rule = {
+      name: "x",
+      tool: "bash",
+      command: "x",
+      reason: "x",
+      when: {
+        not: {
+          subcommand: { anyOf: [["s3", "ls"]] },
+          flag: {
+            anyOf: [{ aliases: ["-f"], takesValue: false }],
+          },
+          onUnknown: "block",
+        },
+      },
+    };
+    void _ok;
 
     assert.ok(true);
   });
@@ -518,8 +577,7 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _banSpread: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: {
         // @ts-expect-error: condition?: is bare PredicateFn — spread shape forbidden
@@ -532,8 +590,7 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _bareOuter: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: { condition: () => true },
     };
@@ -542,8 +599,7 @@ describe("BuiltInWhenLeaves: shape pin", () => {
     const _bareInner: Rule = {
       name: "x",
       tool: "bash",
-      field: "command",
-      pattern: "^x",
+      command: "x",
       reason: "x",
       when: { not: { condition: () => true } },
     };

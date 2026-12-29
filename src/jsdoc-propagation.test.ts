@@ -24,7 +24,7 @@
  * underlying interface member is no longer reachable from the
  * synthesized symbol.
  *
- * Built-in non-registry leaves (`cwd:`, `happened:`, `condition:`)
+ * Built-in non-registry leaves (`cwd:`, `missing:`, `condition:`)
  * don't share this regression vector — their JSDoc propagates through
  * the trivial `interface property → property symbol` path on
  * `BuiltInWhenLeavesOuter` / `BuiltInWhenLeavesInner` and the
@@ -36,7 +36,6 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 
 import * as ts from "typescript";
 
@@ -50,7 +49,7 @@ import type {
 
 void (0 as unknown as TopLevelWhenClause | TopLevelWhenClauseNoRecurse);
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HERE = import.meta.dirname;
 const PLUGIN_GIT_PATH = path.resolve(HERE, "plugins/git/index.ts");
 const SCHEMA_PATH = path.resolve(HERE, "schema.ts");
 const INDEX_PATH = path.resolve(HERE, "index.ts");
@@ -140,8 +139,7 @@ const IMPORT_HEADER = [
 const RULE_BOILERPLATE = [
   '\tname: "x",',
   '\ttool: "bash",',
-  '\tfield: "command",',
-  '\tpattern: "^x",',
+  '\tcommand: "x",',
   '\treason: "x",',
 ].join("\n");
 
@@ -224,8 +222,7 @@ describe("JSDoc propagation through TopLevelWhenClause mapped type", () => {
         "\t\t{",
         '\t\t\tname: "inline",',
         '\t\t\ttool: "bash",',
-        '\t\t\tfield: "command",',
-        '\t\t\tpattern: "^x",',
+        '\t\t\tcommand: "x",',
         '\t\t\treason: "x",',
         "\t\t\twhen: { isClean: false },",
         "\t\t},",
@@ -256,8 +253,7 @@ describe("JSDoc propagation through TopLevelWhenClause mapped type", () => {
         "const myRule = {",
         '\tname: "factored",',
         '\ttool: "bash",',
-        '\tfield: "command",',
-        '\tpattern: "^x",',
+        '\tcommand: "x",',
         '\treason: "x",',
         "\twhen: { isClean: false },",
         "} as const satisfies Rule;",

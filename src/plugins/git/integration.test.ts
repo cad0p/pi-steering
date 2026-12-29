@@ -14,8 +14,8 @@
  *
  *   1. Plugin resolution - predicates, rules, trackers, and
  *      trackerExtensions land in the resolved state.
- *   2. `DEFAULT_RULES` still block basic force-push regardless of the
- *      plugin (sanity: plugin wiring hasn't broken the core).
+ *   2. The migrated `no-force-push` rail (ex-engine-default, issue #72)
+ *      still blocks basic force-push when declared explicitly.
  *   3. Branch predicate against a fake git `exec` - fires on main,
  *      allows on feature.
  *   4. `-C /other` cwd extension doesn't accidentally bypass the rule.
@@ -32,7 +32,6 @@ import type {
   ExecResult as PiExecResult,
 } from "@earendil-works/pi-coding-agent";
 import { makeCtx, makeTrackedHost } from "../../__test-helpers__.ts";
-import { DEFAULT_RULES } from "../../defaults.ts";
 import { buildEvaluator } from "../../evaluator.ts";
 import { resolvePlugins } from "../../plugin-merger.ts";
 import type { SteeringConfig } from "../../schema.ts";
@@ -52,9 +51,9 @@ function bashEvent(command: string): BashToolCallEvent {
 }
 
 /**
- * Build an evaluator that mirrors the realistic wiring: defaults +
- * the git plugin + any extra user rules. Uses `makeTrackedHost` for
- * a controllable `exec` stub.
+ * Build an evaluator that mirrors the realistic wiring: the git
+ * plugin + any extra user rules. Uses `makeTrackedHost` for a
+ * controllable `exec` stub.
  */
 function buildRuntime(
   config: SteeringConfig,
@@ -74,7 +73,7 @@ function buildRuntime(
   // (`src/index.ts`) passes the same list.
   const resolved = resolvePlugins(plugins, config, ["cwd"]);
   const evaluator = buildEvaluator(
-    { ...config, rules: config.rules ?? [...DEFAULT_RULES] },
+    { ...config, rules: config.rules ?? [] },
     resolved,
     host,
   );
@@ -149,12 +148,15 @@ describe("git plugin: registration + resolution", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. DEFAULT_RULES still work with the plugin loaded
+// 2. The migrated no-force-push rail works with the plugin loaded
 // ---------------------------------------------------------------------------
 
-describe("git plugin: does not break DEFAULT_RULES", () => {
-  it("`git push --force` still blocks via no-force-push", async () => {
-    const { evaluator } = buildRuntime({ plugins: [gitPlugin] });
+describe("git plugin: migrated no-force-push rail (issue #72)", () => {
+  it("`git push --force` blocks via no-force-push", async () => {
+    const { evaluator } = buildRuntime({
+      plugins: [gitPlugin],
+      rules: [], // only plugin-shipped rules; nothing is engine-injected
+    });
     const res = await evaluator.evaluate(
       bashEvent("git push --force origin main"),
       makeCtx("/repo"),
@@ -174,7 +176,7 @@ describe("git plugin: no-main-commit via branch predicate", () => {
     const { evaluator } = buildRuntime(
       {
         plugins: [gitPlugin],
-        rules: [], // only plugin-shipped rules, no DEFAULT_RULES to confuse
+        rules: [], // only plugin-shipped rules; nothing is engine-injected
       },
       branchExec("main"),
     );
@@ -238,38 +240,42 @@ describe("git plugin: -C routing does not bypass no-main-commit", () => {
     assert.equal(res, undefined);
   });
 
-  it("`git --git-dir=/other commit` forwards effective cwd through to the branch predicate", async () => {
-    // This pins the cwd-tracker-extension wire-up end-to-end: the
-    // `--git-dir=/other` flag is parsed by the plugin's cwd extension,
-    // producing walker cwd `/other` for that command ref. The branch
-    // predicate then runs `git branch --show-current` with `cwd:
-    // "/other"`. We assert that cwd on the exec call to pin the
-    // extension reached the evaluator (via the `knownBuiltinTrackers`
-    // hint and the evaluator's `composeBuiltinCwd` helper).
+  it("`git --git-dir=/other commit` reads the branch THROUGH --git-dir", async () => {
+    // The repository a `--git-dir` names is resolved by git itself
+    // (`rev-parse --absolute-git-dir`), and the branch is then read
+    // through `--git-dir`, so the flag reaches the predicate with no work
+    // tree involved at all (a `.git` dir has no `git branch` cwd of its own).
     const { evaluator, host } = buildRuntime(
       { plugins: [gitPlugin], rules: [] },
-      branchExec("main"),
+      async (cmd, args) => {
+        if (cmd === "git" && args.at(-1) === "--absolute-git-dir") {
+          return {
+            stdout: "/other/.git\n",
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }
+        return branchExec("main")(cmd, args);
+      },
     );
-    await evaluator.evaluate(
+    const res = await evaluator.evaluate(
       bashEvent("git --git-dir=/other commit -m 'x'"),
       makeCtx("/repo"),
       0,
     );
+    assert.ok(res && res.block === true);
     const branchCall = host.execCalls.find(
       (c) =>
-        c.cmd === "git" &&
-        c.args[0] === "branch" &&
-        c.args[1] === "--show-current",
+        c.cmd === "git" && c.args[0] === "--git-dir" && c.args[2] === "branch",
     );
-    assert.ok(
-      branchCall !== undefined,
-      "expected a `git branch --show-current` call",
-    );
-    assert.equal(
-      branchCall.cwd,
-      "/other",
-      "branch predicate should run in the cwd produced by the --git-dir= extension",
-    );
+    assert.ok(branchCall !== undefined, "expected a --git-dir branch read");
+    assert.deepEqual(branchCall.args, [
+      "--git-dir",
+      "/other/.git",
+      "branch",
+      "--show-current",
+    ]);
   });
 });
 
@@ -534,13 +540,17 @@ describe("git plugin: isClean spread form drives through readLeafOnUnknown", () 
     // Stub `git status --porcelain` to report a dirty tree.
     const { evaluator } = buildRuntime(
       {
-        plugins: [gitPlugin],
+        plugins: [
+          gitPlugin,
+          // Explicit strict: these suites pin isClean behavior, not
+          // npm argv arity (issue #107 loudness).
+          { name: "npm-facts", cliDescriptors: { npm: {} } },
+        ],
         rules: [
           {
             name: "deploy-requires-clean",
             tool: "bash",
-            field: "command",
-            pattern: /^npm\s+run\s+deploy\b/,
+            command: "npm",
             reason: "Working tree dirty.",
             when: { isClean: { value: false, onUnknown: "allow" } },
           },
@@ -580,13 +590,17 @@ describe("git plugin: isClean spread form drives through readLeafOnUnknown", () 
     // `onUnknown: "allow"` projects unknown → false, the rule skips.
     const { evaluator } = buildRuntime(
       {
-        plugins: [gitPlugin],
+        plugins: [
+          gitPlugin,
+          // Explicit strict: these suites pin isClean behavior, not
+          // npm argv arity (issue #107 loudness).
+          { name: "npm-facts", cliDescriptors: { npm: {} } },
+        ],
         rules: [
           {
             name: "deploy-requires-clean",
             tool: "bash",
-            field: "command",
-            pattern: /^npm\s+run\s+deploy\b/,
+            command: "npm",
             reason: "Working tree dirty.",
             when: { isClean: { value: false, onUnknown: "allow" } },
           },
@@ -649,13 +663,17 @@ describe("git plugin: README equivalence — isClean: false vs not: { isClean: t
   it("`when: { isClean: false }` does NOT fire on git failure (handler returns false → leaf false → rule skips)", async () => {
     const { evaluator } = buildRuntime(
       {
-        plugins: [gitPlugin],
+        plugins: [
+          gitPlugin,
+          // Explicit strict: these suites pin isClean behavior, not
+          // npm argv arity (issue #107 loudness).
+          { name: "npm-facts", cliDescriptors: { npm: {} } },
+        ],
         rules: [
           {
             name: "deploy-requires-clean-positive",
             tool: "bash",
-            field: "command",
-            pattern: /^npm\s+run\s+deploy\b/,
+            command: "npm",
             reason: "Working tree must be clean.",
             when: { isClean: false },
           },
@@ -678,13 +696,17 @@ describe("git plugin: README equivalence — isClean: false vs not: { isClean: t
   it("`when: { not: { isClean: true } }` FIRES on git failure (handler returns false → Kleene-AND-false-absorbs → not-flip = true)", async () => {
     const { evaluator } = buildRuntime(
       {
-        plugins: [gitPlugin],
+        plugins: [
+          gitPlugin,
+          // Explicit strict: these suites pin isClean behavior, not
+          // npm argv arity (issue #107 loudness).
+          { name: "npm-facts", cliDescriptors: { npm: {} } },
+        ],
         rules: [
           {
             name: "deploy-requires-clean-not",
             tool: "bash",
-            field: "command",
-            pattern: /^npm\s+run\s+deploy\b/,
+            command: "npm",
             reason: "Working tree must be clean.",
             when: { not: { isClean: true } },
           },

@@ -42,13 +42,14 @@
  *     on the NEXT evaluation, not the current one.
  */
 
+import type { Tracker } from "@cad0p/unbash-walker";
 import type {
   ExtensionContext,
   ExecResult as PiExecResult,
   ToolCallEvent,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_PLUGINS, DEFAULT_RULES } from "../defaults.ts";
+import { arityOf } from "../arity.ts";
 import {
   buildEvaluator,
   EVALUATOR_BUILTIN_TRACKERS,
@@ -58,11 +59,24 @@ import {
 import {
   AGENT_LOOP_INDEX_KEY,
   createAppendEntry,
+  createReadFile,
   isPlainObject,
 } from "../evaluator-internals/context.ts";
 import type { SyntheticEntry } from "../evaluator-internals/speculative-synthesis.ts";
+import {
+  BLOCK_REASON_PREAMBLE,
+  ENGINE_ERROR_PREAMBLE,
+} from "../helpers/block-reason-preamble.ts";
+import { commandFromInput } from "../helpers/command.ts";
+import type { ReadRegularFileOptions } from "../helpers/read-regular-file.ts";
 import { finalizePluginState } from "../internal/finalize-plugin-state.ts";
-import { runMergerPipeline } from "../internal/session-runtime.ts";
+import {
+  formatAggregatedDiagnostics,
+  runMergerPipeline,
+} from "../internal/session-runtime.ts";
+import { withTimeLimit } from "../internal/time-limit.ts";
+import { WATCH_DEFAULT_WALK } from "../internal/walk-registry.ts";
+import { extractRefTextsForBash } from "../internal/watch-matcher.ts";
 import {
   buildObserverDispatcher,
   matchesWatch,
@@ -185,32 +199,34 @@ export interface Harness {
   readonly resolved: ResolvedPluginState;
   /**
    * Every {@link SteeringDiagnostic} produced while building the
-   * harness — merge-side (within-layer collisions, cross-config
-   * collisions when {@link LoadHarnessOptions.includeDefaults} is
-   * `true`) and plugin-merger-side (predicate / observer / rule /
+   * harness — merge-side (within-layer collisions, cross-bucket
+   * rule-collision warnings between inline rules and plugin-shipped
+   * rules) and plugin-merger-side (predicate / observer / rule /
    * extension-orphan / reserved-name / invalid-name diagnostics,
    * plus user-config rule and observer name validation).
    *
-   * Unlike production, `loadHarness` does NOT throw on error-class
-   * diagnostics. Plugin-author tests assert directly on this array
-   * (e.g. `harness.diagnostics.some(d => d.kind === "reserved-tracker-name")`)
-   * so the failure surface is observable in test output rather than
-   * a thrown error that hides which other diagnostics fired. Both
-   * plugin-shipped and user-config malformed names route through the
-   * same `kind: "invalid-name"` diagnostic stream — plugin-author
-   * tests can use a uniform matrix of malformed-name cases without
-   * worrying about which surface raised the issue.
+   * Error-class diagnostics THROW (2026-12-15): an invalid config is
+   * not a harness you can read "allowed" off, so `loadHarness` throws
+   * production's aggregated body instead of returning a no-op
+   * evaluator. Tests that are ABOUT the invalid-config path opt out
+   * with `allowInvalidConfig: true` and then read this array — the
+   * no-op pair carries every diagnostic. Warning-class diagnostics
+   * never throw here, so a plugin-author test still asserts directly
+   * on this array for those (e.g.
+   * `harness.diagnostics.some(d => d.kind === "rule-collision")`).
    *
    * Production-strictness divergence: `loadHarness` does NOT honor
    * the merged config's `failOnWarnings` flag. Production's
    * `buildSessionRuntime` throws when `failOnWarnings !== false`
-   * (default `true`) AND any warning-class diagnostic is present;
+   * (default `true`) AND any ESCALATING warning-class diagnostic is
+   * present (a warning with `escalates: false` — cross-layer
+   * shadowing — is printed and never thrown);
    * the harness ignores `failOnWarnings` and returns a real
    * evaluator/dispatcher running on the post-collision merged
    * state. Tests intending to use the harness as a "production
    * prediction" should check this array against the strict-mode
    * rule themselves, e.g.
-   * `harness.diagnostics.some(d => d.type === "error" || (config.failOnWarnings !== false && d.type === "warning"))`
+   * `harness.diagnostics.some(d => d.type === "error" || (config.failOnWarnings !== false && d.type === "warning" && d.escalates !== false))`
    * before treating the harness's verdict as production-faithful.
    */
   readonly diagnostics: readonly SteeringDiagnostic[];
@@ -224,23 +240,34 @@ export interface LoadHarnessOptions {
   readonly config: SteeringConfig;
 
   /**
-   * Prepend {@link DEFAULT_PLUGINS} to `config.plugins` and
-   * {@link DEFAULT_RULES} to `config.rules` at the innermost
-   * position. Mirrors the production flag via
-   * `!config.disableDefaults`, but kept explicit here so tests can
-   * exercise default rules without editing the config under test.
-   *
-   * Default: `false`.
-   */
-  readonly includeDefaults?: boolean;
-
-  /**
    * Host to drive `exec` / `appendEntry` off. Defaults to an
    * in-memory stub whose `exec` rejects with a clear error (tests
    * needing exec must stub it explicitly) and whose `appendEntry`
    * is a silent sink.
    */
   readonly host?: EvaluatorHost;
+
+  /**
+   * WHAT A TEST AUTHOR MEANS BY "THIS CONFIG IS INVALID".
+   *
+   * Default `false`: an error-class diagnostic THROWS out of
+   * {@link loadHarness}, with the same aggregated body production's
+   * `buildSessionRuntime` throws. That is the point — until
+   * 2026-12-15 the harness answered an invalid config with a NO-OP
+   * evaluator that allowed every tool call, so a whole composed
+   * config could be rejected while a test read "allowed, zero exec
+   * calls" and concluded the rules were inert (measured: pc-control's
+   * three rails, two days of every guard off). A harness that reports
+   * "allowed" for a config the runtime would refuse to load is a
+   * false green, which is the one thing a guardrail's test must never
+   * produce.
+   *
+   * `true` restores the no-op pair, for the tests that are ABOUT the
+   * invalid-config path itself: assert on
+   * `harness.diagnostics`/`harness.resolved` with a harness that
+   * never fires, instead of catching.
+   */
+  readonly allowInvalidConfig?: boolean;
 }
 
 /**
@@ -250,7 +277,6 @@ export interface LoadHarnessOptions {
  */
 export function loadHarness(options: LoadHarnessOptions): Harness {
   const inputConfig = options.config;
-  const includeDefaults = options.includeDefaults ?? false;
 
   // Run the same merge that production does (single layer here, since
   // loadHarness operates on an in-memory config rather than a
@@ -260,18 +286,15 @@ export function loadHarness(options: LoadHarnessOptions): Harness {
   // `tracker-name-collision` flagged by `buildConfig` is not also
   // re-flagged by `resolvePlugins`. The diagnostics surface within-
   // layer rule-name and observer-name collisions, plus tracker-name
-  // collisions and the cross-config plugin-name collisions that
-  // `includeDefaults: true` can introduce against DEFAULT_PLUGINS.
-  const defaults: SteeringConfig | undefined = includeDefaults
-    ? { rules: DEFAULT_RULES, plugins: DEFAULT_PLUGINS }
-    : undefined;
+  // collisions and cross-bucket rule-collision warnings between
+  // inline rules and declared plugins' shipped rules.
   const {
     merged: mergedConfig,
     resolved,
     diagnostics,
-  } = runMergerPipeline([inputConfig], defaults, EVALUATOR_BUILTIN_TRACKERS);
+  } = runMergerPipeline([inputConfig], EVALUATOR_BUILTIN_TRACKERS);
 
-  // Apply `config.disabledRules` to user + default rules. Plugin-shipped
+  // Apply `config.disabledRules` to user rules. Plugin-shipped
   // rules are filtered inside `resolvePlugins`. Mirrors
   // `buildSessionRuntime`.
   const disabled = new Set(mergedConfig.disabledRules ?? []);
@@ -296,6 +319,13 @@ export function loadHarness(options: LoadHarnessOptions): Harness {
   // surface flagged the problem. Mirrors production's bridge-disabled
   // state under the same conditions.
   if (resolved === null || diagnostics.some((d) => d.type === "error")) {
+    // FAIL LOUD (2026-12-15). The default is production's own body, thrown
+    // here rather than swallowed into a no-op pair: a config the runtime
+    // refuses to load must never read as "no rule fired". See
+    // `LoadHarnessOptions.allowInvalidConfig` for the opt-out.
+    if (options.allowInvalidConfig !== true) {
+      throw new Error(formatAggregatedDiagnostics(diagnostics));
+    }
     return buildNoopHarness(filteredConfig, diagnostics);
   }
 
@@ -342,6 +372,7 @@ function buildNoopHarness(
     trackers: {},
     trackerModifiers: {},
     composedTrackers: {},
+    cliDescriptors: {},
     rules: [],
     rulePluginOwners: {},
     // Mirror harness.diagnostics so consumers reading either surface
@@ -401,7 +432,7 @@ export interface PriorEntryOptions {
   /**
    * Agent-loop index to stamp on the payload. The engine's live
    * `appendEntry` wrapper stamps this automatically on every write;
-   * fixture entries must reproduce the same shape so `when.happened:
+   * fixture entries must reproduce the same shape so `when.missing:
    * { in: "agent_loop" }` scope filtering works identically whether
    * the entry was written at runtime or seeded into the mock.
    *
@@ -447,8 +478,8 @@ export interface PriorEntryOptions {
  *       priorEntry("ws-sync-done", {}, { agentLoopIndex: 5 }),
  *     ],
  *   });
- *   // `when.happened: { event: "ws-sync-done", in: "agent_loop" }`
- *   // now sees the entry as "happened in the current loop".
+ *   // `when.missing: { event: "ws-sync-done", in: "agent_loop" }`
+ *   // now sees the entry as present in the current loop.
  */
 export function priorEntry(
   customType: string,
@@ -536,11 +567,24 @@ export interface MockContextOptions {
   ) => ExecResult | Promise<ExecResult>;
 
   /**
+   * Stub for `ctx.readFile`. Defaults to the PRODUCTION implementation
+   * (`createReadFile`), so a plugin test that points the predicate at a
+   * real file exercises the same `O_NONBLOCK` + `fstat` path the engine
+   * uses — a writer-less FIFO resolves to `null` here exactly as it
+   * would inside pi. Pass a stub only when the predicate must see
+   * specific content the filesystem can't provide.
+   */
+  readonly readFile?: (
+    path: string,
+    opts?: ReadRegularFileOptions,
+  ) => Promise<string | null>;
+
+  /**
    * Prior session entries `findEntries` reads from. Filtered by
    * customType; timestamps parsed from the ISO string to epoch-ms,
    * matching the production shape.
    *
-   * For rules that use `when.happened: { in: "agent_loop" }` (or
+   * For rules that use `when.missing: { in: "agent_loop" }` (or
    * `in: "session"` with the same-loop filter), construct entries
    * via {@link priorEntry} so the engine's reserved
    * `_agentLoopIndex` tag is stamped correctly — hand-rolled
@@ -551,27 +595,41 @@ export interface MockContextOptions {
   readonly entries?: ReadonlyArray<MockEntry>;
 
   /**
-   * Per-ref speculative events the built-in `when.happened` predicate
+   * Per-ref speculative events the built-in `when.missing` predicate
    * reads from `ctx.walkerState.events` (see
    * {@link PredicateContext.walkerState}'s reserved `events` key).
    * Keys are the `customType` event literals; values are the
    * synthetic entries for that type. When provided, overwrites any
    * `events` entry on the caller's {@link walkerState}.
    *
-   * Use this to drive `when.happened` with `in: "tool_call"` (or any plugin
+   * Use this to drive `when.missing` with `in: "tool_call"` (or any plugin
    * predicate that introspects `walkerState.events`) in isolation
    * without wiring up `loadHarness` + a full bash event. The shape
    * matches what the walker-level synthesis pass produces in
    * production — `{ data, timestamp, speculative: true }` per entry.
    */
   readonly toolCallEvents?: Readonly<Record<string, readonly SyntheticEntry[]>>;
+
+  /**
+   * CLI descriptors for the facade binding symmetry (issue #110).
+   * When provided, `command` binds via
+   * `arityOf(input.basename, descriptors, cache)` exactly as the engine
+   * does per ref. Omitted descriptors + defined basename → THROWS
+   * `MissingDescriptorError` (binding symmetry — mocks don't silently
+   * strict where prod loudly blocks). Nameless → silent strict.
+   */
+  readonly descriptors?: Readonly<
+    Record<string, import("../schema.ts").CLIDescriptor>
+  >;
 }
 
 /**
  * Build a {@link PredicateContext} for unit-testing predicates in
  * isolation. See {@link MockContextOptions} for defaults. The returned
  * context's `appendEntry` captures into a buffer accessible via
- * {@link getAppendedEntries}.
+ * {@link getAppendedEntries}. The `command` view derives from the
+ * resolved `input` — `mockContext({ input: { tool: "bash", args: […] } })`
+ * drives `ctx.command` the same way the engine does.
  */
 export function mockContext(
   options: MockContextOptions = {},
@@ -610,16 +668,31 @@ export function mockContext(
   // `{ value, _agentLoopIndex }`. Without this, a rule author testing
   // their self-mark pattern via `mockContext` would see un-tagged
   // entries that would never have been written that way in
-  // production, and a follow-up `when.happened: { in: "agent_loop" }`
+  // production, and a follow-up `when.missing: { in: "agent_loop" }`
   // simulation would disagree with the real engine.
   const bufferingHost = bufferingAppendHost(buffer);
 
+  // Binding symmetry (issue #110): mirror the engine — per-call arityCache,
+  // arityOf(input.basename, options.descriptors, cache) → commandFromInput.
+  // Omitted options.descriptors + defined basename → THROW
+  // MissingDescriptorError exactly as the engine does (a mock that silently
+  // stricts where prod loudly blocks is a lie). Nameless → EMPTY_ARITY.
+  const mockArityCache = new Map();
+  const mockArity = arityOf(
+    input.basename,
+    options.descriptors as
+      | Record<string, import("../schema.ts").CLIDescriptor>
+      | undefined,
+    mockArityCache,
+  );
   const ctx: PredicateContext = {
     cwd,
     tool,
     input,
+    command: commandFromInput(input, mockArity),
     agentLoopIndex,
     exec: buildExec(options.exec, "mockContext"),
+    readFile: options.readFile ?? createReadFile(),
     appendEntry: createAppendEntry(bufferingHost, agentLoopIndex),
     findEntries: buildFindEntries(options.entries ?? []),
     // Cast: mockContext's walkerState may be a user-supplied `Partial<
@@ -661,11 +734,27 @@ function defaultInputFor(tool: "bash" | "write" | "edit"): PredicateToolInput {
  * Options for {@link mockObserverContext}. Observers don't see
  * `tool`, `input`, or `walkerState` — those are predicate-side
  * concepts — so those fields are omitted here.
+ *
+ * The `walkRegistry` extension belongs HERE (not on
+ * {@link MockContextOptions}): it drives the observer's
+ * `watch.inputMatches.command` resolution, a watch-surface-only
+ * concept.
  */
 export type MockObserverContextOptions = Omit<
   MockContextOptions,
   "tool" | "input" | "walkerState" | "toolCallEvents"
->;
+> & {
+  /**
+   * Effective walker registry for resolving `watch.inputMatches.command`
+   * on bash events. Defaults to {@link WATCH_DEFAULT_WALK} (builtin env
+   * only). Pass a `buildWalkRegistry(resolved)` result (from
+   * `internal/walk-registry.ts`) to test an observer against the SAME
+   * plugin-composed env trackers production dispatch uses — without it,
+   * the lightweight `testObserver` path can pass green while production
+   * dispatch diverges (issue #54 verification-tool blind spot).
+   */
+  readonly walkRegistry?: Record<string, Tracker<unknown>>;
+};
 
 /**
  * Build an {@link ObserverContext} for unit-testing observer
@@ -722,7 +811,7 @@ export function mockObserverContext(
 //
 //   - Drive a multi-call sequence where earlier `appendEntry` writes
 //     must be visible to later `findEntries` reads (self-marking rules,
-//     `when.happened` gating, observer → rule handoff).
+//     `when.missing` gating, observer → rule handoff).
 //   - Assert the exact shape of `appendEntry` writes (audit entries,
 //     tracker state) without going through a shorthand expectation.
 //   - Compose a custom {@link EvaluatorHost} for an existing
@@ -1150,7 +1239,7 @@ function resolveToolResultEvent(
  * });
  * ```
  *
- * Chain-aware predicates (e.g. the built-in `happened` with its
+ * Chain-aware predicates (e.g. the built-in `missing` with its
  * `&&`-chain speculative allow) read per-ref synthetic events from
  * `ctx.walkerState.events`. Populate `toolCallEvents` (or set
  * `walkerState` directly) in {@link MockContextOptions} to simulate
@@ -1201,10 +1290,20 @@ export async function testObserver(
 
   const ctx = mockObserverContext(options);
   const resolvedEvent = resolveToolResultEvent(event);
-  const watchMatched = matchesWatch(observer.watch, resolvedEvent);
+  // Resolve `inputMatches.command` against the caller's walk registry
+  // (default: builtin) + the mock cwd — same derivation shape as
+  // production dispatch's per-event ctx.cwd. Passing a provider always
+  // is safe: `matchesWatch` only invokes it for `command` on bash events.
+  const walkRegistry = options.walkRegistry ?? WATCH_DEFAULT_WALK;
+  const getRefTexts = (): readonly string[] | null =>
+    extractRefTextsForBash(resolvedEvent, {
+      trackers: walkRegistry,
+      cwd: options.cwd ?? "/tmp/test",
+    });
+  const watchMatched = matchesWatch(observer.watch, resolvedEvent, getRefTexts);
 
   if (watchMatched) {
-    await Promise.resolve(observer.onResult(resolvedEvent, ctx));
+    await withTimeLimit(() => observer.onResult(resolvedEvent, ctx));
   }
 
   return { entries: getAppendedEntries(ctx), watchMatched };
@@ -1227,13 +1326,33 @@ export interface ExpectBlocksOptions {
 }
 
 /**
+ * Strip a leading block-reason preamble from `reason`, returning the
+ * remainder (the source-tagged portion).
+ *
+ * Block reasons are prefixed with {@link BLOCK_REASON_PREAMBLE} (rule
+ * path) or {@link ENGINE_ERROR_PREAMBLE} (engine-error path) followed
+ * by `\n\n` (issue #85 — every steering message must state the tool
+ * call was not executed). Matching helpers that anchor on the
+ * `[steering:…]` tag apply this first so their `^` anchors stay
+ * correct. Backward-compatible: reasons in the pre-preamble format
+ * (or anything else) pass through unchanged.
+ */
+function stripPreamble(reason: string): string {
+  for (const p of [BLOCK_REASON_PREAMBLE, ENGINE_ERROR_PREAMBLE]) {
+    if (reason.startsWith(`${p}\n\n`)) return reason.slice(p.length + 2);
+  }
+  return reason;
+}
+
+/**
  * Extract the rule name from a block reason. Reasons are source-tagged
- * as `[steering:<rule>@<source>] …`; we return the `<rule>` portion
+ * as `[steering:<rule>@<source>] …` (after the engine's preamble — see
+ * {@link stripPreamble}); we return the `<rule>` portion
  * so callers can assert by name without caring which plugin shipped
  * the rule.
  */
 function extractRuleName(reason: string): string | null {
-  const m = reason.match(/^\[steering:([^@\]]+)(?:@[^\]]+)?\]/);
+  const m = stripPreamble(reason).match(/^\[steering:([^@\]]+)(?:@[^\]]+)?\]/);
   return m?.[1] ?? null;
 }
 
@@ -1261,7 +1380,10 @@ function interpretResult(result: ToolCallEventResult | void): {
  * Optional `expected.rule` / `expected.reason` narrow the assertion:
  *   - `rule: "no-force-push"` — the fired rule's name must match.
  *   - `reason: /force-push/` — the reason string must match (exact
- *     string or regex).
+ *     string or regex). Matching runs against the rule-authored
+ *     portion of the reason (the engine's preamble is stripped
+ *     first — see {@link stripPreamble}), so `^`-anchored patterns
+ *     and exact strings keep working across the preamble format.
  */
 export async function expectBlocks(
   harness: Harness,
@@ -1295,8 +1417,8 @@ export async function expectBlocks(
   if (expected.reason !== undefined && reason !== null) {
     const matches =
       expected.reason instanceof RegExp
-        ? expected.reason.test(reason)
-        : expected.reason === reason;
+        ? expected.reason.test(stripPreamble(reason))
+        : expected.reason === stripPreamble(reason);
     if (!matches) {
       throw new Error(
         `expectBlocks: reason did not match expected pattern\n` +

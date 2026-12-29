@@ -12,11 +12,13 @@
 
 import { describe, it } from "node:test";
 import type { Plugin } from "@cad0p/pi-steering";
+import gitPlugin from "@cad0p/pi-steering/plugins/git";
 import {
   expectAllows,
   expectBlocks,
   loadHarness,
 } from "@cad0p/pi-steering/testing";
+import { featureBranchHost } from "../__test-helpers__.ts";
 import { workItemFormat } from "../predicates/work-item-format.ts";
 import { commitRequiresWorkItem } from "./commit-requires-work-item.ts";
 
@@ -34,9 +36,10 @@ const testPlugin: Plugin = {
 describe("commit-requires-work-item", () => {
   const harness = loadHarness({
     config: {
-      plugins: [testPlugin],
+      plugins: [testPlugin, gitPlugin],
       rules: [commitRequiresWorkItem],
     },
+    host: featureBranchHost(),
   });
 
   it("blocks a commit missing the work-item tag", async () => {
@@ -60,16 +63,16 @@ describe("commit-requires-work-item", () => {
   });
 
   it('does NOT fire on git log --grep="commit"', async () => {
-    // Make sure the pattern doesn't spuriously match arbitrary
+    // Make sure the routing doesn't spuriously match arbitrary
     // commit-containing text.
     await expectAllows(harness, {
       command: 'git log --grep="commit"',
     });
   });
 
-  it("does NOT fire on `git commit` without -m (the rule's pattern requires -m)", async () => {
-    // The rule pattern anchors on `-m\s`, so this never even
-    // reaches the predicate.
+  it("does NOT fire on `git commit` without -m (the rule's flag leaf requires -m)", async () => {
+    // The rule's `-m` / `--message` flag entry never matches, so this
+    // never even reaches the predicate.
     await expectAllows(harness, { command: "git commit --amend" });
   });
 

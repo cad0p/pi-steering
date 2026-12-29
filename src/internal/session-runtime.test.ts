@@ -18,8 +18,11 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  makeCtx,
   useIsolatedHome,
   writeSteeringSingleFileConfig,
 } from "../__test-helpers__.ts";
@@ -28,6 +31,7 @@ import {
   buildSessionRuntime,
   formatAggregatedDiagnostics,
   formatSingleLineDiagnostic,
+  runMergerPipeline,
 } from "./session-runtime.ts";
 
 /** Minimal evaluator host; the strict-mode tests don't drive evaluation. */
@@ -68,12 +72,48 @@ describe("buildSessionRuntime: strict-mode contract", () => {
   });
 
   it("returns evaluator + dispatcher when there are no diagnostics", async () => {
-    // No config layers, no plugins, no diagnostics. Defaults inject
-    // rules + plugins; both are clean.
+    // No config layers, no plugins, no diagnostics. There are no
+    // engine-injected defaults (issue #72), so an empty home yields
+    // a clean, rule-free runtime.
     const result = await buildSessionRuntime(tmpHome, noopHost);
     assert.ok(result.evaluator);
     assert.ok(result.dispatcher);
     assert.deepEqual(warnings, []);
+  });
+
+  it("fresh-empty config: zero active rules — nothing blocks (issue #72 headline)", async () => {
+    // THE headline behavior change of the defaults cut: a fresh
+    // install with NO steering config has NO implicit rails. Every
+    // former default (no-force-push, no-rm-rf-slash, …) is inert
+    // until its shipping plugin is declared. Assert end-to-end that
+    // the canonical destructive commands evaluate to undefined.
+    const result = await buildSessionRuntime(tmpHome, noopHost);
+    const event = (command: string) => ({
+      type: "tool_call" as const,
+      toolCallId: "t1",
+      toolName: "bash",
+      input: { command },
+    });
+    const ctx = makeCtx(tmpHome);
+    assert.equal(
+      await result.evaluator.evaluate(event("git push --force"), ctx, 0),
+      undefined,
+      "no-force-push must NOT fire without the git plugin declared",
+    );
+    assert.equal(
+      await result.evaluator.evaluate(event("rm -rf /"), ctx, 0),
+      undefined,
+      "no-rm-rf-slash must NOT fire without the rm plugin declared",
+    );
+  });
+
+  it("fresh-empty merged config: the merged universe is empty", async () => {
+    // Merge-level twin of the e2e assertion above: the empty-config
+    // universe is EMPTY (no implicit rails to inherit).
+    const { merged, diagnostics } = runMergerPipeline([], []);
+    assert.equal(merged.rules, undefined);
+    assert.equal(merged.plugins, undefined);
+    assert.deepEqual(diagnostics, []);
   });
 
   it("throws on a warning-class diagnostic by default (failOnWarnings undefined)", async () => {
@@ -84,10 +124,9 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				rules: [
-					{ name: "dup", tool: "bash", field: "command", pattern: /^A/, reason: "first" },
-					{ name: "dup", tool: "bash", field: "command", pattern: /^B/, reason: "second" },
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
 				],
 			};`,
     );
@@ -106,11 +145,11 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				failOnWarnings: false,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				rules: [
-					{ name: "dup", tool: "bash", field: "command", pattern: /^A/, reason: "first" },
-					{ name: "dup", tool: "bash", field: "command", pattern: /^B/, reason: "second" },
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
 				],
 			};`,
     );
@@ -124,6 +163,35 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       ),
       `expected a legacy console.warn for the rule collision; got: ${JSON.stringify(warnings)}`,
     );
+  });
+
+  it("a global file that can't be imported throws, whatever the project's failOnWarnings says", async () => {
+    // The project's file must not be able to turn the person's own
+    // broken rules into "go on without them".
+    const proj = join(tmpHome, "proj");
+    writeSteeringSingleFileConfig(
+      proj,
+      "export default { failOnWarnings: false };",
+    );
+    const agentDir = join(tmpHome, "agent");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "steering.ts"),
+      'import "./not-there.ts";\nexport default {};\n',
+    );
+    await assert.rejects(
+      () => buildSessionRuntime(proj, noopHost, { agentDir }),
+      /^Error: 1 config issue:\n {2}- \[error\] .*agent\/steering\.ts: failed to import/,
+    );
+    // The project's own broken file stays a warning, and the global
+    // layer decides whether that ends the load.
+    writeSteeringSingleFileConfig(proj, 'import "./not-there.ts";');
+    writeFileSync(
+      join(agentDir, "steering.ts"),
+      "export default { failOnWarnings: false };",
+    );
+    await buildSessionRuntime(proj, noopHost, { agentDir });
+    assert.ok(warnings.some((w) => w.includes("failed to import")));
   });
 
   it("throws on an error-class diagnostic regardless of failOnWarnings", async () => {
@@ -144,7 +212,6 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       tmpHome,
       `const t = { initial: "?", unknown: "unknown", modifiers: {}, subshellSemantics: "isolated" };
 			export default {
-				disableDefaults: true,
 				failOnWarnings: false,
 				plugins: [
 					{ name: "pa", trackers: { branch: t } },
@@ -180,7 +247,6 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				plugins: [
 					{
 						name: "forge-plugin",
@@ -188,8 +254,7 @@ describe("buildSessionRuntime: strict-mode contract", () => {
 							{
 								name: "bad name",
 								tool: "bash",
-								field: "command",
-								pattern: /^never$/,
+								command: "never",
 								reason: "r",
 							},
 						],
@@ -216,14 +281,13 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       tmpHome,
       `const t = { initial: "?", unknown: "unknown", modifiers: {}, subshellSemantics: "isolated" };
 			export default {
-				disableDefaults: true,
 				plugins: [
 					{ name: "pa", trackers: { branch: t } },
 					{ name: "pb", trackers: { branch: t } },
 				],
 				rules: [
-					{ name: "dup", tool: "bash", field: "command", pattern: /^A/, reason: "first" },
-					{ name: "dup", tool: "bash", field: "command", pattern: /^B/, reason: "second" },
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
 				],
 			};`,
     );
@@ -256,13 +320,11 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				rules: [
 					{
 						name: "phony] BAD",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -292,27 +354,23 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				rules: [
 					{
 						name: "phony] BAD",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 					{
 						name: "dup",
 						tool: "bash",
-						field: "command",
-						pattern: /^A/,
+						command: "never",
 						reason: "first",
 					},
 					{
 						name: "dup",
 						tool: "bash",
-						field: "command",
-						pattern: /^B/,
+						command: "never",
 						reason: "second",
 					},
 				],
@@ -345,7 +403,6 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       tmpHome,
       `const t = { initial: "?", unknown: "unknown", modifiers: {}, subshellSemantics: "isolated" };
 			export default {
-				disableDefaults: true,
 				plugins: [
 					{ name: "pa", trackers: { branch: t } },
 					{ name: "pb", trackers: { branch: t } },
@@ -354,8 +411,7 @@ describe("buildSessionRuntime: strict-mode contract", () => {
 					{
 						name: "phony] BAD",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
@@ -381,6 +437,192 @@ describe("buildSessionRuntime: strict-mode contract", () => {
         return true;
       },
     );
+  });
+});
+
+describe("buildSessionRuntime: project-trust gate", () => {
+  let tmpHome: string;
+  let infos: string[];
+  let warns: string[];
+  let origInfo: typeof console.info;
+  let origWarn: typeof console.warn;
+  useIsolatedHome("pi-steering-runtime-", (t) => {
+    tmpHome = t;
+  });
+
+  beforeEach(() => {
+    infos = [];
+    warns = [];
+    origInfo = console.info;
+    origWarn = console.warn;
+    console.info = (msg: unknown) => {
+      infos.push(String(msg));
+    };
+    console.warn = (msg: unknown) => {
+      warns.push(String(msg));
+    };
+  });
+
+  afterEach(() => {
+    console.info = origInfo;
+    console.warn = origWarn;
+  });
+
+  /** Project config + global config: the project one is the gate target. */
+  function writeTrustGateFixture(): void {
+    writeSteeringSingleFileConfig(
+      tmpHome,
+      `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
+				rules: [
+					{ name: "proj-rule", tool: "bash", command: "never", reason: "proj" },
+				],
+			};`,
+    );
+    writeGlobalConfig(
+      `export default {
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
+				rules: [
+					{ name: "global-rule", tool: "bash", command: "never", reason: "global" },
+				],
+			};`,
+    );
+  }
+
+  /** Write a config at the global layer `<agentDir>/steering/index.ts`. */
+  function writeGlobalConfig(body: string): void {
+    const dir = join(tmpHome, ".pi", "agent", "steering");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "index.ts"), body, "utf8");
+  }
+
+  it("emits a console.info breadcrumb and keeps global-layer steering when untrusted", async () => {
+    writeTrustGateFixture();
+    const result = await buildSessionRuntime(tmpHome, noopHost, {
+      projectLayerTrusted: false,
+    });
+    assert.ok(result.evaluator);
+    assert.ok(result.dispatcher);
+    // Breadcrumb: exactly one info line, single-line shape with the
+    // skipped dir as path prefix.
+    const breadcrumbs = infos.filter((m) =>
+      m.includes("project layer skipped"),
+    );
+    assert.equal(
+      breadcrumbs.length,
+      1,
+      `expected exactly one skip breadcrumb; got: ${JSON.stringify(infos)}`,
+    );
+    assert.match(
+      breadcrumbs[0] ?? "",
+      /^\[pi-steering\] \[info\] .*\.pi\/steering: project layer skipped/,
+    );
+    // The skip never reaches console.warn (F1 single-route contract).
+    assert.equal(
+      warns.filter((w) => w.includes("project layer skipped")).length,
+      0,
+      `expected no skip line on console.warn; got: ${JSON.stringify(warns)}`,
+    );
+  });
+
+  it("strict-mode aggregate throw does NOT mention the skip", async () => {
+    // A warning-producing GLOBAL config + an untrusted project layer:
+    // the strict-mode throw carries the warning but never the
+    // info-class skip (aggregate filters error/warning by
+    // construction).
+    writeTrustGateFixture();
+    // Make the global layer warning-producing (within-layer duplicate).
+    writeGlobalConfig(
+      `export default {
+				rules: [
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
+				],
+			};`,
+    );
+    await assert.rejects(
+      () =>
+        buildSessionRuntime(tmpHome, noopHost, {
+          projectLayerTrusted: false,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /^1 config issue:/);
+        assert.match(err.message, /duplicate rule "dup"/);
+        assert.doesNotMatch(err.message, /project layer skipped/);
+        assert.doesNotMatch(err.message, /layer-project-untrusted/);
+        return true;
+      },
+    );
+    // Breadcrumb still fired before the throw (escalation-independent).
+    assert.equal(
+      infos.filter((m) => m.includes("project layer skipped")).length,
+      1,
+      `expected the skip breadcrumb despite the strict-mode throw; got: ${JSON.stringify(infos)}`,
+    );
+  });
+
+  it("failOnWarnings: false does NOT double-emit the skip (F1 pin)", async () => {
+    // Global config with a warning + failOnWarnings: false → fail-soft
+    // path. The skip must appear exactly once (console.info) and zero
+    // times on console.warn — the fail-soft loop filters to
+    // warning-class only. Project config candidate present so the
+    // info diagnostic fires.
+    writeTrustGateFixture();
+    writeGlobalConfig(
+      `export default {
+				failOnWarnings: false,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
+				rules: [
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
+				],
+			};`,
+    );
+    const result = await buildSessionRuntime(tmpHome, noopHost, {
+      projectLayerTrusted: false,
+    });
+    assert.ok(result.evaluator);
+    assert.ok(result.dispatcher);
+    assert.equal(
+      infos.filter((m) => m.includes("project layer skipped")).length,
+      1,
+      `expected exactly one skip breadcrumb on console.info; got: ${JSON.stringify(infos)}`,
+    );
+    assert.equal(
+      warns.filter((w) => w.includes("project layer skipped")).length,
+      0,
+      `expected zero skip lines on console.warn (F1); got: ${JSON.stringify(warns)}`,
+    );
+    // The warning itself still reaches console.warn once (fail-soft
+    // route unchanged).
+    assert.equal(
+      warns.filter((w) => w.includes('duplicate rule "dup"')).length,
+      1,
+      `expected the warning on console.warn; got: ${JSON.stringify(warns)}`,
+    );
+  });
+
+  it("failOnWarnings escalation is unaffected by the gate (absent opts)", async () => {
+    // Without opts the gate is inert: project layer loads, its
+    // warning escalates under strict mode exactly as before.
+    writeSteeringSingleFileConfig(
+      tmpHome,
+      `export default {
+				rules: [
+					{ name: "dup", tool: "bash", command: "never", reason: "first" },
+					{ name: "dup", tool: "bash", command: "never", reason: "second" },
+				],
+			};`,
+    );
+    await assert.rejects(
+      () => buildSessionRuntime(tmpHome, noopHost),
+      (err: Error) => {
+        assert.match(err.message, /^1 config issue:/);
+        assert.match(err.message, /duplicate rule "dup"/);
+        return true;
+      },
+    );
+    assert.equal(infos.length, 0, "no info breadcrumb without the gate");
   });
 });
 
@@ -417,7 +659,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     // `disabledRules`"). The runtime filters `merged.rules` against
     // `disabledRules` BEFORE handing the union to
     // `dropUnusedObservers`, so an observer whose only consumer is
-    // disabled gets dropped at extension factory time. This test pins the
+    // disabled gets dropped at runtime build time (session start). This test pins the
     // production code path — a future refactor that swaps the
     // runtime's filter order (filtering after observer-drop instead
     // of before, or skipping the filter entirely) would let
@@ -427,7 +669,6 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
 				disabledRules: ["consumer"],
 				observers: [
 					{
@@ -440,10 +681,9 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
 					{
 						name: "consumer",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
-						when: { happened: { event: "X" } },
+						when: { missing: { event: "X" } },
 					},
 				],
 			};`,
@@ -470,7 +710,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				observers: [
 					{
 						name: "obs-x",
@@ -482,10 +722,9 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
 					{
 						name: "consumer",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
-						when: { happened: { event: "X" } },
+						when: { missing: { event: "X" } },
 					},
 				],
 			};`,
@@ -503,9 +742,9 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     );
   });
 
-  it("does NOT drop the observer when the only consumer is an exemption's happened (O1 parity extension)", async () => {
+  it("does NOT drop the observer when the only consumer is an exemption's missing (O1 parity extension)", async () => {
     // An observer whose writes are consumed ONLY by an exemption's
-    // top-level `happened` must survive the drop — otherwise the
+    // top-level `missing` must survive the drop — otherwise the
     // carve-out is silently dead (its event never written).
     // `finalizePluginState` threads both exemption buckets (config +
     // plugin) into `collectConsumedEvents`; this test pins the config
@@ -513,7 +752,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     writeSteeringSingleFileConfig(
       tmpHome,
       `export default {
-				disableDefaults: true,
+				plugins: [{ name: "never-facts", cliDescriptors: { never: {} } }],
 				observers: [
 					{
 						name: "obs-x",
@@ -525,15 +764,14 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
 					{
 						name: "consumer",
 						tool: "bash",
-						field: "command",
-						pattern: /^never$/,
+						command: "never",
 						reason: "r",
 					},
 				],
 				exemptions: [
 					{
 						rule: "consumer",
-						when: { happened: { event: "X" } },
+						when: { missing: { event: "X" } },
 					},
 				],
 			};`,
@@ -547,7 +785,7 @@ describe("buildSessionRuntime: observer-drop breadcrumbs", () => {
     assert.equal(
       breadcrumb,
       undefined,
-      `expected NO observer-drop breadcrumb (exemption's happened consumes the write); got: ${JSON.stringify(infos)}`,
+      `expected NO observer-drop breadcrumb (exemption's missing consumes the write); got: ${JSON.stringify(infos)}`,
     );
   });
 });

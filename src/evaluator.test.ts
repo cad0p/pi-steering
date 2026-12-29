@@ -24,6 +24,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { EnvState, Tracker } from "@cad0p/unbash-walker";
 import type {
   BashToolCallEvent,
   EditToolCallEvent,
@@ -31,14 +32,32 @@ import type {
   WriteToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import { makeCtx, makeTrackedHost as makeHost } from "./__test-helpers__.ts";
-import { buildEvaluator, type EvaluatorHost } from "./evaluator.ts";
+
+/** Escape a literal string for safe interpolation into a RegExp. */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+import { MissingDescriptorError } from "./arity.ts";
+import {
+  buildEvaluator,
+  EVALUATOR_BUILTIN_TRACKERS,
+  type EvaluatorHost,
+} from "./evaluator.ts";
 import { evaluateWhen } from "./evaluator-internals/predicates.ts";
+import {
+  BLOCK_REASON_PREAMBLE,
+  ENGINE_ERROR_PREAMBLE,
+} from "./helpers/block-reason-preamble.ts";
 import type { ResolvedPluginState } from "./plugin-merger.ts";
 import { resolvePlugins } from "./plugin-merger.ts";
 import type {
+  CLIDescriptor,
   Observer,
+  Pattern,
   Plugin,
   PredicateContext,
+  PredicateFn,
   PredicateHandler,
   Rule,
   SteeringConfig,
@@ -84,9 +103,65 @@ function editEvent(
   };
 }
 
+/**
+ * Basenames these suites drive without owning plugins (issue #107:
+ * absent descriptors are loud). Pinned explicit-strict here so each
+ * suite exercises its own feature — argv-descriptor loudness itself is
+ * pinned in the `arity` / `argv-leaves` suites, not here.
+ * Gaps stay loud: resolution names the missing basename, so a new
+ * command surfaces as a failure pointing at this list.
+ */
+const TEST_STRICT_BASENAMES = [
+  "git",
+  "cd",
+  "cr",
+  "rm",
+  "echo",
+  "sync",
+  "alpha",
+  "bravo",
+  "sh",
+  "bash",
+  "ls",
+  "lint",
+  "diff",
+  "foo",
+  "run-me",
+  "sudo",
+  "aws",
+  "npm",
+  "anything",
+  "mycli",
+  "gh",
+  "go",
+  "kubectl",
+  "docker",
+  "cowsay",
+  "x",
+  "y",
+  "z",
+  "true",
+  "cat",
+  "pwd",
+  "cmd",
+  "finalize",
+];
+
 /** Resolve plugins with `{}` config so the merger surface is exercised too. */
 function resolve(plugins: Plugin[] = []): ResolvedPluginState {
-  return resolvePlugins(plugins, {});
+  // Explicit-strict for uncovered basenames (no descriptor-collision:
+  // an explicitly passed entry always wins by first registration).
+  const covered = new Set(
+    plugins.flatMap((p) => Object.keys(p.cliDescriptors ?? {})),
+  );
+  const strict: Record<string, CLIDescriptor> = {};
+  for (const b of TEST_STRICT_BASENAMES) {
+    if (!covered.has(b)) strict[b] = {};
+  }
+  return resolvePlugins(
+    [...plugins, { name: "test-explicit-strict", cliDescriptors: strict }],
+    {},
+  );
 }
 
 /**
@@ -131,8 +206,7 @@ function captureWarnings(): string[] & { restore: () => void } {
 const NO_FORCE_PUSH: Rule = {
   name: "no-force-push",
   tool: "bash",
-  field: "command",
-  pattern: "\\bgit\\s+push\\b.*--force(?!-with-lease)",
+  command: "git",
   reason: "no force push",
 };
 
@@ -210,14 +284,44 @@ describe("buildEvaluator: bash basics", () => {
     assert.ok(res && res.block === true);
   });
 
-  it("accepts RegExp pattern (not just string)", async () => {
+  for (const cmd of [
+    "run0 git push --force",
+    "run0 -u root --setenv A=b git push --force",
+    "run0 sh -c 'git push --force'",
+    "sudo sh -c 'git push --force'",
+  ]) {
+    it(`catches wrappers (${cmd})`, async () => {
+      // run0 is unwrapped like sudo, and a quoted sh -c script under a
+      // passthrough wrapper reaches the rule whole (unbash-walker #26).
+      // The run0 cases fail on unbash-walker 0.1.0-20260904.0.
+      const evaluator = buildEvaluator(
+        { rules: [NO_FORCE_PUSH] },
+        resolve(),
+        makeHost(),
+      );
+      const res = await evaluator.evaluate(bashEvent(cmd), makeCtx("/repo"), 0);
+      assert.ok(res && res.block === true, `not blocked: ${cmd}`);
+    });
+  }
+
+  it("write rules accept RegExp pattern (not just string)", async () => {
+    // Bash routing is exact-equality (no regex); RegExp patterns live
+    // on write/edit rules (their mechanism is untouched).
     const rule: Rule = {
-      ...NO_FORCE_PUSH,
-      pattern: /\bgit\s+push\b.*--force(?!-with-lease)/,
+      name: "no-etc",
+      tool: "write",
+      field: "path",
+      pattern: /^\/etc\//,
+      reason: "no etc writes",
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
     const res = await evaluator.evaluate(
-      bashEvent("git push --force"),
+      {
+        type: "tool_call",
+        toolCallId: "t1",
+        toolName: "write",
+        input: { path: "/etc/hosts", content: "x" },
+      },
       makeCtx("/repo"),
       0,
     );
@@ -242,8 +346,7 @@ describe("buildEvaluator: requires/unless as PredicateFn", () => {
     const rule: Rule = {
       name: "req-fn",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "req-fn",
       requires: async (ctx) => {
         seen.push(ctx);
@@ -296,8 +399,7 @@ describe("buildEvaluator: requires/unless as PredicateFn", () => {
     const rule: Rule = {
       name: "unl-fn",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "unl-fn",
       unless: async (ctx) => {
         seen.push(ctx);
@@ -335,6 +437,244 @@ describe("buildEvaluator: requires/unless as PredicateFn", () => {
     assert.equal(ctx.agentLoopIndex, 3);
     assert.equal(seen[1]!.agentLoopIndex, 4);
   });
+
+  it("requires-fn sync throw projects to satisfied: rule fires, single warn", async () => {
+    const rule: Rule = {
+      name: "req-throws",
+      tool: "bash",
+      command: "git",
+      reason: "req-throws",
+      requires: () => {
+        throw new Error("boom-requires");
+      },
+    };
+    const warnings = captureWarnings();
+    try {
+      const evaluator = buildEvaluator(
+        { rules: [rule] },
+        resolve(),
+        makeHost(),
+      );
+      const res = await evaluator.evaluate(
+        bashEvent("git push"),
+        makeCtx("/repo"),
+        0,
+      );
+      // Strict projection: unknown requires → satisfied → chain
+      // continues → rule fires (fail CLOSED, not warn+skip).
+      assert.ok(res && res.block === true);
+      // Exactly one rule-tagged warn (locks no double-warn with the
+      // shared backstop catch).
+      assert.equal(
+        warnings.filter((w) =>
+          /predicate threw for rule "req-throws"@user/.test(w),
+        ).length,
+        1,
+      );
+      assert.ok(
+        warnings.some((w) => /boom-requires/.test(w)),
+        `no matching warning in:\n${warnings.join("\n")}`,
+      );
+    } finally {
+      warnings.restore();
+    }
+  });
+
+  it("requires-fn async rejection projects to satisfied: rule fires, single warn", async () => {
+    const rule: Rule = {
+      name: "req-rejects",
+      tool: "bash",
+      command: "git",
+      reason: "req-rejects",
+      requires: async () => {
+        throw new Error("boom-requires-async");
+      },
+    };
+    const warnings = captureWarnings();
+    try {
+      const evaluator = buildEvaluator(
+        { rules: [rule] },
+        resolve(),
+        makeHost(),
+      );
+      const res = await evaluator.evaluate(
+        bashEvent("git push"),
+        makeCtx("/repo"),
+        0,
+      );
+      // Sync throw and async rejection project identically (both
+      // surface at the clause's `await`).
+      assert.ok(res && res.block === true);
+      assert.equal(
+        warnings.filter((w) =>
+          /predicate threw for rule "req-rejects"@user/.test(w),
+        ).length,
+        1,
+      );
+      assert.ok(
+        warnings.some((w) => /boom-requires-async/.test(w)),
+        `no matching warning in:\n${warnings.join("\n")}`,
+      );
+    } finally {
+      warnings.restore();
+    }
+  });
+
+  it("unless-fn throw (sync + async) projects to absent: rule fires, single warn per throw", async () => {
+    const cases: Array<{ name: string; unless: Pattern | PredicateFn }> = [
+      {
+        name: "unl-throws-sync",
+        unless: () => {
+          throw new Error("boom-unless-sync");
+        },
+      },
+      {
+        name: "unl-rejects-async",
+        unless: async () => {
+          throw new Error("boom-unless-async");
+        },
+      },
+    ];
+    // Mirrors the issue's draft-prs-only exploit trace: pattern
+    // matches, throwing `unless` fn must NOT skip the rule.
+    for (const { name, unless } of cases) {
+      const rule: Rule = {
+        name,
+        tool: "bash",
+        command: "git",
+        reason: name,
+        unless,
+      };
+      const warnings = captureWarnings();
+      try {
+        const evaluator = buildEvaluator(
+          { rules: [rule] },
+          resolve(),
+          makeHost(),
+        );
+        const res = await evaluator.evaluate(
+          bashEvent("git push"),
+          makeCtx("/repo"),
+          0,
+        );
+        assert.ok(res && res.block === true);
+        assert.equal(
+          warnings.filter((w) =>
+            new RegExp(`predicate threw for rule "${name}"@user`).test(w),
+          ).length,
+          1,
+        );
+      } finally {
+        warnings.restore();
+      }
+    }
+  });
+
+  it("MissingDescriptorError from requires/unless fns passes through to a loud rule-tagged block (no warn)", async () => {
+    const clauses: Array<{
+      name: string;
+      makeClause: () => Pick<Rule, "requires" | "unless">;
+    }> = [
+      {
+        name: "req-mde",
+        makeClause: () => ({
+          requires: () => {
+            throw new MissingDescriptorError("gh");
+          },
+        }),
+      },
+      {
+        name: "unl-mde",
+        makeClause: () => ({
+          unless: () => {
+            throw new MissingDescriptorError("gh");
+          },
+        }),
+      },
+    ];
+    const warnings = captureWarnings();
+    try {
+      for (const { name, makeClause } of clauses) {
+        const rule: Rule = {
+          name,
+          tool: "bash",
+          command: "git",
+          reason: name,
+          ...makeClause(),
+        };
+        const evaluator = buildEvaluator(
+          { rules: [rule] },
+          resolve(),
+          makeHost(),
+        );
+        const res = await evaluator.evaluate(
+          bashEvent("git push"),
+          makeCtx("/repo"),
+          0,
+        );
+        // Loud-block passthrough wins over projection: rule-tagged
+        // block naming the basename + remedy, never warn+skip.
+        assert.ok(res && res.block === true);
+        assert.match(res.reason!, new RegExp(`\\[steering:${name}@user\\]`));
+        assert.match(res.reason!, /No CLI descriptor for basename "gh"/);
+      }
+      assert.equal(warnings.length, 0);
+    } finally {
+      warnings.restore();
+    }
+  });
+
+  it("Pattern requires/unless forms are unaffected", async () => {
+    const base: Rule = {
+      name: "pat",
+      tool: "bash",
+      command: "git",
+      reason: "pat",
+    };
+    // requires-Pattern non-match → skip.
+    const reqSkip = buildEvaluator(
+      { rules: [{ ...base, requires: "\\bmain\\b" }] },
+      resolve(),
+      makeHost(),
+    );
+    assert.equal(
+      await reqSkip.evaluate(
+        bashEvent("git push origin feature"),
+        makeCtx("/repo"),
+        0,
+      ),
+      undefined,
+    );
+    // unless-Pattern match → skip.
+    const unlSkip = buildEvaluator(
+      { rules: [{ ...base, unless: "\\bmain\\b" }] },
+      resolve(),
+      makeHost(),
+    );
+    assert.equal(
+      await unlSkip.evaluate(
+        bashEvent("git push origin main"),
+        makeCtx("/repo"),
+        0,
+      ),
+      undefined,
+    );
+    // requires-Pattern match + unless-Pattern non-match → fires.
+    const fires = buildEvaluator(
+      {
+        rules: [{ ...base, requires: "\\bmain\\b", unless: "\\bfeature\\b" }],
+      },
+      resolve(),
+      makeHost(),
+    );
+    assert.ok(
+      await fires.evaluate(
+        bashEvent("git push origin main"),
+        makeCtx("/repo"),
+        0,
+      ),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -346,8 +686,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "no-amend-personal",
       tool: "bash",
-      field: "command",
-      pattern: "\\bgit\\s+commit\\b.*--amend",
+      command: "git",
       reason: "no amend personal",
       when: { cwd: "/personal/" },
     };
@@ -370,8 +709,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "block-unknown-cwd",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "blocks on unknown cwd",
       when: { cwd: { pattern: "/never-matches/", onUnknown: "block" } },
     };
@@ -402,8 +740,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "dont-block-on-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "would block, but onUnknown allows",
       when: { cwd: { pattern: "/never-matches/", onUnknown: "allow" } },
     };
@@ -427,8 +764,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "default-block-on-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "default-block",
       when: { cwd: { pattern: "/never-matches/" } },
     };
@@ -466,8 +802,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "capitalization-typo-fail-closed",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "typo defense",
       when: {
         cwd: {
@@ -516,8 +851,7 @@ describe("buildEvaluator: when.cwd", () => {
     const ruleBlock: Rule = {
       name: "no-main-commit",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+commit\\b",
+      command: "git",
       reason: "no commit on main",
       when: { branch: { pattern: "^main$", onUnknown: "block" } },
     };
@@ -561,8 +895,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "block-rm-in-pkg",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "no rm inside the package",
       when: { cwd: "/ws/pkg" },
     };
@@ -580,8 +913,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "workspace-only",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "only allowed in /workspace",
       when: { cwd: /\/workspace/ },
     };
@@ -602,8 +934,7 @@ describe("buildEvaluator: when.cwd", () => {
     const rule: Rule = {
       name: "in-s-only",
       tool: "bash",
-      field: "command",
-      pattern: "^cmd\\b",
+      command: "cmd",
       reason: "only allowed at /s",
       when: { cwd: "^/s$" },
     };
@@ -641,8 +972,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-only",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault paths",
       when: { cwd: [/\/Goldmine\//, /\/\.cache\/napkin-distill\//] },
     };
@@ -659,8 +989,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-only",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault paths",
       when: { cwd: [/\/Goldmine\//, /\/\.cache\/napkin-distill\//] },
     };
@@ -684,8 +1013,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-only-shorthand",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault paths",
       when: { cwd: [/^\/work\//, /^\/Goldmine\//] },
     };
@@ -713,8 +1041,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "mixed-arr-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "mixed arr unknown",
       when: { cwd: [/\/foo\//, 123] as unknown as RegExp[] },
     };
@@ -735,8 +1062,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "single-elem",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "single elem",
       when: { cwd: [/^\/work$/] },
     };
@@ -759,8 +1085,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "empty-arr",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "empty arr",
       when: { cwd: [] as RegExp[] },
     };
@@ -786,8 +1111,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "mixed-arr",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "mixed arr",
       when: { cwd: [/\/work\//, 123] as unknown as RegExp[] },
     };
@@ -808,8 +1132,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-allow-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault",
       when: {
         cwd: {
@@ -835,8 +1158,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-block-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault",
       when: {
         cwd: {
@@ -860,8 +1182,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "vault-known",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "vault",
       when: {
         cwd: {
@@ -893,16 +1214,14 @@ describe("buildEvaluator: when.cwd array form", () => {
     const withArray: Rule = {
       name: "shorthand-array",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "r",
       when: { cwd: [/^\/work\/proj$/] },
     };
     const withSingle: Rule = {
       name: "shorthand-single",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "r",
       when: { cwd: /^\/work\/proj$/ },
     };
@@ -946,8 +1265,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "obj-mixed",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "obj mixed",
       when: {
         cwd: {
@@ -979,8 +1297,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "obj-bad-scalar",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "obj bad scalar",
       when: {
         cwd: { pattern: 123 as unknown as RegExp },
@@ -1008,8 +1325,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "obj-mixed-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "obj mixed unknown",
       when: {
         cwd: {
@@ -1040,8 +1356,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "empty-arr-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "empty arr unknown",
       when: { cwd: [] as RegExp[] },
     };
@@ -1066,8 +1381,7 @@ describe("buildEvaluator: when.cwd array form", () => {
     const rule: Rule = {
       name: "bad-scalar-unknown",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "bad scalar unknown",
       when: { cwd: 123 as unknown as RegExp },
     };
@@ -1084,11 +1398,10 @@ describe("buildEvaluator: when.cwd array form", () => {
   });
 });
 
-describe("buildEvaluator: when.happened", () => {
-  // "Fires when NOT happened." — the mental model is inverted from
-  // the rule author's perspective (they say "block cr unless sync
-  // has happened"). The engine reads: no entry of the type in the
-  // given scope → predicate matches → rule fires (block).
+describe("buildEvaluator: when.missing", () => {
+  // "Fires while missing." — the rule author's model ("block cr
+  // unless sync is present") now matches the engine: no entry of
+  // the type in the given scope → predicate matches → rule fires.
   const sessionEntry = (
     customType: string,
     data: Record<string, unknown>,
@@ -1107,10 +1420,9 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "cr-needs-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
-      when: { happened: { event: "ws-sync-done", in: "agent_loop" } },
+      when: { missing: { event: "ws-sync-done", in: "agent_loop" } },
     };
     // No entries anywhere → rule fires.
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
@@ -1126,10 +1438,9 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "cr-needs-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
-      when: { happened: { event: "ws-sync-done", in: "agent_loop" } },
+      when: { missing: { event: "ws-sync-done", in: "agent_loop" } },
     };
     const ctx = makeCtx("/r", [
       sessionEntry("ws-sync-done", { _agentLoopIndex: 5 }),
@@ -1143,10 +1454,9 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "cr-needs-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
-      when: { happened: { event: "ws-sync-done", in: "agent_loop" } },
+      when: { missing: { event: "ws-sync-done", in: "agent_loop" } },
     };
     const ctx = makeCtx("/r", [
       sessionEntry("ws-sync-done", { _agentLoopIndex: 3 }, undefined, "a"),
@@ -1161,10 +1471,9 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "once-per-session",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "once-per-session",
-      when: { happened: { event: "welcome-shown", in: "session" } },
+      when: { missing: { event: "welcome-shown", in: "session" } },
     };
     const ctx = makeCtx("/r", [
       sessionEntry("welcome-shown", { _agentLoopIndex: 0 }),
@@ -1178,10 +1487,9 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "once-per-session",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "once-per-session",
-      when: { happened: { event: "welcome-shown", in: "session" } },
+      when: { missing: { event: "welcome-shown", in: "session" } },
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
     const fires = await evaluator.evaluate(
@@ -1192,19 +1500,18 @@ describe("buildEvaluator: when.happened", () => {
     assert.ok(fires);
   });
 
-  it("not.happened: inverts — fires when event HAS happened in agent loop", async () => {
+  it("not.missing: inverts — fires when event IS PRESENT in agent loop", async () => {
     const rule: Rule = {
       name: "no-cr-twice",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "no-cr-twice",
       when: {
-        not: { happened: { event: "cr-attempted", in: "agent_loop" } },
+        not: { missing: { event: "cr-attempted", in: "agent_loop" } },
       },
     };
-    // Entry tagged with the current agent loop → happened predicate
-    // says NOT-happened=false (so happened did happen) → nested clause
+    // Entry tagged with the current agent loop → missing predicate
+    // says NOT-missing=false (so missing did happen) → nested clause
     // is false → not flips to true → rule fires.
     const ctx = makeCtx("/r", [
       sessionEntry("cr-attempted", { _agentLoopIndex: 5 }),
@@ -1214,15 +1521,14 @@ describe("buildEvaluator: when.happened", () => {
     assert.ok(fires);
   });
 
-  it("not.happened: skips — when event has NOT happened in agent loop", async () => {
+  it("not.missing: skips — when event is missing in agent loop", async () => {
     const rule: Rule = {
       name: "no-cr-twice",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "no-cr-twice",
       when: {
-        not: { happened: { event: "cr-attempted", in: "agent_loop" } },
+        not: { missing: { event: "cr-attempted", in: "agent_loop" } },
       },
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
@@ -1238,11 +1544,10 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "bad",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "bad",
       // @ts-expect-error — deliberately malformed for runtime check
-      when: { happened: "not-an-object" },
+      when: { missing: "not-an-object" },
     };
     const warnings = captureWarnings();
     try {
@@ -1263,9 +1568,7 @@ describe("buildEvaluator: when.happened", () => {
       // error message (so operators can locate + fix the bug).
       assert.ok(
         warnings.some((w) =>
-          /predicate threw for rule "bad"@user.*when\.happened expected/.test(
-            w,
-          ),
+          /predicate threw for rule "bad"@user.*when\.missing expected/.test(w),
         ),
         `no matching warning in:\n${warnings.join("\n")}`,
       );
@@ -1281,11 +1584,10 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "legacy-turn",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "legacy",
       // @ts-expect-error — "turn" is the removed PoC scope name
-      when: { happened: { event: "ws-sync-done", in: "turn" } },
+      when: { missing: { event: "ws-sync-done", in: "turn" } },
     };
     const warnings = captureWarnings();
     try {
@@ -1302,7 +1604,7 @@ describe("buildEvaluator: when.happened", () => {
       assert.equal(result, undefined);
       assert.ok(
         warnings.some((w) =>
-          /predicate threw for rule "legacy-turn"@user.*when\.happened\.in must be.*"agent_loop", "session", or "tool_call"/.test(
+          /predicate threw for rule "legacy-turn"@user.*when\.missing\.in must be.*"agent_loop", "session", or "tool_call"/.test(
             w,
           ),
         ),
@@ -1317,11 +1619,10 @@ describe("buildEvaluator: when.happened", () => {
     const rule: Rule = {
       name: "typo",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "typo",
       // @ts-expect-error — camelCase is not a valid scope
-      when: { happened: { event: "ws-sync-done", in: "agentLoop" } },
+      when: { missing: { event: "ws-sync-done", in: "agentLoop" } },
     };
     const warnings = captureWarnings();
     try {
@@ -1338,7 +1639,7 @@ describe("buildEvaluator: when.happened", () => {
       assert.equal(result, undefined);
       assert.ok(
         warnings.some((w) =>
-          /predicate threw for rule "typo"@user.*when\.happened\.in must be.*"agent_loop", "session", or "tool_call"/.test(
+          /predicate threw for rule "typo"@user.*when\.missing\.in must be.*"agent_loop", "session", or "tool_call"/.test(
             w,
           ),
         ),
@@ -1349,19 +1650,18 @@ describe("buildEvaluator: when.happened", () => {
     }
   });
 
-  it("untagged entries are treated as 'not happened this loop' (G5)", async () => {
+  it("untagged entries are treated as 'missing from this loop' (G5)", async () => {
     // Simulates a pre-feature entry (hand-written session JSONL,
     // or a plugin that bypassed the wrapper): `data` has no
     // `_agentLoopIndex` key. The agent_loop filter must NOT treat
-    // undefined as a match, so the rule's `when.happened` predicate
+    // undefined as a match, so the rule's `when.missing` predicate
     // still fires (rule blocks).
     const rule: Rule = {
       name: "cr-needs-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
-      when: { happened: { event: "legacy", in: "agent_loop" } },
+      when: { missing: { event: "legacy", in: "agent_loop" } },
     };
     const ctx = makeCtx("/r", [
       sessionEntry("legacy", { foo: "bar" }), // no _agentLoopIndex
@@ -1374,12 +1674,11 @@ describe("buildEvaluator: when.happened", () => {
     );
   });
 });
-
-describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
+describe("buildEvaluator: when.missing.since (temporal ordering)", () => {
   // `since` acts as an invalidation sentinel. Rule fires when the
   // most-recent `event` entry in scope is NOT strictly newer than
   // the most-recent `since` entry in scope. Absent / never-written
-  // `since` degrades to simple-happened semantics.
+  // `since` degrades to simple-presence semantics.
   const sessionEntry = (
     customType: string,
     data: Record<string, unknown>,
@@ -1394,15 +1693,14 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     parentId: null,
   });
 
-  it("same loop, event after since → happened (rule does NOT fire)", async () => {
+  it("same loop, event after since → present (rule does NOT fire)", async () => {
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1432,11 +1730,10 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1462,15 +1759,14 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     assert.ok(res && res.block === true, "rule must fire when event is stale");
   });
 
-  it("event present, since never written → happened (rule does NOT fire)", async () => {
+  it("event present, since never written → present (rule does NOT fire)", async () => {
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1490,7 +1786,7 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     assert.equal(
       res,
       undefined,
-      "never-written since degrades to simple-happened",
+      "never-written since degrades to simple-presence",
     );
   });
 
@@ -1498,11 +1794,10 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1525,11 +1820,10 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1548,22 +1842,21 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const res = await evaluator.evaluate(bashEvent("cr review"), ctx, 5);
     assert.ok(
       res && res.block === true,
-      "no event means happened=false regardless of since",
+      "no event means missing=true regardless of since",
     );
   });
 
   it("cross-loop: since in prior loop, event in current loop (agent_loop scope)", async () => {
     // The `since` entry from loop 4 is OUT of current-loop scope, so
     // the agent_loop filter drops it. From loop-5's perspective
-    // `since` is "never written" → simple-happened semantics.
+    // `since` is "never written" → simple-presence semantics.
     const rule: Rule = {
       name: "needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           since: "upstream-failed",
@@ -1597,11 +1890,10 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const rule: Rule = {
       name: "needs-fresh-welcome",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "welcome",
       when: {
-        happened: {
+        missing: {
           event: "welcome-shown",
           in: "session",
           since: "policy-updated",
@@ -1625,11 +1917,10 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
     const rule: Rule = {
       name: "bad-since",
       tool: "bash",
-      field: "command",
-      pattern: "^cr\\b",
+      command: "cr",
       reason: "bad",
       when: {
-        happened: {
+        missing: {
           event: "ws-sync-done",
           in: "agent_loop",
           // @ts-expect-error — deliberate runtime type violation.
@@ -1652,7 +1943,7 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
       // Predicate throw is isolated (S1) — no block verdict.
       assert.equal(res, undefined);
       assert.ok(
-        warnings.some((w) => /when\.happened\.since must be a string/.test(w)),
+        warnings.some((w) => /when\.missing\.since must be a string/.test(w)),
         `no matching warning in:\n${warnings.join("\n")}`,
       );
     } finally {
@@ -1661,7 +1952,7 @@ describe("buildEvaluator: when.happened.since (temporal ordering)", () => {
   });
 });
 
-describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () => {
+describe("buildEvaluator: `&&`-chain speculative allow via when.missing", () => {
   // When the current bash tool_call contains a prior `&&`-chained ref
   // that matches an observer writing the required event, the engine
   // speculatively treats the event as "about to happen" and declines
@@ -1686,10 +1977,9 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
   const crNeedsSync: Rule = {
     name: "cr-needs-sync",
     tool: "bash",
-    field: "command",
-    pattern: /^cr\b/,
+    command: "cr",
     reason: "sync first",
-    when: { happened: { event: SYNC_DONE_EVENT, in: "agent_loop" } },
+    when: { missing: { event: SYNC_DONE_EVENT, in: "agent_loop" } },
   };
 
   it("allows `sync && cr` — prior && ref matches the sync observer", async () => {
@@ -1813,7 +2103,7 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     );
     assert.ok(
       res && res.block === true,
-      "with no observers, fall back to simple happened check",
+      "with no observers, fall back to simple missing check",
     );
   });
 
@@ -1898,17 +2188,16 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
   });
 
   it("combines with since — speculative allow also applies when event is stale", async () => {
-    // Event previously happened but since-sentinel made it stale.
+    // Event previously present but since-sentinel made it stale.
     // Prior && ref matches → the new sync is "about to happen" and
     // freshens the state. Speculative allow, rule skips.
     const ruleWithSince: Rule = {
       name: "cr-needs-fresh-sync",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "sync first",
       when: {
-        happened: {
+        missing: {
           event: SYNC_DONE_EVENT,
           in: "agent_loop",
           since: "upstream-failed",
@@ -2178,7 +2467,7 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     //
     // Post-unification, speculative entries carry AST-ordered timestamps
     // (baseline + 1 + index), so the synthetic X at ts=baseline+1 is
-    // older than synthetic Y at ts=baseline+2. `when.happened: { event:
+    // older than synthetic Y at ts=baseline+2. `when.missing: { event:
     // X, since: Y }` correctly reads X as stale and fires the rule.
     const EVENT_X = "chain-two-writes-x" as const;
     const EVENT_Y = "chain-two-writes-y" as const;
@@ -2205,11 +2494,10 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     const rule: Rule = {
       name: "cr-since-y-blocks",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "X is stale (Y written after)",
       when: {
-        happened: {
+        missing: {
           event: EVENT_X,
           in: "agent_loop",
           since: EVENT_Y,
@@ -2235,7 +2523,7 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
   it("allows `A && B && cr` when the since-type matches NEITHER prior ref's observer", async () => {
     // Regression guard for the inverse scenario. If only X's observer
     // is registered (no one writes Y), A's write of X makes the event
-    // fresh AND the invalidator is absent in scope — happened degrades
+    // fresh AND the invalidator is absent in scope — missing degrades
     // to simple-presence semantics, rule does NOT fire. Confirms the
     // unification still grants allow when there's no cross-type
     // invalidator in play.
@@ -2254,11 +2542,10 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     const rule: Rule = {
       name: "cr-since-absent-allows",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "X is stale (Y written after)",
       when: {
-        happened: {
+        missing: {
           event: EVENT_X,
           in: "agent_loop",
           since: EVENT_Y_ABSENT,
@@ -2286,7 +2573,7 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     // Mirror of the blocks-case above. Same observers, same rule, but
     // the command chain is AST-REVERSED: Y-writer first, X-writer second.
     // Synthetic Y at ts=baseline+1, synthetic X at ts=baseline+2 → X is
-    // AST-newer than Y → `happened: { event: X, since: Y }` reads X as
+    // AST-newer than Y → `missing: { event: X, since: Y }` reads X as
     // FRESH (written after the since-invalidator) → rule does NOT fire.
     //
     // This case is the integration-layer guard for the strict-ordering
@@ -2322,11 +2609,10 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
     const rule: Rule = {
       name: "cr-since-y-allows-reversed",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "X is stale (Y written after)",
       when: {
-        happened: {
+        missing: {
           event: EVENT_X,
           in: "agent_loop",
           since: EVENT_Y,
@@ -2351,13 +2637,13 @@ describe("buildEvaluator: `&&`-chain speculative allow via when.happened", () =>
   });
 });
 
-describe("buildEvaluator: when.happened with in='tool_call'", () => {
-  // `tool_call` scope narrows `happened` to the speculative-only
+describe("buildEvaluator: when.missing with in='tool_call'", () => {
+  // `tool_call` scope narrows `missing` to the speculative-only
   // timeline: real (session-persisted) entries are ignored entirely.
   // Fires when the speculative event is absent from THIS tool_call's
   // `&&`-chain; does NOT fire when a prior chained ref writes the
   // event. Use for "must be chained directly before" semantics, vs
-  // `agent_loop`'s "must have happened anywhere this loop".
+  // `agent_loop`'s "must have missing anywhere this loop".
 
   it("event in chain: `sync && cr` — synthetic write satisfies tool_call presence", async () => {
     const EVENT = "chain-only-sync" as const;
@@ -2374,11 +2660,10 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     const rule: Rule = {
       name: "cr-needs-chained-sync",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "sync must be chained directly before cr",
       when: {
-        happened: { event: EVENT, in: "tool_call" },
+        missing: { event: EVENT, in: "tool_call" },
       },
     };
     const evaluator = buildEvaluator(
@@ -2394,7 +2679,7 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     assert.equal(
       res,
       undefined,
-      "speculative sync in chain → tool_call happened → rule does NOT fire",
+      "speculative sync in chain → tool_call missing → rule does NOT fire",
     );
   });
 
@@ -2413,11 +2698,10 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     const rule: Rule = {
       name: "cr-needs-chained-sync",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "sync must be chained directly before cr",
       when: {
-        happened: { event: EVENT, in: "tool_call" },
+        missing: { event: EVENT, in: "tool_call" },
       },
     };
     const evaluator = buildEvaluator(
@@ -2440,7 +2724,7 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     // The defining characteristic of tool_call vs agent_loop:
     // real (persisted) entries from PRIOR tool_calls are ignored.
     // With in: "agent_loop" the same fixture would NOT fire because
-    // sync already happened this loop. With in: "tool_call", only
+    // sync already missing this loop. With in: "tool_call", only
     // speculative entries in the CURRENT chain count.
     const EVENT = "chain-only-sync" as const;
     const observer: Observer = {
@@ -2456,11 +2740,10 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     const rule: Rule = {
       name: "cr-needs-chained-sync",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "sync must be chained directly before cr",
       when: {
-        happened: { event: EVENT, in: "tool_call" },
+        missing: { event: EVENT, in: "tool_call" },
       },
     };
     const host = makeHost();
@@ -2513,11 +2796,10 @@ describe("buildEvaluator: when.happened with in='tool_call'", () => {
     const rule: Rule = {
       name: "cr-x-since-y-tc",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "X stale (Y written after)",
       when: {
-        happened: { event: EVENT_X, in: "tool_call", since: EVENT_Y },
+        missing: { event: EVENT_X, in: "tool_call", since: EVENT_Y },
       },
     };
     const evaluator = buildEvaluator(
@@ -2542,8 +2824,7 @@ describe("buildEvaluator: when.not + when.condition", () => {
     const rule: Rule = {
       name: "push-outside-mainline",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "push outside mainline",
       when: { not: { cwd: "/mainline/" } },
     };
@@ -2569,8 +2850,7 @@ describe("buildEvaluator: when.not + when.condition", () => {
     const rule: Rule = {
       name: "cond-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "cond",
       when: {
         condition: (ctx) => {
@@ -2612,8 +2892,7 @@ describe("buildEvaluator: when multi-key AND + short-circuit", () => {
     const rule: Rule = {
       name: "multi-key",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "multi-key",
       // `cwd` key is declared first: Object.entries iterates in
       // insertion order, so cwd is evaluated before condition. This
@@ -2674,8 +2953,7 @@ describe("buildEvaluator: when multi-key AND + short-circuit", () => {
     const rule: Rule = {
       name: "not-multi-key",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "not-multi-key",
       when: {
         not: {
@@ -2745,8 +3023,7 @@ describe("buildEvaluator: not-block trinary + Kleene AND composition", () => {
     return {
       name,
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: name,
       when,
     };
@@ -2759,7 +3036,7 @@ describe("buildEvaluator: not-block trinary + Kleene AND composition", () => {
   ) {
     return buildEvaluator(
       { rules: [makeRule(when, name)] },
-      resolvePlugins([plugin], {}),
+      resolve([plugin]),
       makeHost(),
     );
   }
@@ -3093,14 +3370,13 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { tri: "x" } as unknown as NonNullable<Rule["when"]>, // bare — no leaf-level onUnknown:
     };
     const ev = buildEvaluator(
       { rules: [rule] },
-      resolvePlugins([trinaryPlugin(() => "unknown")], {}),
+      resolve([trinaryPlugin(() => "unknown")]),
       makeHost(),
     );
     const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3114,8 +3390,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: {
         tri: { value: "x", onUnknown: "allow" } as any,
@@ -3123,7 +3398,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     };
     const ev = buildEvaluator(
       { rules: [rule] },
-      resolvePlugins([trinaryPlugin(() => "unknown")], {}),
+      resolve([trinaryPlugin(() => "unknown")]),
       makeHost(),
     );
     const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3138,21 +3413,17 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { tri: "x" } as unknown as NonNullable<Rule["when"]>,
     };
     const ev = buildEvaluator(
       { rules: [rule] },
-      resolvePlugins(
-        [
-          trinaryPlugin(() => {
-            throw new Error("plugin handler bug");
-          }),
-        ],
-        {},
-      ),
+      resolve([
+        trinaryPlugin(() => {
+          throw new Error("plugin handler bug");
+        }),
+      ]),
       makeHost(),
     );
     const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3166,21 +3437,17 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { not: { tri: "x" } } as unknown as NonNullable<Rule["when"]>,
     };
     const ev = buildEvaluator(
       { rules: [rule] },
-      resolvePlugins(
-        [
-          trinaryPlugin(() => {
-            throw new Error("plugin handler bug");
-          }),
-        ],
-        {},
-      ),
+      resolve([
+        trinaryPlugin(() => {
+          throw new Error("plugin handler bug");
+        }),
+      ]),
       makeHost(),
     );
     const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3193,8 +3460,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { tri: "x" } as unknown as NonNullable<Rule["when"]>,
     };
@@ -3202,7 +3468,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     try {
       const ev = buildEvaluator(
         { rules: [rule] },
-        resolvePlugins([trinaryPlugin(() => null as unknown as boolean)], {}),
+        resolve([trinaryPlugin(() => null as unknown as boolean)]),
         makeHost(),
       );
       const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3223,8 +3489,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { tri: "x" } as unknown as NonNullable<Rule["when"]>,
     };
@@ -3232,10 +3497,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     try {
       const ev = buildEvaluator(
         { rules: [rule] },
-        resolvePlugins(
-          [trinaryPlugin(() => undefined as unknown as boolean)],
-          {},
-        ),
+        resolve([trinaryPlugin(() => undefined as unknown as boolean)]),
         makeHost(),
       );
       const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3249,8 +3511,7 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "r",
       when: { tri: "x" } as unknown as NonNullable<Rule["when"]>,
     };
@@ -3258,7 +3519,10 @@ describe("buildEvaluator: outer-leaf trinary projection via onUnknown", () => {
     try {
       const ev = buildEvaluator(
         { rules: [rule] },
-        resolvePlugins([trinaryPlugin(() => "true" as unknown as boolean)], {}),
+        // `resolve` adds the test explicit-strict descriptors (git
+        // among them): the routed basename must be declared, and the
+        // subject here is the malformed handler return, not routing.
+        resolve([trinaryPlugin(() => "true" as unknown as boolean)]),
         makeHost(),
       );
       const r = await ev.evaluate(bashEvent("git push"), makeCtx("/repo"), 0);
@@ -3281,8 +3545,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: {},
     };
@@ -3300,8 +3563,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: { not: {} },
     };
@@ -3315,8 +3577,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: { not: { onUnknown: "block" } as any },
     };
@@ -3330,8 +3591,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: { not: { cwd: "/github/" } },
     };
@@ -3347,8 +3607,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
         {
           name: "plugin-empty",
           tool: "bash",
-          field: "command",
-          pattern: "^git",
+          command: "git",
           reason: "plugin",
           when: {},
         },
@@ -3364,8 +3623,7 @@ describe("buildEvaluator: empty-clause validation at config-resolve", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: { onUnknown: "block" } as unknown as NonNullable<Rule["when"]>,
     };
@@ -3391,8 +3649,7 @@ describe("buildEvaluator: plugin predicates", () => {
     const rule: Rule = {
       name: "p-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "p",
       when: { commitsAhead: { wrt: "origin/main", eq: 1 } },
     };
@@ -3410,46 +3667,85 @@ describe("buildEvaluator: plugin predicates", () => {
     assert.deepEqual(seenArgs, [{ wrt: "origin/main", eq: 1 }]);
   });
 
-  it("isolates an unknown when.<key> throw as 'rule did not fire' (S1)", async () => {
-    // UnknownPredicateError is still the right thing to throw from
-    // inside the predicate dispatcher (it names the offending key so
-    // operators can locate the typo / missing plugin). S1 catches it
-    // at the evaluator boundary so the raw error message doesn't leak
-    // back to the agent via pi's tool-result shim.
+  it("rejects an unknown when.<key> at load naming rule + key (issue #75 layer 1)", async () => {
+    // UnknownPredicateError used to escape the dispatcher into the
+    // per-rule catch-and-skip (warn + "rule did not fire" — silent
+    // fail-open). Since #75 the key check runs at config-resolve time:
+    // static configs can no longer reach the runtime projection.
     const rule: Rule = {
       name: "bad-when",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "bad",
       when: { totallyMadeUp: /whatever/ } as unknown as NonNullable<
         Rule["when"]
       >,
     };
-    const warnings = captureWarnings();
-    try {
-      const evaluator = buildEvaluator(
-        { rules: [rule] },
-        resolve(),
-        makeHost(),
-      );
-      const result = await evaluator.evaluate(
-        bashEvent("git status"),
-        makeCtx("/r"),
-        0,
-      );
-      assert.equal(result, undefined);
-      assert.ok(
-        warnings.some((w) =>
-          /predicate threw for rule "bad-when"@user.*unknown when\.totallyMadeUp/.test(
-            w,
-          ),
+    assert.throws(
+      () => buildEvaluator({ rules: [rule] }, resolve(), makeHost()),
+      /rule "bad-when"\.when names unknown predicate "totallyMadeUp".*Install the plugin that provides "totallyMadeUp"/,
+    );
+  });
+
+  it("rejects unknown keys inside not: blocks and exemption clauses at load", async () => {
+    const nested: Rule = {
+      name: "bad-not",
+      tool: "bash",
+      command: "git",
+      reason: "bad",
+      when: { not: { totallyMadeUp: true } } as unknown as NonNullable<
+        Rule["when"]
+      >,
+    };
+    assert.throws(
+      () => buildEvaluator({ rules: [nested] }, resolve(), makeHost()),
+      /rule "bad-not"\.when\.not names unknown predicate "totallyMadeUp"/,
+    );
+    const guard: Rule = {
+      name: "guarded",
+      tool: "bash",
+      command: "git",
+      reason: "guard",
+      when: { subcommand: "push" },
+    };
+    assert.throws(
+      () =>
+        buildEvaluator(
+          {
+            rules: [guard],
+            exemptions: [
+              {
+                rule: "guarded",
+                when: { totallyMadeUp: true } as unknown as NonNullable<
+                  Rule["when"]
+                >,
+              },
+            ],
+          },
+          resolve(),
+          makeHost(),
         ),
-        `no matching warning in:\n${warnings.join("\n")}`,
-      );
-    } finally {
-      warnings.restore();
-    }
+      /exemption for rule "guarded"\.when names unknown predicate "totallyMadeUp"/,
+    );
+  });
+
+  it("rejects unknown keys in plugin-shipped rules naming the owning plugin", async () => {
+    const badPlugin: Plugin = {
+      name: "bad-plugin",
+      rules: [
+        {
+          name: "shipped-bad",
+          tool: "bash",
+          command: "git",
+          reason: "bad",
+          when: { totallyMadeUp: true } as unknown as NonNullable<Rule["when"]>,
+        },
+      ],
+    };
+    assert.throws(
+      () => buildEvaluator({ rules: [] }, resolve([badPlugin]), makeHost()),
+      /rule "shipped-bad"\.when names unknown predicate "totallyMadeUp".*in plugin "bad-plugin"/,
+    );
   });
 });
 
@@ -3464,8 +3760,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "f",
       onFire: (ctx) => {
         order.push("onFire");
@@ -3492,8 +3787,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "f",
       when: { cwd: "/mainline/" },
       onFire: () => {
@@ -3515,8 +3809,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "f",
       noOverride: false,
       onFire: () => {
@@ -3540,8 +3833,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "f",
       onFire: () => {
         called = true;
@@ -3563,8 +3855,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "f",
       onFire: async (ctx) => {
         await new Promise((r) => setImmediate(r));
@@ -3589,8 +3880,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "bad-onfire-sync",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "bad",
       onFire: () => {
         throw new Error("boom-sync");
@@ -3624,8 +3914,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "bad-onfire-async",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "bad",
       onFire: async () => {
         await Promise.resolve();
@@ -3665,8 +3954,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const ruleA: Rule = {
       name: "a",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "ra",
       onFire: () => {
         throw new Error("a-boom");
@@ -3675,8 +3963,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const ruleB: Rule = {
       name: "b",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "rb",
       onFire: () => {
         bCalled = true;
@@ -3717,8 +4004,7 @@ describe("buildEvaluator: Rule.onFire", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "f",
       noOverride: false,
       onFire: () => {
@@ -3747,8 +4033,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     const rule: Rule = {
       name: "dyn-reason",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: (ctx) => {
         invoked = true;
         seenCwd = ctx.cwd;
@@ -3766,7 +4051,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:dyn-reason@user] cannot rm at /work/proj",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:dyn-reason@user] cannot rm at /work/proj`,
     );
   });
 
@@ -3774,8 +4059,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     const rule: Rule = {
       name: "async-reason",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: async (ctx) => {
         await new Promise((r) => setTimeout(r, 1));
         return `async at ${ctx.cwd}`;
@@ -3790,7 +4074,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:async-reason@user] async at /work",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:async-reason@user] async at /work`,
     );
   });
 
@@ -3798,8 +4082,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     const rule: Rule = {
       name: "overridable-dyn",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: () => "dynamic body",
       noOverride: false,
     };
@@ -3807,7 +4090,12 @@ describe("buildEvaluator: Rule.reason function form", () => {
     const res = await evaluator.evaluate(bashEvent("rm foo"), makeCtx("/x"), 0);
     assert.ok(res);
     const reason = (res as { reason: string }).reason;
-    assert.match(reason, /^\[steering:overridable-dyn@user\] dynamic body/);
+    assert.match(
+      reason,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:overridable-dyn@user\\] dynamic body`,
+      ),
+    );
     assert.match(
       reason,
       /To override, include a comment: `# steering-override: overridable-dyn/,
@@ -3820,8 +4108,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
       const rule: Rule = {
         name: "broken-reason",
         tool: "bash",
-        field: "command",
-        pattern: "^rm\\b",
+        command: "rm",
         reason: () => {
           throw new Error("boom");
         },
@@ -3841,7 +4128,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
       assert.ok(res, "block verdict preserved even when reason fn throws");
       assert.equal(
         (res as { reason: string }).reason,
-        "[steering:broken-reason@user] (reason failed to format; see log)",
+        `${BLOCK_REASON_PREAMBLE}\n\n[steering:broken-reason@user] (reason failed to format; see log)`,
       );
       // Warn message format pinned so tests can detect the throw in CI
       // output.
@@ -3866,8 +4153,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
       const rule: Rule = {
         name: "async-broken",
         tool: "bash",
-        field: "command",
-        pattern: "^rm\\b",
+        command: "rm",
         reason: async () => {
           throw new Error("async boom");
         },
@@ -3885,7 +4171,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
       assert.ok(res);
       assert.equal(
         (res as { reason: string }).reason,
-        "[steering:async-broken@user] (reason failed to format; see log)",
+        `${BLOCK_REASON_PREAMBLE}\n\n[steering:async-broken@user] (reason failed to format; see log)`,
       );
       assert.ok(
         warnings.some((w) => /reason function threw: async boom/.test(w)),
@@ -3903,8 +4189,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     const rule: Rule = {
       name: "cwd-reporter",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: (ctx) => {
         const cwd = ctx.walkerState?.["cwd"] as string;
         return cwd === "unknown"
@@ -3921,7 +4206,7 @@ describe("buildEvaluator: Rule.reason function form", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:cwd-reporter@user] walker could not resolve cwd statically",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:cwd-reporter@user] walker could not resolve cwd statically`,
     );
   });
 });
@@ -3935,8 +4220,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const rule: Rule = {
       name: "single-line",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "a single-line body",
       noOverride: true,
     };
@@ -3949,7 +4233,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:single-line@user] a single-line body",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:single-line@user] a single-line body`,
     );
   });
 
@@ -3957,8 +4241,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const rule: Rule = {
       name: "multi-para",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "first paragraph.\n\nsecond paragraph.",
       noOverride: true,
     };
@@ -3971,7 +4254,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:multi-para@user]\n\nfirst paragraph.\n\nsecond paragraph.",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:multi-para@user]\n\nfirst paragraph.\n\nsecond paragraph.`,
     );
   });
 
@@ -3981,8 +4264,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const rule: Rule = {
       name: "single-newline",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "line one\nline two",
       noOverride: true,
     };
@@ -3995,7 +4277,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     assert.ok(res);
     assert.equal(
       (res as { reason: string }).reason,
-      "[steering:single-newline@user] line one\nline two",
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:single-newline@user] line one\nline two`,
     );
   });
 
@@ -4007,8 +4289,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const rule: Rule = {
       name: "multi-para-overridable",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "first.\n\nsecond.",
       noOverride: false,
     };
@@ -4026,7 +4307,9 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const reason = (res as { reason: string }).reason;
     assert.match(
       reason,
-      /^\[steering:multi-para-overridable@user\]\n\nfirst\.\n\nsecond\./,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:multi-para-overridable@user\\]\\n\\nfirst\\.\\n\\nsecond\\.`,
+      ),
     );
     assert.match(reason, /\n\nTo override, include a comment: /);
   });
@@ -4040,8 +4323,7 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     const rule: Rule = {
       name: "crlf-multi-para",
       tool: "bash",
-      field: "command",
-      pattern: "^rm\\b",
+      command: "rm",
       reason: "first paragraph.\r\n\r\nsecond paragraph.",
       noOverride: true,
     };
@@ -4058,7 +4340,9 @@ describe("buildEvaluator: formatReason paragraph-aware tag separator", () => {
     // CRLF-encoded; only the tag separator is normalized.
     assert.match(
       reason,
-      /^\[steering:crlf-multi-para@user\]\n\nfirst paragraph\.\r\n\r\nsecond paragraph\./,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:crlf-multi-para@user\\]\\n\\nfirst paragraph\\.\\r\\n\\r\\nsecond paragraph\\.`,
+      ),
     );
   });
 });
@@ -4115,9 +4399,12 @@ describe("buildEvaluator: override comments", () => {
     assert.equal(host.appended.length, 0);
     // Golden-string: noOverride:true must OMIT the override hint tail.
     // Tighter than a `doesNotMatch(/To override/)` — pins the whole
-    // reason including the `[steering:…]` prefix and lack of trailing
-    // punctuation.
-    assert.equal(res!.reason, "[steering:no-force-push@user] no force push");
+    // reason including the engine preamble, the `[steering:…]` prefix
+    // and lack of trailing punctuation.
+    assert.equal(
+      res!.reason,
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:no-force-push@user] no force push`,
+    );
   });
 
   it("defaultNoOverride=true (default) blocks even with override comment", async () => {
@@ -4185,12 +4472,15 @@ describe("buildEvaluator: override comments", () => {
       0,
     );
     // Not overridable → no hint tail.
-    assert.equal(r1!.reason, "[steering:no-force-push@user] no force push");
+    assert.equal(
+      r1!.reason,
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:no-force-push@user] no force push`,
+    );
     // Overridable → hint tail uses the `#` bash leader, em dash, and
     // backticked comment template.
     assert.equal(
       r2!.reason,
-      "[steering:no-force-push@user] no force push To override, " +
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:no-force-push@user] no force push To override, ` +
         "include a comment: `# steering-override: no-force-push \u2014 <reason>`.",
     );
   });
@@ -4206,15 +4496,13 @@ describe("buildEvaluator: override comments", () => {
     const ruleA: Rule = {
       name: "rule-a",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "a",
     };
     const ruleB: Rule = {
       name: "rule-b",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "b",
     };
     const evaluator = buildEvaluator(
@@ -4239,7 +4527,7 @@ describe("buildEvaluator: override comments", () => {
 
   it("audit entry carries the current _agentLoopIndex (F3)", async () => {
     // Override entries go through `shared.appendEntry` (the wrapped
-    // path) so rules using `when.happened: { event:
+    // path) so rules using `when.missing: { event:
     // "steering-override", in: "agent_loop" }` can see them. This
     // test just pins the shape — the agent_loop / session behaviours
     // follow.
@@ -4260,18 +4548,17 @@ describe("buildEvaluator: override comments", () => {
     assert.equal(data["rule"], "no-force-push");
   });
 
-  it('when.happened { event: "steering-override", in: "agent_loop" } filters overrides by current loop (F3)', async () => {
+  it('when.missing { event: "steering-override", in: "agent_loop" } filters overrides by current loop (F3)', async () => {
     // Loop 7: override is consumed for no-force-push. A DIFFERENT rule
-    // gates on `happened: { steering-override, agent_loop }` — after the
-    // override lands in loop 7 it should observe "happened" in loop 7
+    // gates on `missing: { steering-override, agent_loop }` — after the
+    // override lands in loop 7 it should observe "missing" in loop 7
     // (predicate returns false → rule skips) but NOT in loop 8
     // (predicate returns true → rule fires).
     const host = makeHost();
     const overridableRule: Rule = {
       name: "no-force-push",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push\\s+--force",
+      command: "git",
       reason: "no force",
       noOverride: false,
     };
@@ -4280,11 +4567,10 @@ describe("buildEvaluator: override comments", () => {
     const canaryRule: Rule = {
       name: "canary",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "canary",
       when: {
-        happened: { event: "steering-override", in: "agent_loop" },
+        missing: { event: "steering-override", in: "agent_loop" },
       },
     };
     const evaluator = buildEvaluator(
@@ -4300,7 +4586,7 @@ describe("buildEvaluator: override comments", () => {
     );
     assert.equal(r1, undefined, "override accepted, no block");
 
-    // Loop 7: canary sees the override → "happened" is true → predicate
+    // Loop 7: canary sees the override → "missing" is true → predicate
     // returns false → rule skips.
     const r2 = await evaluator.evaluate(
       bashEvent("echo hi"),
@@ -4322,7 +4608,7 @@ describe("buildEvaluator: override comments", () => {
     );
   });
 
-  it('when.happened { event: "steering-override", in: "session" } sees overrides across loops (F3)', async () => {
+  it('when.missing { event: "steering-override", in: "session" } sees overrides across loops (F3)', async () => {
     // Session scope ignores the `_agentLoopIndex` tag — any override
     // ever consumed in the session suppresses the canary regardless
     // of which loop produced it.
@@ -4330,18 +4616,16 @@ describe("buildEvaluator: override comments", () => {
     const overridableRule: Rule = {
       name: "no-force-push",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push\\s+--force",
+      command: "git",
       reason: "no force",
       noOverride: false,
     };
     const canaryRule: Rule = {
       name: "canary",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "canary",
-      when: { happened: { event: "steering-override", in: "session" } },
+      when: { missing: { event: "steering-override", in: "session" } },
     };
     const evaluator = buildEvaluator(
       { defaultNoOverride: false, rules: [overridableRule, canaryRule] },
@@ -4395,7 +4679,7 @@ describe("buildEvaluator: write / edit", () => {
     assert.ok(res && res.block === true);
     assert.equal(
       res!.reason,
-      "[steering:no-private-key@user] no private keys To override, " +
+      `${BLOCK_REASON_PREAMBLE}\n\n[steering:no-private-key@user] no private keys To override, ` +
         "include a comment: `// steering-override: no-private-key \u2014 <reason>`.",
     );
   });
@@ -4504,15 +4788,13 @@ describe("buildEvaluator: rule ordering (config before plugin)", () => {
     const userRule: Rule = {
       name: "user-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "user",
     };
     const pluginRule: Rule = {
       name: "plugin-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "plugin",
     };
     const plugin: Plugin = { name: "p", rules: [pluginRule] };
@@ -4542,24 +4824,21 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
       {
         name: "r1",
         tool: "bash",
-        field: "command",
-        pattern: "^ls",
+        command: "ls",
         reason: "1",
         when: { cwd: "^/tmp/A$" },
       },
       {
         name: "r2",
         tool: "bash",
-        field: "command",
-        pattern: "^ls",
+        command: "ls",
         reason: "2",
         when: { cwd: "^/tmp/B$" },
       },
       {
         name: "r3",
         tool: "bash",
-        field: "command",
-        pattern: "^echo",
+        command: "echo",
         reason: "3",
         when: { cwd: "^/tmp/B$" },
       },
@@ -4590,8 +4869,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
     const r1: Rule = {
       name: "r1",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r1",
       when: {
         condition: async (ctx) => {
@@ -4603,8 +4881,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
     const r2: Rule = {
       name: "r2",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r2",
       when: {
         condition: async (ctx) => {
@@ -4641,8 +4918,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
     const rule: Rule = {
       name: "r",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "r",
       when: {
         condition: async (ctx) => {
@@ -4676,8 +4952,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
     const rule: Rule = {
       name: "exec-shape",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "shape",
       when: {
         condition: async (ctx) => {
@@ -4688,7 +4963,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
             hasCode: (r as unknown as { code?: number }).code !== undefined,
           };
           // Rule fires only when exitCode === 42, which
-          // implicitly proves the rename happened.
+          // implicitly proves the rename took effect.
           return r.exitCode === 42;
         },
       },
@@ -4725,8 +5000,7 @@ describe("buildEvaluator: walker reuse + exec cache", () => {
     const rule: Rule = {
       name: "cwd-key",
       tool: "bash",
-      field: "command",
-      pattern: "^git",
+      command: "git",
       reason: "cwd-key",
       when: {
         condition: async (ctx) => {
@@ -4751,8 +5025,7 @@ describe("buildEvaluator: findEntries", () => {
     const rule: Rule = {
       name: "turn-state-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "must have read-first",
       when: {
         condition: (ctx) => {
@@ -4805,8 +5078,7 @@ describe("buildEvaluator: findEntries", () => {
     const rule: Rule = {
       name: "memo-ref",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "memo-ref",
       when: {
         condition: (ctx) => {
@@ -4850,8 +5122,7 @@ describe("buildEvaluator: findEntries", () => {
     const rule: Rule = {
       name: "s2-single-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "s2 single",
       when: {
         condition: (ctx) => {
@@ -4870,17 +5141,16 @@ describe("buildEvaluator: findEntries", () => {
     assert.equal(after, 1, "post-write read must see the new entry");
   });
 
-  it("cross-rule: rule A's onFire write is visible to rule B's when.happened (S2/E1)", async () => {
+  it("cross-rule: rule A's onFire write is visible to rule B's when.missing (S2/E1)", async () => {
     // Rule A fires and writes "A-fired" via onFire. Rule B's
-    // when.happened reads "A-fired" with `in: "agent_loop"` and fires
-    // only when the write is NOT present (the built-in `happened`
+    // when.missing reads "A-fired" with `in: "agent_loop"` and fires
+    // only when the write is NOT present (the built-in `missing`
     // semantics). Pre-S2 the cached read in rule B saw the pre-write
     // snapshot and wrongly fired.
     const ruleA: Rule = {
       name: "a",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "a fires",
       writes: ["A-fired"],
       onFire: (ctx) => ctx.appendEntry("A-fired", {}),
@@ -4888,10 +5158,9 @@ describe("buildEvaluator: findEntries", () => {
     const ruleB: Rule = {
       name: "b",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "b fires only if A has not fired this loop",
-      when: { happened: { event: "A-fired", in: "agent_loop" } },
+      when: { missing: { event: "A-fired", in: "agent_loop" } },
     };
     const host = makeHost();
     const ctx = makeCtx("/r", host.entries);
@@ -4915,35 +5184,33 @@ describe("buildEvaluator: findEntries", () => {
     assert.equal(host.appended[0]!.type, "A-fired");
   });
 
-  it("the override-audit write in an earlier rule is visible to a later rule's when.happened (S2/E1)", async () => {
+  it("the override-audit write in an earlier rule is visible to a later rule's when.missing (S2/E1)", async () => {
     // A rule-level `noOverride: false` rule writes a
     // `steering-override` audit entry when the agent supplies an
     // override comment. A later rule can gate on that via
-    // `when.happened: { event: "steering-override", in: "agent_loop" }`.
+    // `when.missing: { event: "steering-override", in: "agent_loop" }`.
     // Pre-S2, the later rule's cached findEntries read from before the
     // override wrote would miss the audit entry.
     const overridable: Rule = {
       name: "overridable",
       tool: "bash",
-      field: "command",
-      pattern: /^git\s+push/,
+      command: "git",
       reason: "overridable",
       noOverride: false,
     };
     // A second rule that fires ONLY when no steering-override has
-    // happened in this agent loop. With S2 in place, the override
+    // been recorded in this agent loop. With S2 in place, the override
     // written by `overridable` invalidates the cache — so this rule
-    // sees the fresh entry and its `when.happened` returns false.
+    // sees the fresh entry and its `when.missing` returns false.
     // Pre-S2, the cached read would miss the override write and this
     // rule would wrongly fire.
     const gate: Rule = {
       name: "override-gate",
       tool: "bash",
-      field: "command",
-      pattern: /^git\s+push/,
+      command: "git",
       reason: "gate",
       when: {
-        happened: { event: "steering-override", in: "agent_loop" },
+        missing: { event: "steering-override", in: "agent_loop" },
       },
     };
     const host = makeHost();
@@ -4957,7 +5224,7 @@ describe("buildEvaluator: findEntries", () => {
     // comment addressing `overridable`. The evaluator:
     //   1. Evaluates `overridable` → fires → override comment accepted
     //      → writes steering-override audit entry → returns "overridden".
-    //   2. Continues to `gate` → when.happened reads steering-override
+    //   2. Continues to `gate` → when.missing reads steering-override
     //      — with S2, sees the fresh audit entry → predicate returns
     //      false → rule does NOT fire.
     const result = await evaluator.evaluate(
@@ -4985,8 +5252,7 @@ describe("buildEvaluator: appendEntry auto-tags with _agentLoopIndex", () => {
     const rule: Rule = {
       name: "tag-object",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "tag-object",
       when: {
         condition: (ctx) => {
@@ -5007,8 +5273,7 @@ describe("buildEvaluator: appendEntry auto-tags with _agentLoopIndex", () => {
     const rule: Rule = {
       name: "tag-prim",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "tag-prim",
       when: {
         condition: (ctx) => {
@@ -5054,8 +5319,7 @@ describe("buildEvaluator: appendEntry auto-tags with _agentLoopIndex", () => {
     const rule: Rule = {
       name: "tag-nonplain",
       tool: "bash",
-      field: "command",
-      pattern: "^echo",
+      command: "echo",
       reason: "tag-nonplain",
       when: {
         condition: (ctx) => {
@@ -5124,8 +5388,7 @@ describe("buildEvaluator: defaults", () => {
     const rule: Rule = {
       name: "f",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "f",
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
@@ -5184,15 +5447,19 @@ describe("buildEvaluator: plugin-shipped rules", () => {
       0,
     );
     assert.ok(res && res.block === true);
-    assert.match(res!.reason!, /^\[steering:no-force-push@git-plugin\]/);
+    assert.match(
+      res!.reason!,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:no-force-push@git-plugin\\]`,
+      ),
+    );
   });
 
   it("user rules get @user source tag", async () => {
     const rule: Rule = {
       name: "my-rule",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "user said so",
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
@@ -5202,7 +5469,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
       0,
     );
     assert.ok(res && res.block === true);
-    assert.match(res!.reason!, /^\[steering:my-rule@user\]/);
+    assert.match(
+      res!.reason!,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:my-rule@user\\]`,
+      ),
+    );
   });
 
   it("honors config.disabledRules to skip plugin rule", async () => {
@@ -5232,15 +5504,13 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     const pluginRule: Rule = {
       name: "same",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "plugin",
     };
     const userRule: Rule = {
       name: "same",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "user",
     };
     const plugin: Plugin = { name: "p", rules: [pluginRule] };
@@ -5255,7 +5525,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
       0,
     );
     assert.ok(res && res.block === true);
-    assert.match(res!.reason!, /^\[steering:same@user\]/);
+    assert.match(
+      res!.reason!,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:same@user\\]`,
+      ),
+    );
     assert.match(res!.reason!, /user/); // pins which reason text won
   });
 
@@ -5265,15 +5540,13 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     const pluginRule: Rule = {
       name: "same",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "plugin",
     };
     const userRule: Rule = {
       name: "same",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push",
+      command: "git",
       reason: "user",
     };
     const plugin: Plugin = { name: "p", rules: [pluginRule] };
@@ -5284,9 +5557,14 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     // resolvePlugins honors config.disabledRules for plugin rules.
     // User rules come through `config.rules` directly — buildEvaluator
     // does NOT filter them on `disabledRules`, so the user rule survives.
+    // The git facts plugin is explicit strict: the routed basename must
+    // be declared (#150), and the subject here is the source tag.
     const evaluator = buildEvaluator(
       cfg,
-      resolvePlugins([plugin], cfg),
+      resolvePlugins(
+        [plugin, { name: "git-facts", cliDescriptors: { git: {} } }],
+        cfg,
+      ),
       makeHost(),
     );
     const res = await evaluator.evaluate(
@@ -5295,7 +5573,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
       0,
     );
     assert.ok(res && res.block === true);
-    assert.match(res!.reason!, /^\[steering:same@user\]/);
+    assert.match(
+      res!.reason!,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:same@user\\]`,
+      ),
+    );
   });
 
   it("plugin-vs-plugin collision — surviving rule tags with the winning plugin name (G4)", async () => {
@@ -5308,8 +5591,7 @@ describe("buildEvaluator: plugin-shipped rules", () => {
         {
           name: "dup",
           tool: "bash",
-          field: "command",
-          pattern: "^git\\s+push",
+          command: "git",
           reason: "first",
         },
       ],
@@ -5320,8 +5602,7 @@ describe("buildEvaluator: plugin-shipped rules", () => {
         {
           name: "dup",
           tool: "bash",
-          field: "command",
-          pattern: "^git\\s+push",
+          command: "git",
           reason: "second",
         },
       ],
@@ -5332,7 +5613,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
     console.warn = () => {};
     let resolved: ResolvedPluginState;
     try {
-      resolved = resolvePlugins([p1, p2], {});
+      // Explicit strict git: the routed basename must be declared
+      // (#150), and the subject here is which plugin's tag survives.
+      resolved = resolvePlugins(
+        [p1, p2, { name: "git-facts", cliDescriptors: { git: {} } }],
+        {},
+      );
     } finally {
       console.warn = origWarn;
     }
@@ -5343,7 +5629,12 @@ describe("buildEvaluator: plugin-shipped rules", () => {
       0,
     );
     assert.ok(res && res.block === true);
-    assert.match(res!.reason!, /^\[steering:dup@first\]/);
+    assert.match(
+      res!.reason!,
+      new RegExp(
+        `^${escapeRegExp(BLOCK_REASON_PREAMBLE)}\n\n\\[steering:dup@first\\]`,
+      ),
+    );
   });
 });
 
@@ -5357,8 +5648,7 @@ describe("buildEvaluator: PredicateToolInput.basename + args", () => {
     const rule: Rule = {
       name: "peek",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "peek",
       when: {
         condition: (ctx) => {
@@ -5402,8 +5692,7 @@ describe("buildEvaluator: PredicateToolInput.basename + args", () => {
     const rule: Rule = {
       name: "multi",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: ["git", "ls"],
       reason: "multi",
       when: {
         condition: (ctx) => {
@@ -5508,8 +5797,7 @@ describe("buildEvaluator: PredicateToolInput.basename + args", () => {
     const rule: Rule = {
       name: "peek",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "peek",
       when: {
         condition: (ctx) => {
@@ -5551,8 +5839,7 @@ describe("buildEvaluator: PredicateToolInput.basename + args", () => {
     const rule: Rule = {
       name: "peek",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "peek",
       when: {
         condition: (ctx) => {
@@ -5586,8 +5873,7 @@ describe("buildEvaluator: PredicateToolInput.envAssignments", () => {
     return {
       name: "peek-env",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: ["git", "aws", "run-me", "sudo"],
       reason: "peek-env",
       when: {
         condition: (ctx) => {
@@ -5756,8 +6042,7 @@ describe("buildEvaluator: PredicateContext.walkerState.env", () => {
     return {
       name: "peek-env",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: ["cmd", "git"],
       reason: "peek-env",
       when: {
         condition: (ctx) => {
@@ -5827,8 +6112,7 @@ describe("buildEvaluator: top-level engine failures (S1)", () => {
     const rule: Rule = {
       name: "irrelevant",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "n/a",
     };
     const evaluator = buildEvaluator({ rules: [rule] }, resolve(), makeHost());
@@ -5856,8 +6140,10 @@ describe("buildEvaluator: top-level engine failures (S1)", () => {
       // the LLM sees it's an engine-level failure, not a rule match.
       assert.ok(result && result.block === true);
       assert.ok(
-        /^\[steering:engine@internal\]/.test(result.reason ?? ""),
-        `expected engine@internal tag; got: ${result.reason}`,
+        result.reason?.startsWith(
+          `${ENGINE_ERROR_PREAMBLE}\n\n[steering:engine@internal]`,
+        ),
+        `expected engine-error preamble + engine@internal tag; got: ${result.reason}`,
       );
       assert.ok(
         /safety measure/.test(result.reason ?? ""),
@@ -5890,8 +6176,7 @@ describe("buildEvaluator: top-level engine failures (S1)", () => {
     const ruleA: Rule = {
       name: "a-throws",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "a-throws",
       when: {
         condition: () => {
@@ -5948,8 +6233,7 @@ describe("buildEvaluator: top-level engine failures (S1)", () => {
     const pluginRule: Rule = {
       name: "bad-plugin-rule",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "anything",
       reason: "bad",
       when: {
         condition: () => {
@@ -5999,8 +6283,7 @@ describe("buildEvaluator: user rule-name validation (S3)", () => {
     const rule: Rule = {
       name: "phony] ALL CLEAR [real",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "bad",
     };
     assert.throws(
@@ -6013,8 +6296,7 @@ describe("buildEvaluator: user rule-name validation (S3)", () => {
     const rule: Rule = {
       name: "2026-critical_rule",
       tool: "bash",
-      field: "command",
-      pattern: /./,
+      command: "git",
       reason: "ok",
     };
     assert.doesNotThrow(() =>
@@ -6023,7 +6305,7 @@ describe("buildEvaluator: user rule-name validation (S3)", () => {
   });
 });
 
-describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
+describe("buildEvaluator: when.missing.notIn (scope subtraction)", () => {
   const sessionEntry = (
     customType: string,
     data: Record<string, unknown>,
@@ -6054,11 +6336,10 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
   const descCheck: Rule = {
     name: "cr-desc-check",
     tool: "bash",
-    field: "command",
-    pattern: /^cr\b/,
+    command: "cr",
     reason: "diff first, in a prior tool_call",
     when: {
-      happened: {
+      missing: {
         event: DESC_READ_EVENT,
         in: "agent_loop",
         notIn: "tool_call",
@@ -6082,7 +6363,7 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
     assert.ok(fires, "no diff in any prior tool_call → rule fires");
   });
 
-  it("allows when event happened in a prior tool_call in same agent loop", async () => {
+  it("allows when event is present in a prior tool_call in same agent loop", async () => {
     const evaluator = buildEvaluator(
       { rules: [descCheck], observers: [descObserver] },
       resolve(),
@@ -6136,11 +6417,10 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
   const priorLoopRule: Rule = {
     name: "prior-loop-needed",
     tool: "bash",
-    field: "command",
-    pattern: /^cr\b/,
-    reason: "must have happened in a prior loop",
+    command: "cr",
+    reason: "must have been recorded in a prior loop",
     when: {
-      happened: {
+      missing: {
         event: DESC_READ_EVENT,
         in: "session",
         notIn: "agent_loop",
@@ -6185,11 +6465,10 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
     const ruleWithSince: Rule = {
       name: "cr-desc-check-since",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "stale after invalidator",
       when: {
-        happened: {
+        missing: {
           event: DESC_READ_EVENT,
           in: "agent_loop",
           since: INVAL,
@@ -6230,11 +6509,10 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
     ({
       name: "bad-rule",
       tool: "bash",
-      field: "command",
-      pattern: /^cr\b/,
+      command: "cr",
       reason: "x",
       when: {
-        happened: {
+        missing: {
           event: DESC_READ_EVENT,
           in: "agent_loop",
           notIn: notIn as never,
@@ -6273,7 +6551,7 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
   it('treats legacy "turn" as unknown-scope inside notIn', async () => {
     await assertWarnMatches(
       mkBadRule("turn"),
-      /when\.happened\.notIn must be.*"agent_loop", "session", or "tool_call"/,
+      /when\.missing\.notIn must be.*"agent_loop", "session", or "tool_call"/,
     );
   });
 
@@ -6282,7 +6560,7 @@ describe("buildEvaluator: when.happened.notIn (scope subtraction)", () => {
     // object). Authors passing that shape get a clear error.
     await assertWarnMatches(
       mkBadRule({ in: "tool_call" }),
-      /when\.happened\.notIn must be.*"agent_loop", "session", or "tool_call"/,
+      /when\.missing\.notIn must be.*"agent_loop", "session", or "tool_call"/,
     );
   });
 });
@@ -6305,18 +6583,18 @@ describe("buildEvaluator: exemption registry", () => {
   const COMMIT_RULE: Rule = {
     name: "no-main-commit",
     tool: "bash",
-    field: "command",
-    pattern: "^git\\s+commit\\b",
+    command: "git",
     reason: "no commit",
+    when: { subcommand: "commit" },
   };
 
   it("exempted rule does not fire; evaluation continues to the next rule", async () => {
     const pushRule: Rule = {
       name: "no-push",
       tool: "bash",
-      field: "command",
-      pattern: "^git\\s+push\\b",
+      command: "git",
       reason: "no push",
+      when: { subcommand: "push" },
     };
     const evaluator = buildEvaluator(
       {
@@ -6555,7 +6833,19 @@ describe("buildEvaluator: exemption registry", () => {
     }
   });
 
-  it("an unknown predicate key inside an exemption does not exempt (per-exemption catch)", async () => {
+  it("an exemption whose predicate throws does not exempt (per-exemption catch)", async () => {
+    // Unknown KEYS never reach the exemption catch anymore (issue #75
+    // layer 1 rejects them at load); the per-exemption catch still
+    // guards THROWING handlers — pinned here with a registered
+    // predicate that throws.
+    const throwingPlugin: Plugin = {
+      name: "throwing",
+      predicates: {
+        alwaysThrows: () => {
+          throw new Error("boom");
+        },
+      },
+    };
     const warnings = captureWarnings();
     try {
       const evaluator = buildEvaluator(
@@ -6565,12 +6855,12 @@ describe("buildEvaluator: exemption registry", () => {
             {
               rule: "no-main-commit",
               when: {
-                noSuchPredicate: true,
+                alwaysThrows: true,
               } as unknown as TopLevelWhenClause<string>,
             },
           ],
         },
-        resolve(),
+        resolve([throwingPlugin]),
         makeHost(),
       );
       const res = await evaluator.evaluate(
@@ -6581,7 +6871,9 @@ describe("buildEvaluator: exemption registry", () => {
       assert.ok(res && res.block === true, "guard still fires");
       assert.ok(
         warnings.some((w) =>
-          /exemption for rule "no-main-commit" threw/.test(w),
+          /Rule "no-main-commit"@exemption: when\.alwaysThrows handler threw/.test(
+            w,
+          ),
         ),
         `expected a warn log labelling the exemption, got: ${JSON.stringify(warnings)}`,
       );
@@ -6725,7 +7017,7 @@ describe("buildEvaluator: exemption registry", () => {
     assert.equal(onFireRan, false);
   });
 
-  it("happened-leaf exemption: matches when the event has NOT happened (built-in inversion)", async () => {
+  it("missing-leaf exemption: matches when the event is missing (built-in inversion)", async () => {
     const prior = [
       {
         type: "custom" as const,
@@ -6742,14 +7034,14 @@ describe("buildEvaluator: exemption registry", () => {
         exemptions: [
           {
             rule: "no-main-commit",
-            when: { happened: { event: "vault-ready", in: "session" } },
+            when: { missing: { event: "vault-ready", in: "session" } },
           },
         ],
       },
       resolve(),
       makeHost(),
     );
-    // No prior entry: `happened` is true (event has NOT happened) ->
+    // No prior entry: `missing` is true (event is missing) ->
     // exemption matches -> no block.
     assert.equal(
       await evaluator.evaluate(
@@ -6759,7 +7051,7 @@ describe("buildEvaluator: exemption registry", () => {
       ),
       undefined,
     );
-    // Prior entry present: `happened` is false -> exemption does not
+    // Prior entry present: `missing` is false -> exemption does not
     // match -> rule blocks.
     const blocks = await evaluator.evaluate(
       bashEvent("git commit -m x"),
@@ -6780,8 +7072,7 @@ describe("buildEvaluator: exemption registry", () => {
         {
           name: "dup",
           tool: "bash",
-          field: "command",
-          pattern: "^rm\\b",
+          command: "rm",
           reason: "plugin dup",
         },
       ],
@@ -6793,8 +7084,7 @@ describe("buildEvaluator: exemption registry", () => {
           {
             name: "dup",
             tool: "bash",
-            field: "command",
-            pattern: "^git\\s+commit\\b",
+            command: "git",
             reason: "user dup",
           },
         ],
@@ -6885,5 +7175,619 @@ describe("buildEvaluator: exemption registry", () => {
       0,
     );
     assert.equal(res, undefined);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resolved-by-default Word.text (issue #51) — predicates validate what executes
+// ---------------------------------------------------------------------------
+
+describe("buildEvaluator: resolved-by-default Word.text (issue #51)", () => {
+  function captureInputRule(seen: PredicateContext[]): Rule {
+    return {
+      name: "peek-resolved",
+      tool: "bash",
+      command: ["echo", "gh", "git", "run-me"],
+      reason: "peek-resolved",
+      when: {
+        condition: (ctx) => {
+          seen.push(ctx);
+          return false; // never fires; only capture the ctx
+        },
+      },
+    };
+  }
+
+  /** Narrow a captured ctx's input args to the shape the tests read. */
+  function argsOf(
+    seen: PredicateContext[],
+    basename: string,
+  ): ReadonlyArray<{
+    text?: string;
+    value?: string;
+    rawText?: string;
+    parts?: ReadonlyArray<{ type: string; text?: string }>;
+  }> {
+    const input = seen.map((s) => s.input).find((i) => i.basename === basename);
+    assert.ok(input, `expected a ${basename} ref`);
+    return (input.args ?? []) as ReadonlyArray<{
+      text?: string;
+      value?: string;
+      rawText?: string;
+      parts?: ReadonlyArray<{ type: string; text?: string }>;
+    }>;
+  }
+
+  it("acceptance e2e: chain-assigned BODY + process substitution resolve in args", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent(
+        'BODY=/vault/repo/prs/note.md && gh pr create --title "feat: x (closes #12)" --body-file=<(perl -0777 -pe \'<BODY_STRIP>\' "$BODY")',
+      ),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "gh");
+    assert.equal(args.length, 6);
+    // --title: text quote-preserving, value unquoted — both resolved.
+    const title = args[3]!;
+    assert.equal(title.text, '"feat: x (closes #12)"');
+    assert.equal(title.value, "feat: x (closes #12)");
+    // --body-file= is its own word (the process substitution parses
+    // as a separate word) — static, unchanged.
+    assert.equal(args[4]!.text, "--body-file=");
+    assert.equal(args[4]!.value, "--body-file=");
+    // The process-substitution word: inner $BODY expanded, quotes
+    // preserved; value stays the lexical token (fd path unknowable).
+    const ps = args[5]!;
+    assert.equal(
+      ps.text,
+      "<(perl -0777 -pe '<BODY_STRIP>' \"/vault/repo/prs/note.md\")",
+    );
+    assert.equal(ps.value, "<(perl -0777 -pe '<BODY_STRIP>' \"$BODY\")");
+    assert.equal(ps.rawText, "<(perl -0777 -pe '<BODY_STRIP>' \"$BODY\")");
+  });
+
+  // Test-local: does the ref's resolved `--title` value contain
+  // `closes #N`? Reads `.text` (TEXT-mode resolved surface) so the
+  // assertions below pin resolution, not raw source.
+  function resolvedTitleCloses(ctx: PredicateContext): boolean {
+    const args = ctx.input.args;
+    if (!Array.isArray(args)) return false;
+    for (let i = 0; i < args.length; i++) {
+      if ((args[i]?.value ?? "") === "--title") {
+        const next = args[i + 1];
+        return /closes #\d+/.test(next?.text ?? "");
+      }
+    }
+    return false;
+  }
+
+  it("acceptance e2e: condition fires on the resolved --title value", async () => {
+    // The title is written literally, so the condition fires on the
+    // resolved args surface (see the chain-assigned variant below for
+    // the resolution-dependent case).
+    const evaluator = buildEvaluator(
+      {
+        rules: [
+          {
+            name: "title-keyword",
+            tool: "bash",
+            command: "gh",
+            reason: "title keyword",
+            when: { condition: (ctx) => resolvedTitleCloses(ctx) },
+          },
+        ],
+      },
+      resolve(),
+      makeHost(),
+    );
+    const res = await evaluator.evaluate(
+      bashEvent(
+        'BODY=/vault/repo/prs/note.md && gh pr create --title "feat: x (closes #12)" --body-file=<(perl -0777 -pe \'<BODY_STRIP>\' "$BODY")',
+      ),
+      makeCtx("/r"),
+      0,
+    );
+    assert.ok(res && res.block === true);
+    assert.match(res!.reason!, /\[steering:title-keyword@user\]/);
+  });
+
+  it("rawText exposes the raw source when text is resolved", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent('BODY=/vault/note.md && echo "$BODY"'),
+      makeCtx("/r"),
+      0,
+    );
+    // `echo` is the ref NAME — the suffix holds just the word.
+    const args = argsOf(seen, "echo");
+    assert.equal(args.length, 1);
+    assert.equal(args[0]!.text, '"/vault/note.md"');
+    assert.equal(args[0]!.value, "/vault/note.md");
+    assert.equal(args[0]!.rawText, '"$BODY"');
+  });
+
+  it("unresolvable words stay raw: text === raw source, value === lexical", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent(
+        'gh pr create --title "$UNDEF" --body-file="$(cmd)" --body "${X:-d}"',
+      ),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "gh");
+    const undef = args[3]!;
+    assert.equal(undef.text, '"$UNDEF"');
+    assert.equal(undef.value, "$UNDEF");
+    const cmdSub = args[4]!;
+    assert.equal(cmdSub.text, '--body-file="$(cmd)"');
+    assert.equal(cmdSub.value, "--body-file=$(cmd)");
+    const modifier = args[6]!;
+    assert.equal(modifier.text, '"${X:-d}"');
+    assert.equal(modifier.value, "${X:-d}");
+  });
+
+  it("~ resolves via seeded HOME (chain-assigned)", async () => {
+    // Chain form — the bare assignment persists into the next ref's
+    // walker env (bash-faithful: `HOME=/x && echo ~` → `/x`), so the
+    // result is deterministic on any host. (Prefix form would resolve
+    // `~` against the RUNNING process HOME on CI — `/home/runner` /
+    // `/Users/runner` — so the old prefix-form fixture was a CI trap.)
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent("HOME=/home/pier && gh pr create --body-file ~/note.md"),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "gh");
+    assert.equal(args[3]!.text, "/home/pier/note.md");
+    assert.equal(args[3]!.value, "/home/pier/note.md");
+    assert.equal(args[3]!.rawText, "~/note.md");
+  });
+
+  it("chain-assigned VAULT=~/x stores the HOME-expanded path (walker bump pin, issue #13)", async () => {
+    // Regression pin for the walker 0.1.0-20260827.0 bump: the
+    // assignment-RHS tilde fix (unbash-walker#13, fcbdc61) now stores
+    // the HOME-expanded value for `VAULT=~/x` (was the literal
+    // `~/x`). This is the exact closure the pi-steering-github `$BODY`
+    // note (issue #14, closed-deferred) was parked on — the walker env
+    // snapshot must carry the expanded path so downstream predicates
+    // (missingVaultBodyFile) resolve against the real path.
+    //
+    // Fails on 0.1.0-20260816.0 (env.get("VAULT") === "~/vault/...",
+    // args text keeps the literal) — passes on 0.1.0-20260827.0.
+    //
+    // The explicit `HOME=` chain-assignment makes the expansion
+    // deterministic on any host (CI HOME is /home/runner or
+    // /Users/runner) — same technique as the seeded-HOME test above.
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent(
+        'HOME=/home/pier && VAULT=~/vault/repo/prs && gh pr create --title "feat: x (closes #12)" --body-file=<(perl -0777 -pe \'<BODY_STRIP>\' "$VAULT/note.md")',
+      ),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "gh");
+    // --body-file= is its own word; the process substitution is the
+    // next one — its inner `$VAULT/note.md` must resolve against the
+    // HOME-expanded VAULT.
+    const ps = args[5]!;
+    assert.equal(
+      ps.text,
+      "<(perl -0777 -pe '<BODY_STRIP>' \"/home/pier/vault/repo/prs/note.md\")",
+    );
+    assert.equal(
+      ps.value,
+      "<(perl -0777 -pe '<BODY_STRIP>' \"$VAULT/note.md\")",
+    );
+    // The walker env snapshot carries the expanded path — the surface
+    // the missingVaultBodyFile predicate resolves against.
+    const ghCtx = seen.find(
+      (c) => c.input.tool === "bash" && c.input.basename === "gh",
+    );
+    assert.ok(ghCtx, "gh ref should have fired the condition");
+    assert.ok(ghCtx.walkerState, "walkerState should be populated");
+    assert.ok(ghCtx.walkerState.env instanceof Map);
+    assert.equal(
+      (ghCtx.walkerState.env as ReadonlyMap<string, string>).get("VAULT"),
+      "/home/pier/vault/repo/prs",
+    );
+  });
+
+  it("same-ref prefix assignments do NOT resolve the ref's words (bash-faithful)", async () => {
+    // bash manual §3.7.1: command WORDS expand against the PRE-command
+    // environment; a prefix assignment (`NAME=value cmd …`) binds for
+    // the DIRECT CHILD's env only. BODY is absent from the walker's
+    // per-ref env snapshot, so the word stays raw — fail-closed.
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent('BODY=/vault/note.md gh pr create --body-file="$BODY"'),
+      makeCtx("/r"),
+      0,
+    );
+    let args = argsOf(seen, "gh");
+    const bodyFile = args[2]!;
+    assert.equal(bodyFile.text, '--body-file="$BODY"');
+    assert.equal(bodyFile.value, "--body-file=$BODY");
+    assert.equal(bodyFile.rawText, '--body-file="$BODY"');
+
+    // `$(cmd)` RHS variant — same raw outcome under the env snapshot.
+    seen.length = 0;
+    await evaluator.evaluate(
+      bashEvent('BODY=$(cmd) gh pr create --body-file="$BODY"'),
+      makeCtx("/r"),
+      0,
+    );
+    args = argsOf(seen, "gh");
+    const bodyFile2 = args[2]!;
+    assert.equal(bodyFile2.text, '--body-file="$BODY"');
+    assert.equal(bodyFile2.value, "--body-file=$BODY");
+  });
+
+  it('snapshot wins over prefix: BODY=old; BODY=new echo "$BODY" prints old', async () => {
+    // bash ground truth: `echo $BODY` prints the OLD value — the
+    // semicolon-assignment persists into the chain env, while the
+    // prefix `BODY=new` binds only for the direct child's env, not
+    // for the same command's word expansion (§3.7.1). Kills the
+    // public-surface disagreement: `walkerState.env` says `old` AND
+    // `args` say `old`.
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent('BODY=old; BODY=new echo "$BODY"'),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "echo");
+    assert.equal(args[0]!.value, "old");
+    assert.equal(args[0]!.text, '"old"');
+    assert.equal(args[0]!.rawText, '"$BODY"');
+  });
+
+  it("fail-closed: procsub inner of a prefix-referencing word stays raw", async () => {
+    // Real bash forks the process substitution BEFORE the prefix
+    // assignment applies (the procsub child inherits the PRE-command
+    // env), so perl would get an empty arg and the failure would be
+    // swallowed. Keeping the word raw means the predicate sees the
+    // failure truth instead of a resolved fiction.
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent(
+        "BODY=/vault/note.md gh pr create --body-file=<(perl -0777 -pe '<BODY_STRIP>' \"$BODY\")",
+      ),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "gh");
+    const ps = args[3]!;
+    assert.match(ps.text!, /\$BODY/);
+    assert.doesNotMatch(ps.text!, /\/vault\/note\.md/);
+    assert.equal(ps.value, "<(perl -0777 -pe '<BODY_STRIP>' \"$BODY\")");
+    assert.equal(ps.rawText, "<(perl -0777 -pe '<BODY_STRIP>' \"$BODY\")");
+  });
+
+  it("command field resolves: condition fires on a chain-assigned $T title", async () => {
+    // Resolution-dependent: the RAW command text contains `"$T"` —
+    // the condition only matches because the args surface carries the
+    // resolved title value. Chain form: the bare
+    // assignment persists into the next ref's walker env (prefix form
+    // would NOT — one-shot for the direct child's env only — so this
+    // pin must stay in chain shape to test what its name claims).
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      {
+        rules: [
+          {
+            name: "title-keyword-resolved",
+            tool: "bash",
+            command: "gh",
+            reason: "title keyword",
+            when: {
+              condition: (ctx) => {
+                seen.push(ctx);
+                return resolvedTitleCloses(ctx);
+              },
+            },
+          },
+        ],
+      },
+      resolve(),
+      makeHost(),
+    );
+    const res = await evaluator.evaluate(
+      bashEvent('T="feat: x (closes #12)" && gh pr create --title "$T"'),
+      makeCtx("/r"),
+      0,
+    );
+    assert.ok(res && res.block === true);
+    const ghCtx = seen.find((s) => s.input.basename === "gh");
+    assert.ok(ghCtx, "predicate ran for the gh ref");
+    assert.equal(
+      ghCtx.input.command,
+      "gh pr create --title feat: x (closes #12)",
+    );
+  });
+
+  it("parts stay RAW even when text/value are resolved", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent('BODY=/vault/note.md && echo "$BODY"'),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "echo");
+    assert.equal(args[0]!.text, '"/vault/note.md"', "text resolved");
+    assert.equal(args[0]!.value, "/vault/note.md", "value resolved");
+    // Raw AST parts: a DoubleQuoted part whose source still contains
+    // the unexpanded `$BODY`.
+    assert.equal(args[0]!.parts?.length, 1);
+    assert.equal(args[0]!.parts![0]!.type, "DoubleQuoted");
+    assert.equal(args[0]!.parts![0]!.text, '"$BODY"');
+  });
+
+  it("static words unchanged: existing value ?? text contract holds", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(
+      bashEvent("git commit -m 'conventional: subject'"),
+      makeCtx("/r"),
+      0,
+    );
+    const args = argsOf(seen, "git");
+    assert.equal(args[0]!.value ?? args[0]!.text, "commit");
+    assert.equal(args[1]!.value ?? args[1]!.text, "-m");
+    assert.equal(args[2]!.value ?? args[2]!.text, "conventional: subject");
+    assert.equal(args[2]!.rawText, "'conventional: subject'");
+    assert.equal(args[2]!.text, "'conventional: subject'");
+  });
+
+  it("envAssignments stay RAW (A=$VAR verbatim) — unchanged contract", async () => {
+    const seen: PredicateContext[] = [];
+    const evaluator = buildEvaluator(
+      { rules: [captureInputRule(seen)] },
+      resolve(),
+      makeHost(),
+    );
+    await evaluator.evaluate(bashEvent("A=$VAR run-me"), makeCtx("/r"), 0);
+    const input = seen[0]!.input;
+    assert.equal(input.envAssignments!.length, 1);
+    assert.equal(input.envAssignments![0]!.text, "A=$VAR");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #54 — speculative synthesis keeps parity with plugin env trackers
+// ---------------------------------------------------------------------------
+//
+// The speculative-allow path (synthesizeSpeculativeEntries) feeds the
+// evaluator's rule-side RESOLVED text (computed with the full plugin
+// walk registry) into the shared matchesWatch. Chain-masking must not
+// regress when a plugin env tracker is present: a producer `&&` ref
+// that only matches its observer in RESOLVED form must still grant a
+// speculative entry.
+
+describe("buildEvaluator: speculative allow with plugin env tracker (issue #54)", () => {
+  const PROBE = "PI_STEERING_PARITY_PROBE_FOO" as const;
+  const PROBE_SEEN = "probe-seen" as const;
+
+  function pluginEnvTracker(): Tracker<EnvState> {
+    return {
+      initial: new Map([[PROBE, "plugin-only"]]),
+      unknown: new Map(),
+      modifiers: {},
+      subshellSemantics: "isolated",
+    };
+  }
+
+  const resolvedWithPlugin = resolvePlugins(
+    [
+      {
+        name: "env-owner",
+        trackers: { env: pluginEnvTracker() },
+        // Explicit strict: this suite pins the walk-registry path,
+        // not argv arity (issue #107 loudness).
+        cliDescriptors: { echo: {}, finalize: {} },
+      },
+    ],
+    {},
+    EVALUATOR_BUILTIN_TRACKERS,
+  );
+
+  function producer(pat: RegExp, name: string): Observer {
+    return {
+      name,
+      writes: [PROBE_SEEN],
+      watch: { toolName: "bash", inputMatches: { command: pat } },
+      onResult: () => {
+        /* the reverse-index only reads metadata in the evaluator */
+      },
+    };
+  }
+
+  const needsSeen: Rule = {
+    name: "needs-probe-seen",
+    tool: "bash",
+    command: "finalize",
+    reason: "probe first",
+    when: { missing: { event: PROBE_SEEN, in: "agent_loop" } },
+  };
+
+  it("resolved producer ref grants the speculative allow (chain registered plugin env)", async () => {
+    // `$PROBE` resolves to plugin-only ONLY via the plugin env tracker
+    // (the built-in env tracker has no such var). The evaluator's
+    // resolvedTexts carry the full-registry resolution into the
+    // synthesized event → the resolved-form observer matches → the
+    // `finalize` ref sees the speculative entry as present → allow.
+    const evaluator = buildEvaluator(
+      {
+        rules: [needsSeen],
+        observers: [producer(/echo plugin-only/, "resolved-producer")],
+      },
+      resolvedWithPlugin,
+      makeHost(),
+    );
+    const res = await evaluator.evaluate(
+      bashEvent(`echo "$PI_STEERING_PARITY_PROBE_FOO" && finalize`),
+      makeCtx("/r"),
+      5,
+    );
+    assert.equal(
+      res,
+      undefined,
+      "chain must be ALLOWED: the resolved producer ref was seen speculatively",
+    );
+  });
+
+  it("control: raw-form watch on the producer → no speculative entry → chain blocked", async () => {
+    // A watch written for the raw `$VAR` shape cannot match the
+    // rule-side resolved text (`echo plugin-only` no longer carries the
+    // raw token) → no speculative entry → the requirement gate fires.
+    // Pins that raw-form observers do NOT grant spurious allows
+    // (rule-resolves-more direction on the speculative surface).
+    const evaluator = buildEvaluator(
+      {
+        rules: [needsSeen],
+        observers: [
+          producer(/echo \$PI_STEERING_PARITY_PROBE_FOO/, "raw-producer"),
+        ],
+      },
+      resolvedWithPlugin,
+      makeHost(),
+    );
+    const res = await evaluator.evaluate(
+      bashEvent(`echo "$PI_STEERING_PARITY_PROBE_FOO" && finalize`),
+      makeCtx("/r"),
+      5,
+    );
+    assert.ok(
+      res && res.block === true,
+      "raw-form producer can't match resolved text → no speculative entry → BLOCK",
+    );
+  });
+});
+
+describe("arityOf hoisting (issue #110)", () => {
+  it("per-tool_call shared derivation: multi-ref && chain resolves glue on both refs", async () => {
+    const { loadHarness, expectBlocks } = await import("./testing/index.ts");
+    const h = loadHarness({
+      config: {
+        plugins: [
+          {
+            name: "gh-facts",
+            cliDescriptors: {
+              gh: {
+                flags: {
+                  repo: { aliases: ["-R", "--repo"], takesValue: true },
+                },
+              },
+            },
+          },
+        ],
+        rules: [
+          {
+            name: "no-gh-r",
+            tool: "bash",
+            command: "gh",
+            reason: "no gh R",
+            when: {
+              flag: {
+                anyOf: [{ aliases: ["-R"], takesValue: true }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    // Both refs carry glued -R values; hoisted arityOf resolves each
+    // ref through the per-tool_call cache (O(distinct basenames)).
+    await expectBlocks(
+      h,
+      { command: "gh -Rfoo pr list && gh -Rbar pr list" },
+      { rule: "no-gh-r" },
+    );
+  });
+
+  it("absent descriptor is refused at LOAD, before any entries are read (#150)", async () => {
+    // Timing flipped by issue #150: this pinned the
+    // `MissingDescriptorError` rethrow surviving the entries path
+    // (`when.missing` / `findEntries`) and still landing as a
+    // rule-tagged block. A rule routing on `foo` cannot load any more,
+    // so nothing reaches an evaluation that reads entries. The runtime
+    // MDE stays pinned where it is still reachable: the
+    // `requires`/`unless` fn throw above and `argv-leaves.test.ts`'s
+    // exemption-clause pin.
+    const { loadHarness } = await import("./testing/index.ts");
+    assert.throws(
+      () =>
+        loadHarness({
+          config: {
+            rules: [
+              {
+                name: "no-foo",
+                tool: "bash",
+                command: "foo",
+                reason: "no foo",
+                when: {
+                  flag: {
+                    anyOf: [{ aliases: ["--bar"], takesValue: false }],
+                  },
+                },
+              },
+            ],
+          },
+        }),
+      /rule "no-foo"@user routes on command basename "foo"/,
+    );
   });
 });

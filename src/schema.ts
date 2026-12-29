@@ -1193,6 +1193,9 @@ export interface WhenClause<Writes extends string = string> {
  * can never reach another owner's slice by omission. `"both"` is the
  * explicit decision to ship it, and a slice release carries only
  * `"both"` and `"slice"` rules.
+ *
+ * In a PROJECT's own config (`<cwd>/.pi/steering`) absent means `"both"`:
+ * those rules are about the project, and they run wherever it is.
  */
 export type RuleWhere = "laptop" | "slice" | "both";
 
@@ -1227,14 +1230,15 @@ export interface BaseRule<
    * The machines this rule applies to: `"laptop"`, `"slice"` or
    * `"both"`. See {@link RuleWhere}.
    *
-   * ABSENT MEANS `"laptop"` — fail-safe by omission. The engine filters
+   * ABSENT MEANS `"laptop"` — fail-safe by omission — except in a
+   * project's own config, where it means `"both"`. The engine filters
    * rules per layer for the target it was built for
    * (`LoadConfigsOptions.target`, default `"laptop"`), BEFORE the merge,
    * so a rule dropped for a target can neither shadow a kept rule of the
    * same name nor raise a collision diagnostic. One source of rules (the
    * signed config) then feeds both machines: the laptop keeps every rule
    * that is absent, `"laptop"` or `"both"`; a slice gets the `"both"`
-   * and `"slice"` ones and nothing else.
+   * and `"slice"` ones, and a project's unmarked ones.
    */
   where?: RuleWhere;
 

@@ -176,15 +176,16 @@ export type ProjectLayerMode = "trust" | "off" | "add-only";
  * `"laptop"` (the default everywhere) is the author's own machine and
  * carries every rule that is absent, `"laptop"` or `"both"`. `"slice"`
  * is a tenant's slice and carries only the rules marked `"slice"` or
- * `"both"`. The target is a LOAD-time filter, not an evaluation-time
- * check: a rule that does not belong here never enters the merged config,
+ * `"both"`, and a project's own rules without a mark. The target is a
+ * LOAD-time filter, not an evaluation-time check: a rule that does not belong here never enters the merged config,
  * so it cannot fire, cannot shadow and cannot be counted.
  */
 export type RuleTarget = "laptop" | "slice";
 
 /**
  * Whether `rule` exists on `target`. A rule with no `where` is a LAPTOP
- * rule (see {@link RuleWhere}): fail-safe by omission.
+ * rule (see {@link RuleWhere}): fail-safe by omission. Pass `unmarked` for
+ * a layer where it counts as something else, as a project's does.
  *
  * Exported because the release's own check asks the SAME question of the
  * shipped tree that the engine asks at load — one predicate, never a
@@ -193,8 +194,9 @@ export type RuleTarget = "laptop" | "slice";
 export function ruleAppliesTo(
   rule: { readonly where?: RuleWhere },
   target: RuleTarget,
+  unmarked: RuleWhere = "laptop",
 ): boolean {
-  const where = rule.where ?? "laptop";
+  const where = rule.where ?? unmarked;
   return where === "both" || where === target;
 }
 
@@ -216,17 +218,23 @@ export function ruleAppliesTo(
  * Returns `config` itself when nothing is dropped, so a load that drops
  * nothing is byte-identical to the pre-`where` behaviour.
  *
+ * `unmarked` is what a rule without a `where` counts as. The global
+ * layer travels from one machine to another, so there it is
+ * `"laptop"`; a project's rules run where the project is, so
+ * {@link loadConfigs} passes `"both"` for them.
+ *
  * Exported for the release's bundle check (pc-tenant) and the tests.
  */
 export function filterConfigToTarget(
   config: SteeringConfig,
   target: RuleTarget,
+  unmarked: RuleWhere = "laptop",
 ): SteeringConfig {
   const configRules = config.rules;
   const keptConfigRules =
     configRules === undefined
       ? undefined
-      : configRules.filter((rule) => ruleAppliesTo(rule, target));
+      : configRules.filter((rule) => ruleAppliesTo(rule, target, unmarked));
   const configRulesDropped =
     configRules !== undefined &&
     keptConfigRules !== undefined &&
@@ -240,7 +248,9 @@ export function filterConfigToTarget(
       : configPlugins.map((plugin) => {
           const rules = plugin.rules;
           if (rules === undefined) return plugin;
-          const kept = rules.filter((rule) => ruleAppliesTo(rule, target));
+          const kept = rules.filter((rule) =>
+            ruleAppliesTo(rule, target, unmarked),
+          );
           if (kept.length === rules.length) return plugin;
           pluginsDropped = true;
           return { ...plugin, rules: kept };
@@ -745,14 +755,14 @@ export async function loadConfigs(
   } else {
     if (given !== undefined) {
       for (const config of given) {
-        layers.push(filterConfigToTarget(config, target));
+        layers.push(filterConfigToTarget(config, target, "both"));
       }
     } else if (!sameConfigFile(cwd, globalDir)) {
-      await loadLayer(cwd, ".pi/steering", layers, diagnostics, target);
+      await loadLayer(cwd, ".pi/steering", layers, diagnostics, target, "both");
     }
     projectLayers = layers.length;
   }
-  await loadLayer(globalDir, "steering", layers, diagnostics, target);
+  await loadLayer(globalDir, "steering", layers, diagnostics, target, "laptop");
   // Add-only: the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
@@ -800,6 +810,7 @@ async function loadLayer(
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
   target: RuleTarget,
+  unmarked: RuleWhere,
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
   if (file === null) {
@@ -826,7 +837,9 @@ async function loadLayer(
     // Per-layer target filter, BEFORE the merge: what this machine does
     // not carry never exists for the merger, so it cannot shadow a kept
     // rule or raise a name collision (see filterConfigToTarget).
-    layers.push(filterConfigToTarget(await importConfigFile(file), target));
+    layers.push(
+      filterConfigToTarget(await importConfigFile(file), target, unmarked),
+    );
   } catch (err) {
     // Use err.message to drop the `Error: ` class prefix; native
     // runtime errors (jiti syntax errors) may embed their path inside

@@ -31,7 +31,8 @@ const LOG_MARKER = "[pi-steering] ";
  * `"laptop"` is the default — the fail-safe side, since a rule with no
  * `where` is a laptop rule. A slice runs this same extension from the
  * signed release, where the wrapper exports `PC_STEERING_TARGET=slice`;
- * then only the `where: "slice"` and `"both"` rules load. An unset (or
+ * then only the `where: "slice"` and `"both"` rules load, and a trusted
+ * project's rules without a `where`. An unset (or
  * tenant-set) variable changes nothing on a slice: the release carries no
  * laptop rule at all, so there is nothing left to keep. Read at session
  * start, not at module load, so one build serves both machines.

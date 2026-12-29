@@ -88,7 +88,7 @@ export interface SteeringEngineOptions {
   /**
    * Which machine the rules are for: `"laptop"` (default) or `"slice"`.
    * A slice carries only the rules marked `where: "slice"` or
-   * `"both"`; see `RuleTarget`. The filter runs per layer before the
+   * `"both"`, and a trusted project's unmarked ones; see `RuleTarget`. The filter runs per layer before the
    * merge, so a dropped rule cannot shadow a kept one.
    */
   target?: LoadConfigsOptions["target"];

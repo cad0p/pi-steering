@@ -381,7 +381,13 @@ describe("where: loadConfigs filters each layer before the merge", () => {
       config.plugins?.map((p) => p.rules?.map((rule) => rule.name)),
       [["guard"]],
     );
-    assert.equal(diagnostics.length, 1);
+    assert.deepEqual(
+      diagnostics.map((d) => [d.kind, d.escalates]),
+      [
+        ["rule-where-unknown", false],
+        ["plugin-name-collision", false],
+      ],
+    );
     assert.match(
       diagnostics[0]?.message ?? "",
       /your own version of it is used/,

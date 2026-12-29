@@ -2,10 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
-## [calver-released]
+## [0.3.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
-<!-- Add your curated release notes here. -->
+**What you must change if you come from 0.2.0.** Change your rules before you upgrade: while the rules don't load, every `bash`, `write` and `edit` call is refused, and the refusal says why.
+
+1. **Turn the built-in guards on yourself.** Nothing is active by default any more. 0.2.0 refused force pushes, hard resets, `rm -rf /` and dev servers without any setup. To keep the first three:
+
+   ```ts
+   import { defineConfig } from "@cad0p/pi-steering";
+   import gitPlugin from "@cad0p/pi-steering/plugins/git";
+   import rmPlugin from "@cad0p/pi-steering/plugins/rm";
+
+   export default defineConfig({ plugins: [gitPlugin, rmPlugin] });
+   ```
+
+   The git plugin also refuses commits on `main`. If you don't want that, add `disabledRules: ["no-main-commit", "no-main-commit-github"]`. The guard against dev servers is gone; write your own rule if you need it.
+
+2. **Rewrite every bash rule.** `field` and `pattern` are gone for bash. A rule names the command and says when it applies:
+
+   ```ts
+   // 0.2.0
+   { name: "publish-in-ci", tool: "bash", field: "command", pattern: "^npm\\s+publish", reason: "Publishing runs in CI." }
+   // 0.3.0
+   { name: "publish-in-ci", tool: "bash", command: "npm", when: { subcommand: "publish" }, reason: "Publishing runs in CI." }
+   ```
+
+   The command must be known: git comes with the git plugin, others you add with `plugins: [{ name: "my-commands", cliDescriptors: { npm: {} } }]`. Rules for `write` and `edit` stay as they are.
+
+3. **Rename `when.happened` to `when.missing`.** Its fields are the same.
+
+4. **Remove imports that are gone:** `DEFAULT_RULES`, `DEFAULT_PLUGINS`, `GIT_COMMIT_PATTERN`. Single rules now come from `@cad0p/pi-steering/plugins/git` and `/plugins/rm`. `disableDefaults` does nothing and can go.
+
+5. **Use Node 22.19 or newer, and pi 0.79.1 or newer.** On an older pi a project's own rules load without the question whether you trust the folder.
+
+**What behaves differently, with nothing to change:**
+
+- **Rules that don't load now stop the agent.** In 0.2.0 pi went on without any rules.
+- **A project's own rules only count in a folder pi trusts.** Your global rules always count.
+- **`no-force-push` also refuses `--force-with-lease`**, `--mirror` and `git push origin +main`.
+- **`no-main-commit` can't be skipped with a comment any more.** The first commit of a new repository without a remote is allowed.
+- **A rule that throws, or takes longer than a second, refuses the call.** Before, some rules that threw were skipped.
+
+**New:**
+
+- **It's also a Pi Roam plugin:** `pi-roam plugin install npm:@cad0p/pi-steering`. The same rules stand in front of every tool call there.
+- **A project's rules can import this package without installing it** in the project.
+- **`pi-steering update`** brings in the newest version of your global rules from your git repository, tests them first, and `--undo` puts the old ones back.
+- **Exceptions with a name** (`exemptions`): let one case through without switching the rule off.
+
+If you write plugins or tests for them: `buildConfig` takes no second argument, the second argument of `loadSteeringConfig` is now its options, words a predicate reads have their variables filled in (`rawText` has the original), and `loadHarness` throws on a config that doesn't load. `pi-steering import-json` no longer converts bash rules.
 <!-- USER-EDITABLE SECTION END -->
 
 ### 🚀 Features

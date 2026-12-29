@@ -77,6 +77,41 @@ What `/reload` still does **not** pick up:
 
 **Recommendation for plugin authors:** ship `.ts` source as the package entry — the case is now stronger than ever: `.ts` under `node_modules` is fully supported (the loader transpiles it itself, on any supported Node — no native type-stripping requirement), and shipping source means plugin edits hot-reload during development, while a compiled ESM `dist` entry never does. The migration is small: switch `package.json#main` to `./src/index.ts`, drop the `tsc` build step (or keep it as `tsc --noEmit` for typecheck), set `allowImportingTsExtensions: true` and `noEmit: true` in `tsconfig.json`, optionally add `erasableSyntaxOnly: true` to reject non-erasable TS features (`enum`, namespaces, parameter properties) at compile time — jiti can transpile those, but keeping the shipped source erasable keeps it consumable by editors and type-stripping tooling.
 
+## Upgrading from 0.2.0
+
+0.3.0 is the first official release since 0.2.0, and it changes what a rule file looks like. **Change your rules before you upgrade:** while they don't load, every `bash`, `write` and `edit` call is refused, and the refusal says why.
+
+1. **Turn the guards on yourself.** Nothing is active by default any more. To keep the three guards 0.2.0 shipped (force pushes, hard resets, `rm -rf /`), declare the plugins:
+
+   ```ts
+   import { defineConfig } from "@cad0p/pi-steering";
+   import gitPlugin from "@cad0p/pi-steering/plugins/git";
+   import rmPlugin from "@cad0p/pi-steering/plugins/rm";
+
+   export default defineConfig({ plugins: [gitPlugin, rmPlugin] });
+   ```
+
+   The git plugin also refuses commits on `main` — turn those two off with `disabledRules: ["no-main-commit", "no-main-commit-github"]`. The guard against dev servers is gone; write your own rule if you need it.
+
+2. **Rewrite every bash rule.** `field` and `pattern` are gone for `bash`: a rule names the command and says when it applies.
+
+   ```ts
+   // 0.2.0
+   { name: "publish-in-ci", tool: "bash", field: "command", pattern: "^npm\\s+publish", reason: "Publishing runs in CI." }
+   // 0.3.0
+   { name: "publish-in-ci", tool: "bash", command: "npm", when: { subcommand: "publish" }, reason: "Publishing runs in CI." }
+   ```
+
+   `git` comes with the git plugin; other commands you add with `plugins: [{ name: "my-commands", cliDescriptors: { npm: {} } }]`. Rules for `write` and `edit` are unchanged.
+
+3. **Rename `when.happened` to `when.missing`.** Its fields are the same.
+
+4. **Remove imports that are gone:** `DEFAULT_RULES`, `DEFAULT_PLUGINS`, `GIT_COMMIT_PATTERN`. Single rules come from `@cad0p/pi-steering/plugins/git` and `/plugins/rm`. `disableDefaults` does nothing and can go.
+
+5. **Use Node 22.19 or newer, and pi 0.79.1 or newer.** On an older pi a project's own rules load without the question whether you trust the folder.
+
+What behaves differently with nothing to change, and what is new, is at the top of [CHANGELOG.md](./CHANGELOG.md).
+
 ## Config layers
 
 pi-steering resolves exactly two layers, mirroring pi's own settings model:
@@ -172,7 +207,7 @@ import gitPlugin from "@cad0p/pi-steering/plugins/git";
 defineConfig({ plugins: [gitPlugin], disabledRules: ["no-force-push"] });
 ```
 
-**Migrating from ≤ 0.2.0:** add the three declarations above (or just the plugins you want). The old opt-out-of-everything config flag is gone — see the changelog for the full breaking sweep. Rule bindings import from their plugin subpaths now (e.g. `import { noForcePush } from "@cad0p/pi-steering/plugins/git"`).
+**Migrating from ≤ 0.2.0:** add the three declarations above (or just the plugins you want) and see [Upgrading from 0.2.0](#upgrading-from-020) for everything else that changed.
 
 **Typecheck payoff.** Declare anything that should be typo-checked:
 

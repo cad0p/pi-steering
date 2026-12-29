@@ -775,7 +775,7 @@ describe("pi-steering list: diagnostics on stderr", () => {
       "utf8",
     );
     const r = await runCli({ cwd: scratch }, "list");
-    assert.equal(r.code, 0);
+    assert.equal(r.code, 1);
     assert.match(
       r.stderr,
       /\[pi-steering\] .*\.pi\/steering\.ts: failed to import:/,

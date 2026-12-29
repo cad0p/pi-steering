@@ -2603,9 +2603,10 @@ export interface SteeringConfig {
    *
    * Error-class diagnostics ALWAYS throw regardless of this flag
    * (e.g. tracker name collision, reserved name violation) — the
-   * engine cannot operate safely with those issues present. A GLOBAL
-   * config file that can't be imported is one of them: a project's
-   * `false` must not let a session run without the global rules.
+   * engine cannot operate safely with those issues present. A
+   * config file that can't be imported is one of them, the global one
+   * and a trusted project's: a `false` in either must not let a
+   * session run without the other's rules.
    *
    * Layer merge: inner (project) layer wins when specified, identical
    * to the other inner-wins boolean fields (`defaultNoOverride`).

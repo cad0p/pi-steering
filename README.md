@@ -93,16 +93,13 @@ What `/reload` still does **not** pick up:
 
    The git plugin also refuses commits on `main` — turn those two off with `disabledRules: ["no-main-commit", "no-main-commit-github"]`. The guard against dev servers is gone; write your own rule if you need it.
 
-2. **Rewrite every bash rule.** `field` and `pattern` are gone for `bash`: a rule names the command and says when it applies.
+2. **Rewrite every bash rule.** A 0.2.0 bash rule named a `field` and matched a regular expression; that form is refused now. A 0.3.0 rule names the command and says when it applies:
 
    ```ts
-   // 0.2.0
-   { name: "publish-in-ci", tool: "bash", field: "command", pattern: "^npm\\s+publish", reason: "Publishing runs in CI." }
-   // 0.3.0
    { name: "publish-in-ci", tool: "bash", command: "npm", when: { subcommand: "publish" }, reason: "Publishing runs in CI." }
    ```
 
-   `git` comes with the git plugin; other commands you add with `plugins: [{ name: "my-commands", cliDescriptors: { npm: {} } }]`. Rules for `write` and `edit` are unchanged.
+   `git` comes with the git plugin; other commands you add with `plugins: [{ name: "my-commands", cliDescriptors: { npm: {} } }]`. Rules for `write` and `edit` are unchanged, and the before/after pair is in the release notes at the top of CHANGELOG.md.
 
 3. **Rename `when.happened` to `when.missing`.** Its fields are the same.
 

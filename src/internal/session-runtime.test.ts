@@ -165,9 +165,9 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     );
   });
 
-  it("a global file that can't be imported throws, whatever the project's failOnWarnings says", async () => {
-    // The project's file must not be able to turn the person's own
-    // broken rules into "go on without them".
+  it("a file that can't be imported throws in either layer, whatever failOnWarnings says in the other", async () => {
+    // Neither file may turn the other one's broken rules into "go on
+    // without them".
     const proj = join(tmpHome, "proj");
     writeSteeringSingleFileConfig(
       proj,
@@ -183,15 +183,20 @@ describe("buildSessionRuntime: strict-mode contract", () => {
       () => buildSessionRuntime(proj, noopHost, { agentDir }),
       /^Error: 1 config issue:\n {2}- \[error\] .*agent\/steering\.ts: failed to import/,
     );
-    // The project's own broken file stays a warning, and the global
-    // layer decides whether that ends the load.
     writeSteeringSingleFileConfig(proj, 'import "./not-there.ts";');
     writeFileSync(
       join(agentDir, "steering.ts"),
       "export default { failOnWarnings: false };",
     );
-    await buildSessionRuntime(proj, noopHost, { agentDir });
-    assert.ok(warnings.some((w) => w.includes("failed to import")));
+    await assert.rejects(
+      () => buildSessionRuntime(proj, noopHost, { agentDir }),
+      /^Error: 1 config issue:\n {2}- \[error\] .*proj\/\.pi\/steering\.ts: failed to import/,
+    );
+    // A project nobody trusts is not read, so it can't end anything.
+    await buildSessionRuntime(proj, noopHost, {
+      agentDir,
+      projectLayerTrusted: false,
+    });
   });
 
   it("throws on an error-class diagnostic regardless of failOnWarnings", async () => {

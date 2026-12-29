@@ -748,27 +748,11 @@ export async function loadConfigs(
         layers.push(filterConfigToTarget(config, target));
       }
     } else if (!sameConfigFile(cwd, globalDir)) {
-      await loadLayer(
-        cwd,
-        ".pi/steering",
-        layers,
-        diagnostics,
-        target,
-        "warning",
-      );
+      await loadLayer(cwd, ".pi/steering", layers, diagnostics, target);
     }
     projectLayers = layers.length;
   }
-  await loadLayer(
-    globalDir,
-    "steering",
-    layers,
-    diagnostics,
-    target,
-    // Never a warning: `failOnWarnings: false` in the project's file
-    // would then let a session run without the person's own rules.
-    "error",
-  );
+  await loadLayer(globalDir, "steering", layers, diagnostics, target);
   // Add-only: the project layer keeps only what the
   // root layer does not already name. Applied AFTER both imports and
   // BEFORE the merge, so a clash never reaches buildConfig — the base
@@ -806,7 +790,9 @@ function sameConfigFile(cwd: string, globalDir: string): boolean {
  * the project layer (`cwd` + `.pi/steering`) and the global layer
  * (`agentDir` + `steering`).
  *
- * `importFailure` is the severity of a file that can't be imported.
+ * A file that can't be imported is an error in both layers, never a
+ * warning: `failOnWarnings: false` in one layer's file would then let
+ * a session run without the other's rules, with one line on stderr.
  */
 async function loadLayer(
   dir: string,
@@ -814,7 +800,6 @@ async function loadLayer(
   layers: SteeringConfig[],
   diagnostics: SteeringDiagnostic[],
   target: RuleTarget,
-  importFailure: "error" | "warning",
 ): Promise<void> {
   const { file, diagnostic } = findConfigFile(dir, slot);
   if (file === null) {
@@ -848,7 +833,7 @@ async function loadLayer(
     // the message and we accept that duplication.
     const body = err instanceof Error ? err.message : String(err);
     diagnostics.push({
-      type: importFailure,
+      type: "error",
       kind: "layer-import-failed",
       path: file,
       message: `failed to import: ${body}`,

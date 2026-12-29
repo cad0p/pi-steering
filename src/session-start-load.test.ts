@@ -505,7 +505,7 @@ describe("session_start: throws on diagnostics", () => {
     const mock = makeMockPi();
     await register(mock.api as ExtensionAPI);
     await expectSessionStartThrow(mock, tmpHome, [
-      /\[warning\]/,
+      /\[error]/,
       /failed to import/i,
       /Expected|SyntaxError|Unexpected|ParseError/i,
     ]);

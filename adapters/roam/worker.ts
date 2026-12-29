@@ -21,6 +21,7 @@ import { createInterface } from "node:readline";
 import type { Writable } from "node:stream";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	defineExtension,
@@ -29,6 +30,8 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import {
 	HarnessPlugins,
+	HeldThings,
+	type Holding,
 	SessionHarness,
 	SessionSettings,
 } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -37,11 +40,11 @@ import { steeringPlugin } from "./plugin.ts";
 /** The gate process's file, next to plugin.json. */
 const GATE = pluginFile("gate.mjs");
 
-/** The machine Pi Roam runs on, by its id there. The rule files are read on it. */
-const THIS_MACHINE = "node:local";
-
 /** When a call is looked at again while Pi Roam, just started, can't say yet where its chat works. */
 const LATER_MS = 500;
+
+/** How long a call waits for that, before it is refused. */
+const START_MS = 30_000;
 
 /** How long a call waits for its verdict: starting the engine, loading rules, running predicates. */
 const ANSWER_MS = 120_000;
@@ -79,6 +82,17 @@ function hasRules(folder: string | undefined): boolean {
 	if (folder !== undefined) places.push(join(folder, ".pi", "steering"));
 	return places.some(
 		(place) => existsSync(join(place, "index.ts")) || existsSync(place + ".ts"),
+	);
+}
+
+/**
+ * Whether this machine is the one Pi Roam runs on, where the rule files are read.
+ * A location names its machine by the id Pi Roam made for it, so its kind says it.
+ * One the agents don't hold is none they can run anything on.
+ */
+function isThisDevice(held: Holding, machine: string): boolean {
+	return [...held.things.values()].some((things) =>
+		things.some(({ thing, kind }) => thing === machine && kind === ThisDevice.name),
 	);
 }
 
@@ -163,6 +177,9 @@ export default defineFacet((host) => {
 	contribute(host, steeringPlugin.id("gate"), (self) => {
 		const harness = self.registry(SessionHarness);
 		const settings = self.registry(SessionSettings);
+		const holding = self.registry(HeldThings);
+		// Since when each call waits for Pi Roam to say where its chat works.
+		const since = new Map<string, number>();
 		const gate = new Gate();
 		self.open(
 			async () => gate,
@@ -176,14 +193,29 @@ export default defineFacet((host) => {
 						beforeTool: async (call, api, context) => {
 							if (READS.has(call.name)) return undefined;
 							const open = harness.value;
-							// Not "no folder": the call waits, or a folder's rules would be skipped after a restart.
-							if (open === undefined || settings.value?.known !== true)
-								return { sleep: { until: api.now() + LATER_MS } };
+							const held = holding.value;
 							const conversation = conversationKey(api.conversationId);
+							const waiting = conversation + " " + call.id;
+							// Not "no folder": the call waits, or a folder's rules would be skipped after a restart.
+							if (open === undefined || !held || settings.value?.known !== true) {
+								const now = api.now();
+								const start = since.get(waiting) ?? now;
+								if (now - start < START_MS) {
+									since.set(waiting, start);
+									return { sleep: { until: now + LATER_MS } };
+								}
+								since.delete(waiting);
+								return {
+									block: refusal(
+										"Pi Roam didn't say within " + START_MS / 1000 + " seconds which folder this chat works in",
+									),
+								};
+							}
+							since.delete(waiting);
 							const place = await open.location(conversation, context);
 							// Only the person's own rules count in a chat that works in no folder, or on another
 							// machine: the same path here is another folder.
-							const folder = place?.machine === THIS_MACHINE ? place.folder : undefined;
+							const folder = place && isThisDevice(held, place.machine) ? place.folder : undefined;
 							if (!hasRules(folder)) return undefined;
 							const block = await gate.ask(call, { conversationId: conversation, cwd: folder });
 							return block === undefined ? undefined : { block };

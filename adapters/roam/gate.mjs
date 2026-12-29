@@ -8,7 +8,7 @@
 //   node gate.mjs <the pi CLI's folder>
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const agentDir = process.argv[2];
@@ -24,6 +24,12 @@ function real(path) {
 	} catch {
 		return path;
 	}
+}
+
+/** Whether both paths name one place, by the pi CLI's rule (its utils/paths.ts): Windows ignores case. */
+function samePath(one, other) {
+	const [a, b] = [resolve(one), resolve(other)];
+	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 /** The folder and every folder above it. */
@@ -81,9 +87,10 @@ function isTrusted({ cwd }) {
 	// A chat that works in no folder has no folder's rules.
 	if (cwd === undefined) return false;
 	const folders = upFrom(real(cwd));
-	const saved = savedTrust();
+	const saved = Object.entries(savedTrust()).filter(([, trusted]) => trusted !== null);
 	for (const folder of folders) {
-		if (typeof saved[folder] === "boolean") return saved[folder];
+		const found = saved.find(([path]) => samePath(path, folder));
+		if (found !== undefined) return found[1];
 	}
 	// By its path, not where a link leads: a folder's link to these skills is still the folder's own.
 	const own = join(real(homedir()), ".agents", "skills");
@@ -91,7 +98,7 @@ function isTrusted({ cwd }) {
 		ASKED_FOR.some((name) => existsSync(join(folders[0], ".pi", name))) ||
 		folders.some((folder) => {
 			const skills = join(folder, ".agents", "skills");
-			return skills !== own && existsSync(skills);
+			return !samePath(skills, own) && existsSync(skills);
 		});
 	return !asks || kept("settings.json").defaultProjectTrust === "always";
 }

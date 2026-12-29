@@ -173,13 +173,12 @@ class Gate {
 		});
 	}
 
-	/** Waits for the gate's READY line, or says it is not up. */
+	/** Waits for the gate's READY line, or says it is not up. A dead gate starts again here. */
 	private waitReady(): Promise<boolean> {
 		if (this.ready) return Promise.resolve(true);
-		if (!this.loading && this.error !== null) return Promise.resolve(false);
 		if (this.child === null && !this.loading) this.start();
 		if (this.ready) return Promise.resolve(true);
-		if (!this.loading && this.error !== null) return Promise.resolve(false);
+		if (!this.loading) return Promise.resolve(false);
 		return new Promise((resolve) => {
 			let done = false;
 			const finish = (value: boolean): void => {

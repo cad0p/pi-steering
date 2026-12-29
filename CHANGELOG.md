@@ -115,6 +115,7 @@ If you write plugins or tests for them: `buildConfig` takes no second argument, 
 
 - The package carries and loads the Pi Roam pc.steering plugin (closes #198) ([#199](https://github.com/cad0p/pi-steering/pull/199))
 - Official 0.x releases, a local clone and bb (closes #202) ([#203](https://github.com/cad0p/pi-steering/pull/203))
+- What you must change when you come from 0.2.0 (closes #205)
 
 ### 🚜 Refactor
 

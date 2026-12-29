@@ -25,7 +25,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 import { EVALUATOR_BUILTIN_TRACKERS } from "./evaluator.ts";
 import { sessionAgentDir } from "./internal/session-agent-dir.ts";
@@ -499,6 +499,38 @@ export function resolveJitiCacheDir(moduleUrl: string): string | true {
 }
 const JITI_CACHE_DIR = resolveJitiCacheDir(import.meta.url);
 
+const PACKAGE = "@cad0p/pi-steering";
+
+/**
+ * This package's own files by the names a config imports them under, read
+ * from its package.json's `exports`: `dist` when it is built, else
+ * `src`. Empty when the engine runs outside its package (bundled into
+ * another file).
+ */
+function ownModules(moduleUrl: string): Record<string, string> {
+  if (!moduleUrl.startsWith("file://")) return {};
+  const pkgRoot = dirname(dirname(fileURLToPath(moduleUrl)));
+  const manifest = join(pkgRoot, "package.json");
+  if (!existsSync(manifest)) return {};
+  const { name, exports } = JSON.parse(readFileSync(manifest, "utf8")) as {
+    name?: string;
+    exports: Record<string, { import: string }>;
+  };
+  if (name !== PACKAGE) return {};
+  return Object.fromEntries(
+    Object.entries(exports).map(([subpath, target]) => {
+      const built = join(pkgRoot, target.import);
+      const source = target.import
+        .replace("./dist/", "./src/")
+        .replace(/\.js$/, ".ts");
+      return [
+        PACKAGE + subpath.slice(1),
+        existsSync(built) ? built : join(pkgRoot, source),
+      ];
+    }),
+  );
+}
+
 /**
  * Load a single config file (via jiti `evalModule`) and return its
  * default export. The module MUST `export default` a
@@ -542,20 +574,34 @@ const JITI_CACHE_DIR = resolveJitiCacheDir(import.meta.url);
  * `undefined`; and `in` falls through to the raw exports object,
  * which OWNS a `default` key even for `export default undefined`.
  * The only reliable signal is the own-property descriptor probe
- * below (`Object.getOwnPropertyDescriptor`): it bypasses the proxy's
- * traps, sees the raw exports object, and yields `value: undefined`
+ * in {@link configFromModule} (`Object.getOwnPropertyDescriptor`): it
+ * bypasses the proxy's traps, sees the raw exports object, and yields `value: undefined`
  * exactly when the source default is `undefined` (`export default
  * null` throws inside evalModule before this guard runs).
+ *
+ * A config imports `defineConfig` from this package, and mostly has no
+ * copy of it: `pi install` and `pi-roam plugin install` put the package
+ * in a folder of their own, not above the project. So when nothing is
+ * found from the config's place, this package's own files answer
+ * ({@link ownModules}). A copy installed there keeps being used.
  */
 async function importConfigFile(path: string): Promise<SteeringConfig> {
   // Fresh instance per load: per-instance parentCache is empty, and
   // moduleCache: false keeps jiti from registering anything in
   // require.cache — every load re-reads + re-evaluates from disk,
   // including everything the config transitively imports.
-  const jiti = createJiti(import.meta.url, {
-    moduleCache: false,
-    fsCache: JITI_CACHE_DIR,
+  const options = { moduleCache: false, fsCache: JITI_CACHE_DIR };
+  let jiti = createJiti(import.meta.url, options);
+  const installed = jiti.esmResolve(PACKAGE, {
+    parentURL: pathToFileURL(resolve(path)),
+    try: true,
   });
+  if (installed === undefined) {
+    jiti = createJiti(import.meta.url, {
+      ...options,
+      alias: ownModules(import.meta.url),
+    });
+  }
   const source = readFileSync(path, "utf8");
   // async: true → async wrapper: top-level await + dynamic import()
   // inside configs work; evalModule returns a Promise<module namespace>.

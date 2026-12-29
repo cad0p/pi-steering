@@ -65,6 +65,10 @@ All notable changes to this project will be documented in this file.
 - *(core)* A global config that can't be imported refuses, whatever the project's file says (closes #192)
 - *(core)* A project's link to the global config file no longer replaces the global rules (closes #194)
 
+### 💼 Other
+
+- The package carries and loads the Pi Roam pc.steering plugin (closes #198) ([#199](https://github.com/cad0p/pi-steering/pull/199))
+
 ### 🚜 Refactor
 
 - Git plugin → per-item layout (work-item-plugin structure, zero behavior change) (closes #62)

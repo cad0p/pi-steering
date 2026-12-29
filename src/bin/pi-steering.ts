@@ -308,13 +308,15 @@ async function runList(args: string[]): Promise<number> {
   // stderr like every other severity.
   let layers: readonly SteeringConfig[];
   let loaderDiagnostics: readonly SteeringDiagnostic[] = [];
+  let projectLayers = 0;
   let projectLayerTrusted = true;
   try {
     projectLayerTrusted = resolveCliProjectTrust(process.cwd());
-    ({ layers, diagnostics: loaderDiagnostics } = await loadConfigs(
-      process.cwd(),
-      { projectLayerTrusted },
-    ));
+    ({
+      layers,
+      diagnostics: loaderDiagnostics,
+      projectLayers,
+    } = await loadConfigs(process.cwd(), { projectLayerTrusted }));
   } catch (err) {
     process.stderr.write(
       `pi-steering: failed to load config: ${
@@ -357,7 +359,7 @@ async function runList(args: string[]): Promise<number> {
   }
 
   const { config, diagnostics: mergeAndResolveDiagnostics } =
-    runCliMergeWithInfoCapture(layers);
+    runCliMergeWithInfoCapture(layers, projectLayers);
   for (const d of mergeAndResolveDiagnostics) {
     recordDiagnostic(d);
   }
@@ -537,7 +539,10 @@ export function resolveCliProjectTrust(cwd: string): boolean {
  * `finalizePluginState` so `pi-steering list` reports the same
  * observer-drop set production sees.
  */
-function runCliMergeWithInfoCapture(layers: readonly SteeringConfig[]): {
+function runCliMergeWithInfoCapture(
+  layers: readonly SteeringConfig[],
+  projectLayers: number,
+): {
   config: SteeringConfig;
   diagnostics: SteeringDiagnostic[];
 } {
@@ -549,6 +554,7 @@ function runCliMergeWithInfoCapture(layers: readonly SteeringConfig[]): {
     const { merged, resolved, diagnostics } = runMergerPipeline(
       layers,
       EVALUATOR_BUILTIN_TRACKERS,
+      projectLayers,
     );
     // Skipped on merge short-circuit; without resolved we can't
     // enumerate plugin-side observers.

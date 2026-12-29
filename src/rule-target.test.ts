@@ -345,6 +345,113 @@ describe("where: loadConfigs filters each layer before the merge", () => {
     assert.equal(said?.escalates, false);
   });
 
+  it("an exemption for a rule with a mistyped where goes with it, and stops nothing", async () => {
+    const typo = `{ name: "guard", tool: "bash", command: ["x"], reason: "r", where: "Laptop" }`;
+    const fine = `{ name: "guard", tool: "bash", command: ["x"], reason: "mine", where: "both" }`;
+    const exempt = `exemptions: [{ rule: "guard", when: { cwd: "/" } }]`;
+    for (const project of [
+      `{ rules: [${typo}], ${exempt} }`,
+      `{ plugins: [{ name: "p", rules: [${typo}], ${exempt} }] }`,
+    ]) {
+      // Also when the person has a rule of that name: it isn't opened.
+      for (const own of ["{}", `{ rules: [${fine}] }`]) {
+        writeLayer(cwd, ".pi/steering", `export default ${project};`);
+        writeLayer(agentDir, "steering", `export default ${own};`);
+        const { config, diagnostics } = await loadSteeringConfig(cwd, {
+          agentDir,
+        });
+        const [said, ...more] = diagnostics;
+        assert.deepEqual(more, []);
+        assert.equal(said?.kind, "rule-where-unknown");
+        assert.equal(said?.escalates, false);
+        assert.match(said?.message ?? "", /the exemption for it is off too$/);
+        assert.equal(config.exemptions?.length ?? 0, 0);
+        assert.equal(config.rules?.length ?? 0, own === "{}" ? 0 : 1);
+      }
+    }
+  });
+
+  it("a typo in a project's copy of a plugin leaves the person's copy on", async () => {
+    const plugin = (where: string) =>
+      `export default { plugins: [{ name: "p", rules: [{ name: "guard", tool: "bash", command: ["x"], reason: "r", where: "${where}" }] }] };`;
+    writeLayer(cwd, ".pi/steering", plugin("Both"));
+    writeLayer(agentDir, "steering", plugin("both"));
+    const { config, diagnostics } = await loadSteeringConfig(cwd, { agentDir });
+    assert.deepEqual(
+      config.plugins?.map((p) => p.rules?.map((rule) => rule.name)),
+      [["guard"]],
+    );
+    assert.deepEqual(
+      diagnostics.map((d) => [d.kind, d.escalates]),
+      [
+        ["rule-where-unknown", false],
+        ["plugin-name-collision", false],
+      ],
+    );
+    assert.match(
+      diagnostics[0]?.message ?? "",
+      /your own version of it is used/,
+    );
+  });
+
+  it("such a copy keeps the rest of what the project put in it", async () => {
+    const rule = (name: string, more: string) =>
+      `{ name: "${name}", tool: "bash", command: ["x"], reason: "r", ${more} }`;
+    writeLayer(
+      cwd,
+      ".pi/steering",
+      `export default {
+        plugins: [{ name: "p", rules: [${rule("guard", 'where: "Both"')}, ${rule("extra", 'where: "both"')}], predicates: { theirs: () => true } }],
+        rules: [${rule("uses", "when: { theirs: true }")}],
+        exemptions: [{ rule: "extra", when: { cwd: "/" } }],
+      };`,
+    );
+    writeLayer(
+      agentDir,
+      "steering",
+      `export default { plugins: [{ name: "p", rules: [${rule("guard", 'where: "both", when: { mine: true }')}], predicates: { mine: () => true } }] };`,
+    );
+    const { config, diagnostics } = await loadSteeringConfig(cwd, { agentDir });
+    assert.deepEqual(
+      diagnostics.filter((d) => d.escalates !== false),
+      [],
+    );
+    const plugin = config.plugins?.[0];
+    assert.deepEqual(
+      plugin?.rules?.map((one) => one.name),
+      ["extra", "guard"],
+    );
+    assert.deepEqual(Object.keys(plugin?.predicates ?? {}), ["theirs", "mine"]);
+  });
+
+  it("a project's typo leaves a config that is an instance of a class whole", async () => {
+    writeLayer(
+      cwd,
+      ".pi/steering",
+      'export default { rules: [{ name: "other", tool: "bash", command: ["x"], reason: "r", where: "Both" }] };',
+    );
+    for (const exemptions of [
+      "[]",
+      '[{ rule: "other", when: { cwd: "/" } }]',
+    ]) {
+      writeLayer(
+        agentDir,
+        "steering",
+        `export default { plugins: [new (class {
+          name = "p";
+          exemptions = ${exemptions};
+          get rules() { return [{ name: "guard", tool: "bash", command: ["x"], reason: "r", where: "both" }]; }
+        })()] };`,
+      );
+      const { config } = await loadSteeringConfig(cwd, { agentDir });
+      assert.deepEqual(
+        config.plugins?.[0]?.rules?.map((one) => one.name),
+        ["guard"],
+      );
+      assert.deepEqual([...(config.plugins?.[0]?.exemptions ?? [])], []);
+    }
+  });
+
   it("no target given behaves exactly like laptop", async () => {
     const { layers } = await loadConfigs(cwd, {
       agentDir,

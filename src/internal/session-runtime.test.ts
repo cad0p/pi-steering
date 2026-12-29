@@ -199,6 +199,42 @@ describe("buildSessionRuntime: strict-mode contract", () => {
     });
   });
 
+  it("a project's failOnWarnings counts for the project's own warnings only", async () => {
+    const proj = join(tmpHome, "proj");
+    const agentDir = join(tmpHome, "agent");
+    mkdirSync(agentDir, { recursive: true });
+    const twice = (name: string) =>
+      `plugins: [{ name: "x-${name}", cliDescriptors: { never: {} } }], rules: [1, 2].map(() => ({ name: "${name}", tool: "bash", command: "never", reason: "r" }))`;
+    const run = async (project: string, own: string) => {
+      writeSteeringSingleFileConfig(proj, `export default { ${project} };`);
+      writeFileSync(
+        join(agentDir, "steering.ts"),
+        `export default { ${own} };`,
+      );
+      await buildSessionRuntime(proj, noopHost, { agentDir });
+    };
+    // Strict in the project, not in the person's own config.
+    await run("failOnWarnings: true", `failOnWarnings: false, ${twice("a")}`);
+    assert.ok(warnings.some((w) => w.includes('duplicate rule "a"')));
+    await assert.rejects(
+      run(`failOnWarnings: true, ${twice("b")}`, "failOnWarnings: false"),
+      /duplicate rule "b"/,
+    );
+    // The other way round: the project can't hush the person's own.
+    await run(`failOnWarnings: false, ${twice("b")}`, "");
+    await assert.rejects(
+      run("failOnWarnings: false", twice("a")),
+      /duplicate rule "a"/,
+    );
+    // A clash of the two would cost the person's rule, so it stops.
+    const guard = (plugin: string) =>
+      `plugins: [{ name: "${plugin}", cliDescriptors: { never: {} }, rules: [{ name: "g", tool: "bash", command: "never", reason: "r" }] }]`;
+    await assert.rejects(
+      run(`failOnWarnings: false, ${guard("theirs")}`, guard("mine")),
+      /duplicate rule "g"/,
+    );
+  });
+
   it("throws on an error-class diagnostic regardless of failOnWarnings", async () => {
     // Two plugins claim the tracker `branch`. The loader's
     // buildConfig pushes an error-class tracker-name-collision

@@ -746,6 +746,85 @@ describe("loader: loadConfigs", () => {
     );
   });
 
+  it("a config that imports this package loads where the package isn't installed", async () => {
+    const dir = join(tmp, "no-copy");
+    writeConfig(
+      join(dir, ".pi", "steering", "rules.ts"),
+      'import { GIT_CLI_DESCRIPTOR } from "@cad0p/pi-steering/plugins/git";\n' +
+        "export const force = GIT_CLI_DESCRIPTOR.flags.force;\n",
+    );
+    writeConfig(
+      join(dir, ".pi", "steering", "index.ts"),
+      'import { defineConfig } from "@cad0p/pi-steering";\n' +
+        'import gitPlugin from "@cad0p/pi-steering/plugins/git";\n' +
+        'import rmPlugin from "@cad0p/pi-steering/plugins/rm";\n' +
+        'import { force } from "./rules.ts";\n' +
+        "export default defineConfig({\n" +
+        "  plugins: [gitPlugin, rmPlugin],\n" +
+        '  rules: [{ name: "mine", tool: "bash", command: "git",\n' +
+        "    when: { flag: { anyOf: [force] } }, reason: 'no' }],\n" +
+        "});\n",
+    );
+
+    const { layers, diagnostics } = await loadConfigs(dir);
+    assert.deepEqual(diagnostics, []);
+    assert.deepEqual(
+      layers[0]?.plugins?.map((plugin) => plugin.name),
+      ["git", "rm"],
+    );
+    assert.equal(layers[0]?.rules?.[0]?.name, "mine");
+  });
+
+  it("a package whose name only starts like this one's is not taken for it", async () => {
+    const dir = join(tmp, "neighbour");
+    const pkgDir = join(dir, "node_modules", "@cad0p", "pi-steering-more");
+    writeConfig(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ type: "module", exports: "./index.js" }),
+    );
+    writeConfig(
+      join(pkgDir, "index.js"),
+      'export const more = { name: "more" };\n',
+    );
+    writeConfig(
+      join(dir, ".pi", "steering.ts"),
+      'import { defineConfig } from "@cad0p/pi-steering";\n' +
+        'import { more } from "@cad0p/pi-steering-more";\n' +
+        "export default defineConfig({ plugins: [more] });\n",
+    );
+
+    const { layers, diagnostics } = await loadConfigs(dir);
+    assert.deepEqual(diagnostics, []);
+    assert.equal(layers[0]?.plugins?.[0]?.name, "more");
+  });
+
+  it("a config that has its own copy of this package keeps using it", async () => {
+    const dir = join(tmp, "own-copy");
+    const pkgDir = join(dir, "node_modules", "@cad0p", "pi-steering");
+    writeConfig(
+      join(pkgDir, "package.json"),
+      JSON.stringify({
+        name: "@cad0p/pi-steering",
+        type: "module",
+        exports: { ".": { import: "./index.js" } },
+      }),
+    );
+    writeConfig(
+      join(pkgDir, "index.js"),
+      "export const defineConfig = (config) =>\n" +
+        '  ({ ...config, disabledRules: ["from-the-copy"] });\n',
+    );
+    writeConfig(
+      join(dir, ".pi", "steering.ts"),
+      'import { defineConfig } from "@cad0p/pi-steering";\n' +
+        "export default defineConfig({});\n",
+    );
+
+    const { layers, diagnostics } = await loadConfigs(dir);
+    assert.deepEqual(diagnostics, []);
+    assert.deepEqual(layers[0]?.disabledRules, ["from-the-copy"]);
+  });
+
   it("rejects `export default undefined` with the must-have-default message", async () => {
     // Without the getOwnPropertyDescriptor probe, jiti's interop
     // proxy (interopDefault: true) makes `mod.default` return a

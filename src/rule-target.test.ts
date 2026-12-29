@@ -346,6 +346,43 @@ describe("where: loadConfigs filters each layer before the merge", () => {
     );
   });
 
+  it("a project's rule without a where counts on a slice, the global layer's doesn't", async () => {
+    writeLayer(
+      cwd,
+      join(".pi", "steering"),
+      configSource([
+        bashRuleSource("project-absent"),
+        bashRuleSource("project-laptop", { where: "laptop" }),
+      ]),
+    );
+    const slice = await loadSteeringConfig(cwd, { agentDir, target: "slice" });
+    assert.deepEqual(ruleNames(slice.config), [
+      "both-rule",
+      "project-absent",
+      "slice-rule",
+    ]);
+    // Nobody trusts the project: none of its rules is there.
+    const untrusted = await loadSteeringConfig(cwd, {
+      agentDir,
+      target: "slice",
+      projectLayerTrusted: false,
+    });
+    assert.deepEqual(ruleNames(untrusted.config), ["both-rule", "slice-rule"]);
+  });
+
+  it("a project plugin's rule without a where counts on a slice too", async () => {
+    writeLayer(
+      cwd,
+      join(".pi", "steering"),
+      pluginConfigSource([bashRuleSource("plugin-absent")]),
+    );
+    const { layers } = await loadConfigs(cwd, { agentDir, target: "slice" });
+    assert.deepEqual(
+      (layers[0]?.plugins?.[0]?.rules ?? []).map((r) => r.name),
+      ["plugin-absent"],
+    );
+  });
+
   it("on the laptop the same pair still shadows (the field never loosens today's path)", async () => {
     writeLayer(
       cwd,

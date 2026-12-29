@@ -2,9 +2,10 @@
 	"name": "@cad0p/pi-steering",
 	"version": "0.2.0",
 	"private": false,
-	"description": "AST-backed steering hooks for pi — deterministic tool-call guardrails with command-level effective-cwd scoping.",
+	"description": "The same steering rules the pi CLI and bb enforce, applied to every agent tool call: a call a rule refuses never runs, and the agent is told why.",
 	"keywords": [
 		"pi-package",
+		"pi-roam-plugin",
 		"extension",
 		"steering",
 		"guardrails",
@@ -77,7 +78,13 @@
 		"typecheck:examples": "pnpm -r typecheck",
 		"lint": "biome check src/ examples/ skills/ scripts/",
 		"lint:fix": "biome check --write src/ examples/ skills/ scripts/",
-		"smoke": "node scripts/smoke.mjs"
+		"smoke": "node scripts/smoke.mjs",
+		"prepack": "node scripts/build-roam.mjs"
+	},
+	"chord": {
+		"plugins": [
+			"dist/roam"
+		]
 	},
 	"dependencies": {
 		"@cad0p/unbash-walker": "0.1.0-20261211.0",

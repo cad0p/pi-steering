@@ -11,7 +11,9 @@ They are the pi CLI's, read on the machine that runs Pi Roam:
 
 Without rules nothing is refused. A new chat reads the rules as they are then.
 
-Rules that remember what happened earlier, say that a file was only read in part, remember it for each chat and each agent on its own, also after Pi Roam restarts. In a chat that works on another machine they don't: the rules read files on the machine that runs Pi Roam, and the same path there is another file.
+Rules that remember what happened earlier, say that a file was only read in part, remember it for each chat and each agent on its own, also after Pi Roam restarts.
+
+In a chat that works on another machine they remember too, but a rule that reads a file itself reads it on the machine that runs Pi Roam. The same path there is another file or none, so such a rule can refuse or allow the wrong thing.
 
 ## When rules can't be read
 

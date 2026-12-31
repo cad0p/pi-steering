@@ -293,14 +293,11 @@ export default defineFacet((host) => {
 							try {
 								const { open, folder, elsewhere } = await placeOf(conversation, context);
 								if (!hasRules(folder)) return undefined;
-								if (elsewhere) {
-									// The rules read files here, and the same path there is another file.
-									if (!named.has(conversation))
-										console.error(
-											"[pi-steering] chat " + conversation + " works on another machine: no rule looks at what its calls gave back",
-										);
+								if (elsewhere && !named.has(conversation)) {
 									named.add(conversation);
-									return undefined;
+									console.error(
+										"[pi-steering] chat " + conversation + " works on another machine: a rule that reads a file reads it on this one",
+									);
 								}
 								const memory = await recall(api, context);
 								const { lost, added = [] } = await within(

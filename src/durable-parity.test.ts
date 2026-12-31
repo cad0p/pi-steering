@@ -43,7 +43,11 @@ import {
   NO_ENTRIES_NOTICE,
 } from "./durable.ts";
 import { ENGINE_ERROR_PREAMBLE } from "./helpers/block-reason-preamble.ts";
-import type { SteeringNotifyLevel, SteeringToolCallEvent } from "./host.ts";
+import type {
+  SteeringEntry,
+  SteeringNotifyLevel,
+  SteeringToolCallEvent,
+} from "./host.ts";
 import register from "./index.ts";
 
 // ---------------------------------------------------------------------------
@@ -623,7 +627,7 @@ describe("durable adapter: the working folder decides the rules", () => {
 });
 
 // ---------------------------------------------------------------------------
-// What v1 does not have
+// What a host without a memory does not have
 // ---------------------------------------------------------------------------
 
 describe("durable adapter: the state-free boundary is said, not implied", () => {
@@ -676,5 +680,130 @@ describe("durable adapter: the state-free boundary is said, not implied", () => 
       { conversationId: "conv-1", cwd: tmpHome },
     );
     assert.deepEqual(result, { output: "hello", isError: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What the rules remember, when the host keeps it
+// ---------------------------------------------------------------------------
+
+describe("durable adapter: each conversation has its own memory", () => {
+  let tmpHome: string;
+  useScratchHome("pi-steering-durable-memory-", (t) => {
+    tmpHome = t;
+  });
+
+  /** After a cut read of a file, it may not be written; the predicate also reads the file. */
+  const MEMORY_CONFIG = `export default {
+  plugins: [{
+    name: "cut-reads",
+    observers: [{
+      name: "cut-read",
+      watch: { toolName: "read" },
+      onResult: (event, ctx) => {
+        if (JSON.stringify(event.output).includes("[info] Showing lines"))
+          ctx.appendEntry("cut-read", { path: event.input.path });
+      },
+    }],
+    predicates: {
+      sawCut: async (_args, ctx) =>
+        ctx.findEntries("cut-read").some(({ data }) => data.path === ctx.input.path) &&
+        (await ctx.readFile(ctx.input.path)) === "there",
+    },
+  }],
+  rules: [{
+    name: "no-write-after-cut-read",
+    tool: "write",
+    field: "path",
+    pattern: "f",
+    when: { sawCut: true },
+    reason: "Only part of it was read.",
+  }],
+};
+`;
+
+  const read = { id: "1", name: "read", arguments: { path: "/f" } };
+  const write = {
+    id: "2",
+    name: "write",
+    arguments: { path: "/f", content: "x" },
+  };
+  const line = {
+    severity: "info",
+    message: "Showing lines 1-1 of 9.",
+    code: "cut",
+  };
+  const cut = { output: [{ type: "text", text: "a" }], diagnostics: [line] };
+
+  /** A chat of the folder: both share the folder's one engine, not its memory. */
+  function chat() {
+    const kept: SteeringEntry[] = [];
+    const context: DurableCallContext = {
+      cwd: tmpHome,
+      entries: {
+        list: () => kept,
+        append: (customType, data) => {
+          kept.push({ type: "custom", customType, data, timestamp: 1 });
+        },
+      },
+    };
+    return { kept, context };
+  }
+
+  it("a cut read is remembered in its own chat, across a new adapter", async () => {
+    const agentDir = writeGlobalConfig(tmpHome, MEMORY_CONFIG);
+    const readFile = async () => "there";
+    const { steering, log } = makeDurable(tmpHome, agentDir, { readFile });
+    const [one, two] = [chat(), chat()];
+
+    await Promise.all([
+      steering.afterTool(read, cut, one.context),
+      steering.afterTool(read, { output: cut.output }, two.context),
+    ]);
+    assert.equal(one.kept.length, 1);
+    assert.equal(two.kept.length, 0);
+
+    const refused = await steering.beforeTool(write, one.context);
+    assert.match(refused?.block ?? "", /Only part of it was read/);
+    assert.equal(await steering.beforeTool(write, two.context), undefined);
+    assert.equal(log.messages.includes(NO_ENTRIES_NOTICE), false);
+
+    const restarted = makeDurable(tmpHome, agentDir, { readFile }).steering;
+    assert.ok(await restarted.beforeTool(write, one.context));
+  });
+
+  it("the file is read where the call runs", async () => {
+    const agentDir = writeGlobalConfig(tmpHome, MEMORY_CONFIG);
+    const asked: string[] = [];
+    const { steering } = makeDurable(tmpHome, agentDir, {
+      readFile: async (path) => {
+        asked.push(path);
+        throw new Error("no such file there");
+      },
+    });
+    const { context } = chat();
+    await steering.afterTool(read, cut, context);
+    assert.equal(await steering.beforeTool(write, context), undefined);
+    assert.deepEqual(asked, ["/f"]);
+  });
+
+  it("a call that never ran is no result", async () => {
+    const agentDir = writeGlobalConfig(tmpHome, MEMORY_CONFIG);
+    const { steering } = makeDurable(tmpHome, agentDir);
+    const { context, kept } = chat();
+    await steering.afterTool(
+      read,
+      { ...cut, diagnostics: [line, { ...line, code: "blocked" }] },
+      context,
+    );
+    assert.equal(kept.length, 0);
+  });
+
+  it("says whose results the rules look at", async () => {
+    const memory = writeGlobalConfig(tmpHome, MEMORY_CONFIG);
+    const { steering } = makeDurable(tmpHome, memory);
+    assert.deepEqual(await steering.watched(), ["read"]);
+    const plain = writeGlobalConfig(join(tmpHome, "plain"));
+    assert.deepEqual(await makeDurable(tmpHome, plain).steering.watched(), []);
   });
 });

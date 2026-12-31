@@ -110,6 +110,8 @@ export interface SteeringEngine {
     event: SteeringToolResultEvent,
     agentLoopIndex?: number,
   ): Promise<void>;
+  /** The tools whose results an observer looks at; none when the config did not load. */
+  readonly watched: readonly string[] | "all";
 }
 
 /** Adapt a {@link SteeringHost} to the evaluator's narrow host surface. */
@@ -136,6 +138,7 @@ function evaluatorHostOf(host: SteeringHost): EvaluatorHost {
         `[pi-steering] host has no appendEntry; dropped session entry "${customType}"`,
       );
     },
+    ...(host.readFile !== undefined ? { readFile: host.readFile } : {}),
   };
 }
 
@@ -185,6 +188,7 @@ export async function createSteeringEngine(
   const failure = loadError;
   return {
     loadError: failure,
+    watched: built?.dispatcher.watched ?? [],
     evaluate: (event, agentLoopIndex = 0, options) => {
       if (built === null) {
         if (failure !== null && MUTATING_TOOLS.has(event.toolName)) {

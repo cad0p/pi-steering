@@ -66,6 +66,8 @@ export interface EvaluatorHost {
     opts?: EvaluatorExecOptions,
   ) => Promise<EvaluatorExecResult | LegacyEvaluatorExecResult>;
   appendEntry: (customType: string, data?: unknown) => void;
+  /** Reads a file where the call runs; absent when that is this machine. */
+  readFile?: PredicateContext["readFile"];
 }
 
 /**
@@ -160,11 +162,17 @@ export function createExecCache(
  * reads are cheap, already off the main thread, and a later rule in
  * the same tool_call may legitimately re-read a file an earlier rule's
  * `onFire` just rewrote.
+ *
+ * A host whose calls run on another machine reads there instead
+ * (`host.readFile`), under the same contract: a throw is `null` too.
  */
-export function createReadFile(): PredicateContext["readFile"] {
+export function createReadFile(
+  host?: Pick<EvaluatorHost, "readFile">,
+): PredicateContext["readFile"] {
+  const read = host?.readFile ?? readRegularFileAsync;
   return async (path, opts) => {
     try {
-      return await readRegularFileAsync(path, opts);
+      return await read(path, opts);
     } catch {
       return null;
     }

@@ -96,6 +96,11 @@ export interface ObserverDispatcher {
     ctx: EvaluatorContext,
     agentLoopIndex: number,
   ): Promise<void>;
+  /**
+   * The tools whose results an observer looks at, or `"all"` when one names
+   * no tool. A host that has to carry results to the engine needs no others.
+   */
+  readonly watched: readonly string[] | "all";
 }
 
 /**
@@ -146,7 +151,11 @@ export function buildObserverDispatcher(
   // per-event cwd seed comes from `ctx.cwd` at dispatch time.
   const trackers = buildWalkRegistry(resolved);
 
+  const tools = merged.map((observer) => observer.watch?.toolName);
+  const named = tools.filter((tool) => tool !== undefined);
+
   return {
+    watched: named.length < tools.length ? "all" : [...new Set(named)],
     dispatch: (event, ctx, agentLoopIndex) =>
       dispatchEvent(event, ctx, agentLoopIndex, merged, host, trackers),
   };

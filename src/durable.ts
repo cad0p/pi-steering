@@ -38,16 +38,14 @@
  *      plain sentence saying why, never a tool call that runs
  *      unguarded in silence.
  *
- * What is NOT here (v1 on a slice: the state-free rules): session
- * entries. pi-durable's `HookApi` is read-only and paginated
- * (`entries(query, limit, cursor)`), while the core's
- * `SteeringEntries.list()` is synchronous, so the surfaces that read
- * the session log — `when.missing`, observers, the override audit
- * entry — are inert until the plan for them is settled and a host
- * passes `entries`. The adapter says so once, in the log, instead of
- * pretending otherwise.
+ * What the rules remember (`when.missing`, observers, the override
+ * audit entry) is the host's to keep: it hands a call the conversation's
+ * entries (`DurableCallContext.entries`) and stores what is appended to
+ * them. A host that keeps none gets the rules that need no memory, and
+ * the adapter says so once in the log.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import {
   createSteeringEngine,
@@ -83,6 +81,19 @@ export interface DurableToolResult {
   readonly output?: unknown;
   readonly isError?: boolean;
   readonly details?: unknown;
+  /**
+   * What the harness itself says about the result. pi-durable adds it to
+   * the text the model reads only after the hooks, so a cut read is told
+   * apart from a whole one here and nowhere in `output`.
+   */
+  readonly diagnostics?: readonly DurableDiagnostic[];
+}
+
+/** One line of the harness about a result (pi-durable's `Diagnostic`). */
+export interface DurableDiagnostic {
+  readonly severity?: string;
+  readonly code?: string;
+  readonly message?: string;
 }
 
 /** The verdict a `beforeTool` hook returns; the first block stops the chain. */
@@ -117,6 +128,12 @@ export interface DurableCallContext {
    * enough.
    */
   readonly disabledRules?: readonly string[];
+  /**
+   * What this conversation's rules remember, and where they add to it.
+   * Per call, so conversations that share an engine keep their memories
+   * apart; it wins over {@link DurableSteeringOptions.entries}.
+   */
+  readonly entries?: SteeringEntries;
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +391,31 @@ const nodeExec: SteeringHost["exec"] = (
 /** The entries view of a host with no session log: empty, never a lie about having one. */
 const NO_ENTRIES: SteeringEntries = { list: () => [] };
 
+/**
+ * The results pi-durable writes for a call that never ran, by their
+ * diagnostic. pi's CLI fires no `tool_result` for one, so no observer
+ * may take it for what the tool gave back.
+ */
+const NEVER_RAN: ReadonlySet<string> = new Set([
+  "blocked",
+  "tool_unavailable",
+  "invalid_arguments",
+  "invalid_park",
+]);
+
+/** A result's content as the model reads it: the output, then the harness's own lines. */
+function contentOf(result: DurableToolResult): unknown {
+  const lines = (result.diagnostics ?? []).map(
+    ({ severity, message }) => "[" + severity + "] " + message,
+  );
+  if (lines.length === 0) return result.output;
+  const said = {
+    type: "text",
+    text: ["<harness>", ...lines, "</harness>"].join("\n"),
+  };
+  return Array.isArray(result.output) ? [...result.output, said] : [said];
+}
+
 // ---------------------------------------------------------------------------
 // The adapter
 // ---------------------------------------------------------------------------
@@ -419,13 +461,16 @@ export interface DurableSteeringOptions {
    * The session-entry source, when the host has one. Absent (v1): the
    * core sees no entries, so `when.missing` over the log, observers
    * and the override audit are inert — said once in the log through
-   * {@link DurableSteeringOptions.notify}.
+   * {@link DurableSteeringOptions.notify}. A host whose memory is per
+   * conversation passes {@link DurableCallContext.entries} instead.
    */
   readonly entries?:
     | SteeringEntries
     | ((context: DurableCallContext) => SteeringEntries);
   /** How a predicate runs a child process; defaults to {@link nodeExec}. */
   readonly exec?: SteeringHost["exec"];
+  /** How a predicate reads a file, when the calls run on another machine than this process. */
+  readonly readFile?: SteeringHost["readFile"];
   /** Surface a line: the daemon's log, Roam's console, and (for error/warning) the person's notices. */
   readonly notify?: (level: SteeringNotifyLevel, message: string) => void;
   /** TEST-ONLY seam for a failing build (mirrors the CLI adapter's `deps`). */
@@ -455,6 +500,11 @@ export interface DurableSteering {
    * tenant in the first place. Also the seam a test asserts on.
    */
   loadError(context?: DurableCallContext): Promise<string | null>;
+  /**
+   * The tools whose results one folder's rules look at, or `"all"`. A host
+   * that has to carry results to this adapter needs to send no others.
+   */
+  watched(context?: DurableCallContext): Promise<readonly string[] | "all">;
 }
 
 /** One built engine, remembered for its (conversation, folder) pair. */
@@ -485,6 +535,8 @@ export function createDurableSteering(
   /** Tool names already reported as not steered, so the log is not a drip. */
   const uncovered = new Set<string>();
   let entriesNoticeShown = false;
+  /** The memory of the call being judged; the engine itself is shared. */
+  const memory = new AsyncLocalStorage<SteeringEntries>();
 
   const notify = (level: SteeringNotifyLevel, message: string): void => {
     options.notify?.(level, message);
@@ -508,16 +560,39 @@ export function createDurableSteering(
     return typeof source === "function" ? await source(context) : source;
   };
 
+  /** The engine's entries: the running call's own, or else the host's one source. */
   const entriesFor = (context: DurableCallContext): SteeringEntries => {
     const source = options.entries;
-    if (source === undefined) {
-      if (!entriesNoticeShown) {
-        entriesNoticeShown = true;
-        notify("info", NO_ENTRIES_NOTICE);
-      }
-      return NO_ENTRIES;
+    const shared =
+      (typeof source === "function" ? source(context) : source) ?? NO_ENTRIES;
+    const current = () => memory.getStore() ?? shared;
+    return {
+      list: () => current().list(),
+      append: (customType, data) => {
+        const entries = current();
+        if (entries.append !== undefined) entries.append(customType, data);
+        else
+          notify(
+            "warning",
+            '[pi-steering] this host keeps no entries; dropped "' +
+              customType +
+              '"',
+          );
+      },
+    };
+  };
+
+  /** Run one call's work with its own memory, when the host gave one. */
+  const remembering = <T>(
+    { entries }: DurableCallContext,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    if (entries !== undefined) return memory.run(entries, work);
+    if (options.entries === undefined && !entriesNoticeShown) {
+      entriesNoticeShown = true;
+      notify("info", NO_ENTRIES_NOTICE);
     }
-    return typeof source === "function" ? source(context) : source;
+    return work();
   };
 
   /** Build (or reuse) the engine for this call's conversation and folder. */
@@ -540,6 +615,7 @@ export function createDurableSteering(
       entries,
       isTrusted,
       exec: options.exec ?? nodeExec,
+      ...(options.readFile !== undefined ? { readFile: options.readFile } : {}),
       notify: (level, message) => notify(level, message),
     };
     const build = (async (): Promise<EngineSlot> => {
@@ -574,6 +650,10 @@ export function createDurableSteering(
   };
 
   return {
+    async watched(context = {}) {
+      return (await slotFor(context)).engine.watched;
+    },
+
     async beforeTool(call, context = {}) {
       const shape = describeDurableTool(call);
       // Reads are never steered and never refused: the one thing a
@@ -620,12 +700,15 @@ export function createDurableSteering(
 
       let verdict: unknown;
       try {
-        verdict = await slot.engine.evaluate(
-          shape.event,
-          context.agentLoop ?? 0,
-          context.disabledRules !== undefined
-            ? { disabledRules: context.disabledRules }
-            : undefined,
+        const { event } = shape;
+        verdict = await remembering(context, async () =>
+          slot.engine.evaluate(
+            event,
+            context.agentLoop ?? 0,
+            context.disabledRules !== undefined
+              ? { disabledRules: context.disabledRules }
+              : undefined,
+          ),
         );
       } catch (err) {
         // The core catches its own failures; this is the one that got
@@ -653,8 +736,13 @@ export function createDurableSteering(
     },
 
     async afterTool(call, result, context = {}) {
-      const shape = describeDurableTool(call);
-      if (shape.event === undefined) return;
+      const { event: judged } = describeDurableTool(call);
+      const remembers =
+        context.entries !== undefined || options.entries !== undefined;
+      // Without a memory only the results that always came here do.
+      if (judged === undefined && !remembers) return;
+      if (result.diagnostics?.some(({ code }) => NEVER_RAN.has(code ?? "")))
+        return;
       let slot: EngineSlot;
       try {
         slot = await slotFor(context);
@@ -667,14 +755,19 @@ export function createDurableSteering(
       const event: SteeringToolResultEvent = {
         type: "tool_result",
         ...(call.id !== undefined ? { toolCallId: call.id } : {}),
-        toolName: shape.event.toolName,
-        input: (shape.event.input ?? {}) as Record<string, unknown>,
-        content: result.output,
+        toolName: judged?.toolName ?? call.name,
+        input: (judged?.input ?? call.arguments ?? {}) as Record<
+          string,
+          unknown
+        >,
+        content: contentOf(result),
         ...(result.isError !== undefined ? { isError: result.isError } : {}),
         ...(result.details !== undefined ? { details: result.details } : {}),
       };
       try {
-        await slot.engine.dispatch(event, context.agentLoop ?? 0);
+        await remembering(context, () =>
+          slot.engine.dispatch(event, context.agentLoop ?? 0),
+        );
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         notify("warning", "[pi-steering] observer dispatch failed: " + reason);

@@ -72,7 +72,7 @@ export interface SteeringExecResult {
 export type SteeringNotifyLevel = "info" | "warning" | "error";
 
 /**
- * The five fields every host provides, and nothing else.
+ * The five fields every host provides, and one only some need.
  *
  *   - `cwd`       — the session / conversation working folder: the anchor
  *                   for the project layer and for bash effective-cwd
@@ -84,6 +84,9 @@ export type SteeringNotifyLevel = "info" | "warning" | "error";
  *   - `exec`      — run a child process for predicates.
  *   - `notify`    — surface an info/warning/error message to the person
  *                   or host log; never throws.
+ *   - `readFile`  — for a host whose calls run on another machine: read a
+ *                   regular file there, or `null`. Without it the
+ *                   engine reads on its own machine.
  */
 export interface SteeringHost {
   readonly cwd: string;
@@ -95,6 +98,10 @@ export interface SteeringHost {
     opts?: SteeringExecOptions,
   ) => Promise<SteeringExecResult>;
   readonly notify: (level: SteeringNotifyLevel, message: string) => void;
+  readonly readFile?: (
+    path: string,
+    opts?: { readonly maxBytes?: number },
+  ) => Promise<string | null>;
 }
 
 // ---------------------------------------------------------------------------

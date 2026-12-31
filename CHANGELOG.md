@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🐛 Bug Fixes
+
+- *(core)* A trusted project's rules that can't be loaded refuse, as the global ones do (closes #207)
+- *(core)* A trusted project's rule without a where counts on a slice (closes #210) ([#211](https://github.com/cad0p/pi-steering/pull/211))
+
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #217)
+
+
 ## [0.3.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->

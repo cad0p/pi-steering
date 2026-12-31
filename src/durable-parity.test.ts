@@ -787,15 +787,17 @@ describe("durable adapter: each conversation has its own memory", () => {
     assert.deepEqual(asked, ["/f"]);
   });
 
-  it("a call that never ran is no result", async () => {
+  it("a call that never ran or was cut off is no result", async () => {
     const agentDir = writeGlobalConfig(tmpHome, MEMORY_CONFIG);
     const { steering } = makeDurable(tmpHome, agentDir);
     const { context, kept } = chat();
-    await steering.afterTool(
-      read,
-      { ...cut, diagnostics: [line, { ...line, code: "blocked" }] },
-      context,
-    );
+    for (const code of ["blocked", "interrupted", "aborted", "restart_limit"]) {
+      await steering.afterTool(
+        read,
+        { ...cut, diagnostics: [line, { ...line, code }] },
+        context,
+      );
+    }
     assert.equal(kept.length, 0);
   });
 

@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Writable } from "node:stream";
 import { pluginFile } from "@earendil-works/chord/plugins";
-import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import { type Context, contribute, defineFacet } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
@@ -123,10 +123,13 @@ function textOnly(result: ToolExecutionResult) {
 	};
 }
 
-/** The gate's answer, or none when it takes longer. */
+/** The gate's answer, or why there is none when it takes longer. */
 function within(ms: number, answer: Promise<Answer>): Promise<Answer> {
 	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve({}), ms);
+		const timer = setTimeout(
+			() => resolve({ lost: "the rules took longer than " + ms / 1000 + " seconds" }),
+			ms,
+		);
 		void answer.then((said) => {
 			clearTimeout(timer);
 			resolve(said);
@@ -144,8 +147,8 @@ function refusal(why: string): string {
 	);
 }
 
-/** What the gate says of one call: why it may not run, and what the rules want remembered. */
-type Answer = { block?: string; added?: readonly Remembered[] };
+/** What the gate says of one call: why it may not run, what the rules want remembered, and why it said nothing. */
+type Answer = { block?: string; added?: readonly Remembered[]; lost?: string };
 
 /** The gate process, started by the first call that needs it and again after it ended. */
 class Gate {
@@ -207,7 +210,7 @@ class Gate {
 		if (this.child !== child) return;
 		this.child = undefined;
 		child.kill("SIGKILL");
-		for (const answer of [...this.waiting.values()]) answer({ block: refusal(why) });
+		for (const answer of [...this.waiting.values()]) answer({ block: refusal(why), lost: why });
 	}
 }
 
@@ -223,6 +226,25 @@ export default defineFacet((host) => {
 		// Since when each call waits for Pi Roam to say where its chat works.
 		const since = new Map<string, number>();
 		const gate = new Gate();
+		/** Where the chat works, once Pi Roam can say it: right after a start its settings aren't there yet. */
+		const placeOf = async (conversation: ReturnType<typeof conversationKey>, context: Context) => {
+			for (const end = Date.now() + RESULT_MS; ; ) {
+				const open = harness.value;
+				const held = holding.value;
+				if (open !== undefined && held && settings.value?.known === true) {
+					const place = await open.location(conversation, context);
+					return { open, folder: folderOf(place, held), elsewhere: place !== undefined && !isThisDevice(held, place.machine) };
+				}
+				if (Date.now() > end) throw new Error("Pi Roam didn't say which folder the chat works in");
+				await new Promise((resolve) => setTimeout(resolve, LATER_MS));
+			}
+		};
+		/** The chats on another machine the log has named. */
+		const named = new Set<string>();
+		const unkept = (kinds: readonly string[]) => {
+			if (kinds.length > 0)
+				console.error("[pi-steering] too large to be remembered: " + kinds.join(", "));
+		};
 		self.open(
 			async () => gate,
 			(held) => held.stop(),
@@ -262,24 +284,31 @@ export default defineFacet((host) => {
 								cwd: folder,
 								...memory,
 							});
-							await remember(open.durable, api, added, context);
+							unkept(await remember(open.durable, api, added, context));
 							return block === undefined ? undefined : { block };
 						},
 						// The rules only look at a result, so nothing that goes wrong here may cost the agent it.
 						afterTool: async (call, result, api, context) => {
-							const open = harness.value;
-							const held = holding.value;
-							if (open === undefined || !held) return undefined;
 							const conversation = conversationKey(api.conversationId);
 							try {
-								const folder = folderOf(await open.location(conversation, context), held);
+								const { open, folder, elsewhere } = await placeOf(conversation, context);
 								if (!hasRules(folder)) return undefined;
+								if (elsewhere) {
+									// The rules read files here, and the same path there is another file.
+									if (!named.has(conversation))
+										console.error(
+											"[pi-steering] chat " + conversation + " works on another machine: no rule looks at what its calls gave back",
+										);
+									named.add(conversation);
+									return undefined;
+								}
 								const memory = await recall(api, context);
-								const { added = [] } = await within(
+								const { lost, added = [] } = await within(
 									RESULT_MS,
 									gate.ask(call, { conversationId: conversation, cwd: folder, ...memory }, textOnly(result)),
 								);
-								await remember(open.durable, api, added, context);
+								if (lost !== undefined) throw new Error(lost);
+								unkept(await remember(open.durable, api, added, context));
 							} catch (error) {
 								console.error("[pi-steering] a result could not be remembered:", error);
 							}

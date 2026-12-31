@@ -1935,6 +1935,8 @@ export interface ToolResultEvent {
   output: unknown;
   /** Exit code (bash) or undefined for non-command tools. */
   exitCode?: number;
+  /** The call failed, so `output` is its error; undefined when the host doesn't say. */
+  isError?: boolean;
 }
 
 // ---------------------------------------------------------------------------

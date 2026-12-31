@@ -26,9 +26,11 @@ export type Remembered = {
 /** What one call's rules are handed: the memory, and which run of the agent this is. */
 export type Memory = { entries: readonly Remembered[]; agentLoop: number };
 
-/** The newest entries are kept, up to this many and this much text. */
+/** So many entries and so much text are kept; what one kind of entry fills makes room first. */
 const MAX_ENTRIES = 500;
 const MAX_CHARS = 256 * 1024;
+/** A larger entry isn't kept. */
+const MAX_ENTRY = 32 * 1024;
 
 const MemoryDoc = defineDoc<{ entries: Remembered[] }>({
 	kind: steeringPlugin.id("memory"),
@@ -51,27 +53,40 @@ export async function recall(api: HookApi, context: Context): Promise<Memory> {
 	};
 }
 
-/** Adds what a call's rules want remembered, on disk before the call goes on. */
+/**
+ * Adds what a call's rules want remembered, on disk before the call goes on.
+ * Returns the kinds of the entries that were too large to keep.
+ */
 export async function remember(
 	harness: Harness,
 	{ conversationId }: HookApi,
 	added: readonly Remembered[],
 	context: Context,
-): Promise<void> {
-	if (added.length === 0) return;
-	await harness.commit(async (tx) => {
-		const memory = await tx.doc(MemoryDoc, conversationId);
-		memory.entries = newest([...memory.entries, ...added]);
-	}, context);
+): Promise<string[]> {
+	const small = added.filter((entry) => sizeOf(entry) <= MAX_ENTRY);
+	if (small.length > 0)
+		await harness.commit(async (tx) => {
+			const memory = await tx.doc(MemoryDoc, conversationId);
+			memory.entries = bounded([...memory.entries, ...small]);
+		}, context);
+	return added.filter((entry) => !small.includes(entry)).map(({ customType }) => customType);
 }
 
-function newest(entries: readonly Remembered[]): Remembered[] {
-	let from = entries.length;
-	let chars = 0;
-	while (from > 0 && entries.length - from < MAX_ENTRIES) {
-		chars += JSON.stringify(entries[from - 1]).length;
-		if (chars > MAX_CHARS) break;
-		from--;
+const sizeOf = (entry: Remembered) => JSON.stringify(entry).length;
+
+/** Without the oldest entries of the kind that takes the most room, for as long as there are too many. */
+function bounded(entries: Remembered[]): Remembered[] {
+	const kept = [...entries];
+	let chars = kept.reduce((sum, entry) => sum + sizeOf(entry), 0);
+	while (kept.length > MAX_ENTRIES || chars > MAX_CHARS) {
+		const room = new Map<string, number>();
+		for (const entry of kept) {
+			const size = kept.length > MAX_ENTRIES ? 1 : sizeOf(entry);
+			room.set(entry.customType, (room.get(entry.customType) ?? 0) + size);
+		}
+		const [[most]] = [...room].sort(([, a], [, b]) => b - a);
+		const [gone] = kept.splice(kept.findIndex(({ customType }) => customType === most), 1);
+		chars -= sizeOf(gone);
 	}
-	return entries.slice(from);
+	return kept;
 }

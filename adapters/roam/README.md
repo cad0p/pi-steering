@@ -13,6 +13,8 @@ Without rules nothing is refused. A new chat reads the rules as they are then.
 
 Rules that remember what happened earlier, say that a file was only read in part, remember it for each chat and each agent on its own, also after Pi Roam restarts.
 
+In a chat that works on another machine they remember too, but a rule that reads a file itself reads it on the machine that runs Pi Roam. The same path there is another file or none, so such a rule can refuse or allow the wrong thing.
+
 ## When rules can't be read
 
 Tool calls that could change something are refused, and the agent is told which file it was and why. Reading and searching files keeps working. Once the file is fixed, the next call runs.

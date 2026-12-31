@@ -392,15 +392,19 @@ const nodeExec: SteeringHost["exec"] = (
 const NO_ENTRIES: SteeringEntries = { list: () => [] };
 
 /**
- * The results pi-durable writes for a call that never ran, by their
- * diagnostic. pi's CLI fires no `tool_result` for one, so no observer
- * may take it for what the tool gave back.
+ * The results pi-durable writes itself, by their diagnostic: for a call
+ * that never ran, or was cut off, by a restart for one. pi's CLI fires no
+ * `tool_result` for a call that never ran, and nothing here is what the
+ * tool gave back, so no observer may take it for that.
  */
-const NEVER_RAN: ReadonlySet<string> = new Set([
+const NOT_THE_TOOLS: ReadonlySet<string> = new Set([
   "blocked",
   "tool_unavailable",
   "invalid_arguments",
   "invalid_park",
+  "interrupted",
+  "aborted",
+  "restart_limit",
 ]);
 
 /** A result's content as the model reads it: the output, then the harness's own lines. */
@@ -741,7 +745,7 @@ export function createDurableSteering(
         context.entries !== undefined || options.entries !== undefined;
       // Without a memory only the results that always came here do.
       if (judged === undefined && !remembers) return;
-      if (result.diagnostics?.some(({ code }) => NEVER_RAN.has(code ?? "")))
+      if (result.diagnostics?.some(({ code }) => NOT_THE_TOOLS.has(code ?? "")))
         return;
       let slot: EngineSlot;
       try {

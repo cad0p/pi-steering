@@ -307,6 +307,7 @@ function extractExitCode(event: SteeringToolResultEvent): number | undefined {
  *                               (so the extraction runs once per event,
  *                               not once per matching observer); bash
  *                               events only, others leave it `undefined`.
+ *   - `isError`              — direct, where the host says it.
  */
 function toSchemaEvent(
   event: SteeringToolResultEvent,
@@ -318,6 +319,7 @@ function toSchemaEvent(
     output: event.content,
   };
   if (exitCode !== undefined) out.exitCode = exitCode;
+  if (event.isError !== undefined) out.isError = event.isError;
   return out;
 }
 

@@ -1,6 +1,6 @@
 # Steering rules
 
-The same steering rules the pi CLI and bb enforce, applied to every agent tool call: a call a rule refuses never runs, and the agent is told why.
+The same steering rules in the pi CLI and in Pi Roam, applied to every agent tool call: a call a rule refuses never runs, and the agent is told which rule and why.
 
 ## Your rules
 

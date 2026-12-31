@@ -1,7 +1,7 @@
-# adapters — the same rules in the pi CLI, bb and Pi Roam
+# adapters — the same rules in the pi CLI and Pi Roam
 
-The pi CLI loads the extension in `src/index.ts`. bb (pc-agentd) and Pi Roam do
-not run pi extensions: both install a `beforeTool`/`afterTool` hook on their
+The pi CLI loads the extension in `src/index.ts`. Pi Roam and bb (pc-agentd), the
+app a piercloud had before it, do not run pi extensions: both install a `beforeTool`/`afterTool` hook on their
 harness's tool task. This folder holds the thin halves that join each runtime to
 **one** adapter, `src/durable.ts`, so all three refuse with the same decision
 and the same words.
@@ -9,7 +9,7 @@ and the same words.
 | runtime | entry | loaded by |
 | --- | --- | --- |
 | pi CLI | `src/index.ts` (the extension itself) | `~/.pi/agent/settings.json` / the release |
-| bb | `adapters/pc-agentd/steering.mjs` | `/etc/pc-agentd/extensions.json` (root-owned) |
+| bb, before Pi Roam | `adapters/pc-agentd/steering.mjs` | `/etc/pc-agentd/extensions.json` (root-owned) |
 | Pi Roam | `adapters/roam/worker.ts` | the npm package's `chord.plugins` |
 | converge | `adapters/pc-agentd/check-engine.mjs` | the slice converge, as root |
 

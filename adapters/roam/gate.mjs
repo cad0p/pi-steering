@@ -4,6 +4,9 @@
 // The Pi Roam plugin's gate process: the durable adapter in a process of its
 // own (worker.ts says why). It reads one call per line on stdin and answers it
 // with one line on stdout: { id } lets the call run, { id, block } refuses it.
+// A line with a result is a call that ran: the rules that remember look at it.
+// The chat's memory comes with every line, and what they add to it goes back as
+// "added", for the worker to keep.
 //
 //   node gate.mjs <the pi CLI's folder>
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -118,7 +121,7 @@ try {
 
 let adapter;
 
-async function judge(call, context) {
+async function judge(call, context, result) {
 	if (engine === undefined) return missing;
 	const current = (adapter ??= engine.createDurableSteering({
 		// For a chat that works in no folder; every other call brings its own.
@@ -129,7 +132,10 @@ async function judge(call, context) {
 		target: "laptop",
 		notify: (_level, message) => console.error(message),
 	}));
-	const verdict = await current.beforeTool(call, context);
+	const verdict =
+		result === undefined
+			? await current.beforeTool(call, context)
+			: await current.afterTool(call, result, context);
 	// An adapter keeps a failed load. A new one reads the rules again, so the
 	// call after the person fixed them runs.
 	if ((await current.loadError(context)) !== null && adapter === current)
@@ -138,12 +144,18 @@ async function judge(call, context) {
 }
 
 createInterface({ input: process.stdin }).on("line", async (line) => {
-	const { id, call, context } = JSON.parse(line);
+	const { id, call, context, result } = JSON.parse(line);
+	const added = [];
+	const entries = {
+		list: () => [...context.entries, ...added],
+		append: (customType, data) =>
+			added.push({ type: "custom", customType, data, timestamp: new Date().toISOString() }),
+	};
 	let block;
 	try {
-		block = await judge(call, context);
+		block = await judge(call, { ...context, entries }, result);
 	} catch (error) {
 		block = engine.durableFailureReason(error.message);
 	}
-	answer(JSON.stringify({ id, block }) + "\n");
+	answer(JSON.stringify({ id, block, added }) + "\n");
 });

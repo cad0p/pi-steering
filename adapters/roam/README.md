@@ -11,6 +11,8 @@ They are the pi CLI's, read on the machine that runs Pi Roam:
 
 Without rules nothing is refused. A new chat reads the rules as they are then.
 
+Rules that remember what happened earlier, say that a file was only read in part, remember it for each chat and each agent on its own, also after Pi Roam restarts.
+
 ## When rules can't be read
 
 Tool calls that could change something are refused, and the agent is told which file it was and why. Reading and searching files keeps working. Once the file is fixed, the next call runs.

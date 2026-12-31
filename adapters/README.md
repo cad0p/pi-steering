@@ -66,9 +66,10 @@ neither, on a slice either: there a trusted folder's rules count as they stand.
   the engine (Pi Roam's build refuses `import.meta`), so `worker.ts` asks
   `gate.mjs`, a child process. Where there is no rule file at all it isn't
   asked, so nothing is refused. The gate is contributed to `HarnessPlugins` (an
-  always-installed extension), so a place cannot switch the rules off. There is
-  no `afterTool`: observers are the CLI's and bb's surface. A slice carries its
-  own copy of this plugin, in cad0p/pc-tenant, which reads the release's rules.
+  always-installed extension), so a place cannot switch the rules off. Every
+  result goes to the gate too, so observers run, and what the rules remember is
+  a document of the conversation (`memory.ts`): it comes with each call and
+  outlives a restart. A slice carries its own copy of this plugin, in cad0p/pc-tenant, which reads the release's rules.
 
 ## The converge must go red, not the tenant
 

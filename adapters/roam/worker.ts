@@ -26,6 +26,7 @@ import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	defineExtension,
 	hook,
+	type ToolExecutionResult,
 	ToolTask,
 } from "@earendil-works/pi-roam/v1/worker";
 import {
@@ -35,6 +36,7 @@ import {
 	SessionHarness,
 	SessionSettings,
 } from "@earendil-works/pi-roam/v1/worker/harness";
+import { type Memory, recall, remember, type Remembered } from "./memory.ts";
 import { steeringPlugin } from "./plugin.ts";
 
 /** The gate process's file, next to plugin.json. */
@@ -48,6 +50,9 @@ const START_MS = 30_000;
 
 /** How long a call waits for its verdict: starting the engine, loading rules, running predicates. */
 const ANSWER_MS = 120_000;
+
+/** How long a call that ran waits for the rules that remember its result: loading rules takes a second or two. */
+const RESULT_MS = 10_000;
 
 /**
  * The tools that only read (kind "read" in the engine's DURABLE_TOOLS). No rule
@@ -96,6 +101,39 @@ function isThisDevice(held: Holding, machine: string): boolean {
 	);
 }
 
+/**
+ * The folder whose own rules count. Only the person's own do in a chat that works in no folder, or
+ * on another machine: the same path here is another folder.
+ */
+function folderOf(
+	place: { machine: string; folder: string } | undefined,
+	held: Holding,
+): string | undefined {
+	return place && isThisDevice(held, place.machine) ? place.folder : undefined;
+}
+
+/** A result without its images: rules read text, and an image is megabytes. */
+function textOnly(result: ToolExecutionResult) {
+	const { output, details, isError, diagnostics } = result;
+	return {
+		output: output?.filter(({ type }) => type === "text"),
+		details,
+		isError,
+		diagnostics,
+	};
+}
+
+/** The gate's answer, or none when it takes longer. */
+function within(ms: number, answer: Promise<Answer>): Promise<Answer> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve({}), ms);
+		void answer.then((said) => {
+			clearTimeout(timer);
+			resolve(said);
+		});
+	});
+}
+
 /** What the agent reads when the gate itself gives no verdict. */
 function refusal(why: string): string {
 	return (
@@ -106,17 +144,21 @@ function refusal(why: string): string {
 	);
 }
 
+/** What the gate says of one call: why it may not run, and what the rules want remembered. */
+type Answer = { block?: string; added?: readonly Remembered[] };
+
 /** The gate process, started by the first call that needs it and again after it ended. */
 class Gate {
 	private child: (ChildProcess & { stdin: Writable }) | undefined;
 	private last = 0;
-	private readonly waiting = new Map<number, (block: string | undefined) => void>();
+	private readonly waiting = new Map<number, (answer: Answer) => void>();
 
-	/** Why the call may not run; undefined lets it run. */
+	/** Judges a call, or, given its result, has the rules look at what came back. */
 	ask(
 		call: unknown,
-		context: { conversationId: string; cwd: string | undefined },
-	): Promise<string | undefined> {
+		context: { conversationId: string; cwd: string | undefined } & Memory,
+		result?: unknown,
+	): Promise<Answer> {
 		const child = (this.child ??= this.start());
 		return new Promise((resolve) => {
 			const id = ++this.last;
@@ -124,12 +166,12 @@ class Gate {
 				() => this.end(child, "no answer came within " + ANSWER_MS / 1000 + " seconds"),
 				ANSWER_MS,
 			);
-			this.waiting.set(id, (block) => {
+			this.waiting.set(id, (answer) => {
 				clearTimeout(timer);
 				this.waiting.delete(id);
-				resolve(block);
+				resolve(answer);
 			});
-			child.stdin.write(JSON.stringify({ id, call, context }) + "\n");
+			child.stdin.write(JSON.stringify({ id, call, context, result }) + "\n");
 		});
 	}
 
@@ -142,14 +184,14 @@ class Gate {
 			stdio: ["pipe", "pipe", "inherit"],
 		});
 		createInterface({ input: child.stdout }).on("line", (line) => {
-			let answer: { id: number; block?: string } | null;
+			let answer: ({ id: number } & Answer) | null;
 			try {
 				answer = JSON.parse(line);
 			} catch {
 				// A rule's own program can print here; it is no verdict.
 				return;
 			}
-			if (answer !== null) this.waiting.get(answer.id)?.(answer.block);
+			if (answer !== null) this.waiting.get(answer.id)?.(answer);
 		});
 		// A write to a process that is gone: its end, below, answers the call.
 		child.stdin.on("error", () => {});
@@ -165,7 +207,7 @@ class Gate {
 		if (this.child !== child) return;
 		this.child = undefined;
 		child.kill("SIGKILL");
-		for (const answer of [...this.waiting.values()]) answer(refusal(why));
+		for (const answer of [...this.waiting.values()]) answer({ block: refusal(why) });
 	}
 }
 
@@ -212,13 +254,36 @@ export default defineFacet((host) => {
 								};
 							}
 							since.delete(waiting);
-							const place = await open.location(conversation, context);
-							// Only the person's own rules count in a chat that works in no folder, or on another
-							// machine: the same path here is another folder.
-							const folder = place && isThisDevice(held, place.machine) ? place.folder : undefined;
+							const folder = folderOf(await open.location(conversation, context), held);
 							if (!hasRules(folder)) return undefined;
-							const block = await gate.ask(call, { conversationId: conversation, cwd: folder });
+							const memory = await recall(api, context);
+							const { block, added = [] } = await gate.ask(call, {
+								conversationId: conversation,
+								cwd: folder,
+								...memory,
+							});
+							await remember(open.durable, api, added, context);
 							return block === undefined ? undefined : { block };
+						},
+						// The rules only look at a result, so nothing that goes wrong here may cost the agent it.
+						afterTool: async (call, result, api, context) => {
+							const open = harness.value;
+							const held = holding.value;
+							if (open === undefined || !held) return undefined;
+							const conversation = conversationKey(api.conversationId);
+							try {
+								const folder = folderOf(await open.location(conversation, context), held);
+								if (!hasRules(folder)) return undefined;
+								const memory = await recall(api, context);
+								const { added = [] } = await within(
+									RESULT_MS,
+									gate.ask(call, { conversationId: conversation, cwd: folder, ...memory }, textOnly(result)),
+								);
+								await remember(open.durable, api, added, context);
+							} catch (error) {
+								console.error("[pi-steering] a result could not be remembered:", error);
+							}
+							return undefined;
 						},
 					}),
 				],

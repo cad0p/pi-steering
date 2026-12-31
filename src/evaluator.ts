@@ -1551,7 +1551,7 @@ async function evaluateEventInner(
   // (S2/E1). The evaluator itself doesn't interleave writes with reads,
   // but onFire + override-audit do.
   const exec = createExecCache(host, ctx.cwd);
-  const readFile = createReadFile();
+  const readFile = createReadFile(host);
   const entryCache = createSessionEntryCache();
   const findEntries = createFindEntries(ctx, entryCache);
   const appendEntry = createAppendEntry(host, agentLoopIndex, entryCache);

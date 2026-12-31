@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Part of pi-steering.
 //
-// The Pi Roam worker facet: the same gate the pi CLI and bb enforce, in every
-// conversation.
+// The Pi Roam worker facet: the pi CLI's gate, in every conversation.
 //
 // This facet imports nothing of the engine. Pi Roam bundles a facet with
 // esbuild, format cjs, and makes import.meta a build error; the engine reaches
